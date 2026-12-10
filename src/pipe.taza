@@ -1,0 +1,440 @@
+import std.Array
+import std.Conv
+import std.Json
+import std.Regex
+import std.Str
+
+// Quote-aware split of a command line on sh2's structured pipeline operator `|>`.
+// Leaves POSIX `|`, `||`, and quoted "|>" untouched.
+pub fn split_pipeline(line: str) -> [str] {
+    let n = len(line)
+    var out: [str] = []
+    var start = 0
+    var in_sq = false
+    var in_dq = false
+    var escaped = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(line, i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if b == 92 && !in_sq {
+            escaped = true
+            i += 1
+            continue
+        }
+        if b == 39 && !in_dq {
+            in_sq = !in_sq
+            i += 1
+            continue
+        }
+        if b == 34 && !in_sq {
+            in_dq = !in_dq
+            i += 1
+            continue
+        }
+        if !in_sq && !in_dq && b == 124 && i + 1 < n && Str.byte_at(line, i + 1) == 62 {
+            out = push(out, Str.trim(Str.substr(line, start, i - start)))
+            i += 2
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out = push(out, Str.trim(Str.substr(line, start, n - start)))
+    return out
+}
+
+// Quote-aware whitespace tokenizer for built-ins and |> stage arguments.
+pub fn tokenize(raw: str) -> [str] {
+    let n = len(raw)
+    var out: [str] = []
+    var cur: [str] = []
+    var has_tok = false
+    var in_sq = false
+    var in_dq = false
+    var escaped = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(raw, i)
+        if escaped {
+            cur = push(cur, Str.substr(raw, i, 1))
+            has_tok = true
+            escaped = false
+            i += 1
+            continue
+        }
+        if b == 92 && !in_sq {
+            escaped = true
+            i += 1
+            continue
+        }
+        if b == 39 && !in_dq {
+            in_sq = !in_sq
+            has_tok = true
+            i += 1
+            continue
+        }
+        if b == 34 && !in_sq {
+            in_dq = !in_dq
+            has_tok = true
+            i += 1
+            continue
+        }
+        if !in_sq && !in_dq && (b == 32 || b == 9) {
+            if has_tok {
+                out = push(out, Str.join(cur, ""))
+                cur = []
+                has_tok = false
+            }
+            i += 1
+            continue
+        }
+        cur = push(cur, Str.substr(raw, i, 1))
+        has_tok = true
+        i += 1
+    }
+    if has_tok {
+        out = push(out, Str.join(cur, ""))
+    }
+    return out
+}
+
+// Parse "@last" -> Some(1), "@1" -> Some(1), "@2" -> Some(2), etc.
+pub fn parse_run_ref(tok: str) -> Option<i64> {
+    let s = Str.trim(tok)
+    if s == "@last" {
+        return Option.Some(1)
+    }
+    if Str.starts_with(s, "@") && len(s) > 1 {
+        let rest = Str.substr(s, 1, len(s) - 1)
+        return match Conv.parse_i64(rest) {
+            Result.Ok(n) if n >= 1 => Option.Some(n),
+            _ => Option.None,
+        }
+    }
+    return Option.None
+}
+
+// Split input into lines, dropping a single trailing empty line caused by final '\n'.
+pub fn to_lines(text: str) -> [str] {
+    if text == "" {
+        return []
+    }
+    let raw = Str.split(text, "\n")
+    if len(raw) > 0 && raw[len(raw) - 1] == "" {
+        return Array.take(raw, len(raw) - 1)
+    }
+    return raw
+}
+
+fn _split_ws(line: str) -> [str] {
+    var out: [str] = []
+    let n = len(line)
+    var i = 0
+    while i < n {
+        while i < n && (Str.byte_at(line, i) == 32 || Str.byte_at(line, i) == 9) {
+            i += 1
+        }
+        let start = i
+        while i < n && Str.byte_at(line, i) != 32 && Str.byte_at(line, i) != 9 {
+            i += 1
+        }
+        if i > start {
+            out = push(out, Str.substr(line, start, i - start))
+        }
+    }
+    return out
+}
+
+fn _json_walk(root: Json.Value, path: str) -> Result<Json.Value, str> {
+    var cur = root
+    let clean = if Str.starts_with(path, ".") {
+        Str.substr(path, 1, len(path) - 1)
+    } else {
+        path
+    }
+    if clean == "" {
+        return Result.Ok(cur)
+    }
+    let segs = Str.split(clean, ".")
+    for seg in segs {
+        if seg == "" {
+            continue
+        }
+        let k = Json.kind(cur)
+        if k == "array" {
+            let idx = Conv.parse_i64(seg)?
+            if idx < 0 || idx >= Json.len(cur) {
+                return Result.Err("json array index ${idx} out of bounds")
+            }
+            cur = Json.index(cur, idx)
+        } else if k == "object" {
+            if !Json.has(cur, seg) {
+                return Result.Err("json key '${seg}' not found")
+            }
+            cur = Json.get(cur, seg)
+        } else {
+            return Result.Err("cannot traverse '${seg}' on json ${k}")
+        }
+    }
+    return Result.Ok(cur)
+}
+
+fn _format_json_val(v: Json.Value) -> str {
+    let k = Json.kind(v)
+    if k == "string" {
+        return Json.as_str(v)
+    }
+    if k == "array" {
+        var lines: [str] = []
+        for item in Json.array_items(v) {
+            if Json.kind(item) == "string" {
+                lines = push(lines, Json.as_str(item))
+            } else {
+                lines = push(lines, Json.stringify(item))
+            }
+        }
+        return Str.join(lines, "\n")
+    }
+    return Json.stringify(v)
+}
+
+// Check if a pipeline stage is pure (safe for live keystroke previews).
+pub fn is_pure_stage(stage: str) -> bool {
+    let toks = tokenize(stage)
+    if len(toks) == 0 {
+        return true
+    }
+    let op = toks[0]
+    return op != "sql" && op != "sh"
+}
+
+// Evaluate a single pure |> stage over text.
+pub fn eval_pure_stage(input: str, stage: str) -> Result<str, str> {
+    let toks = tokenize(stage)
+    if len(toks) == 0 {
+        return Result.Ok(input)
+    }
+    let op = toks[0]
+    if op == "lines" {
+        return Result.Ok(Str.join(to_lines(input), "\n"))
+    }
+    if op == "trim" {
+        var out: [str] = []
+        for l in to_lines(input) {
+            out = push(out, Str.trim(l))
+        }
+        return Result.Ok(Str.join(out, "\n"))
+    }
+    if op == "upper" {
+        return Result.Ok(Str.upper(input))
+    }
+    if op == "lower" {
+        return Result.Ok(Str.lower(input))
+    }
+    if op == "count" {
+        return Result.Ok(Conv.i64_to_str(len(to_lines(input))))
+    }
+    if op == "grep" || op == "where" || op == "filter" {
+        if len(toks) < 2 {
+            return Result.Err("${op} requires a regex pattern")
+        }
+        let re = Regex.compile(toks[1])?
+        var out: [str] = []
+        for l in to_lines(input) {
+            if Regex.is_match(re, l) {
+                out = push(out, l)
+            }
+        }
+        return Result.Ok(Str.join(out, "\n"))
+    }
+    if op == "vgrep" || op == "exclude" {
+        if len(toks) < 2 {
+            return Result.Err("${op} requires a regex pattern")
+        }
+        let re = Regex.compile(toks[1])?
+        var out: [str] = []
+        for l in to_lines(input) {
+            if !Regex.is_match(re, l) {
+                out = push(out, l)
+            }
+        }
+        return Result.Ok(Str.join(out, "\n"))
+    }
+    if op == "head" {
+        let n = if len(toks) >= 2 {
+            Conv.parse_i64(toks[1])?
+        } else {
+            10
+        }
+        return Result.Ok(Str.join(Array.take(to_lines(input), n), "\n"))
+    }
+    if op == "tail" {
+        let n = if len(toks) >= 2 {
+            Conv.parse_i64(toks[1])?
+        } else {
+            10
+        }
+        let ls = to_lines(input)
+        let drop_n = if len(ls) > n {
+            len(ls) - n
+        } else {
+            0
+        }
+        return Result.Ok(Str.join(Array.drop(ls, drop_n), "\n"))
+    }
+    if op == "sort" {
+        return Result.Ok(Str.join(Array.sort_str(to_lines(input)), "\n"))
+    }
+    if op == "rsort" {
+        return Result.Ok(Str.join(Array.reverse(Array.sort_str(to_lines(input))), "\n"))
+    }
+    if op == "uniq" {
+        let ls = to_lines(input)
+        var out: [str] = []
+        var has_prev = false
+        var prev = ""
+        for l in ls {
+            if !has_prev || l != prev {
+                out = push(out, l)
+                prev = l
+                has_prev = true
+            }
+        }
+        return Result.Ok(Str.join(out, "\n"))
+    }
+    if op == "col" || op == "cols" {
+        if len(toks) < 2 {
+            return Result.Err("${op} requires at least one 0-based column index")
+        }
+        var idxs: [i64] = []
+        var k = 1
+        while k < len(toks) {
+            idxs = push(idxs, Conv.parse_i64(toks[k])?)
+            k += 1
+        }
+        var out: [str] = []
+        for l in to_lines(input) {
+            let fields = _split_ws(l)
+            var picked: [str] = []
+            for idx in idxs {
+                if idx >= 0 && idx < len(fields) {
+                    picked = push(picked, fields[idx])
+                }
+            }
+            if len(picked) > 0 {
+                out = push(out, Str.join(picked, "\t"))
+            }
+        }
+        return Result.Ok(Str.join(out, "\n"))
+    }
+    if op == "json" {
+        let doc = Json.parse(Str.trim(input))?
+        let target = if len(toks) >= 2 {
+            _json_walk(doc, toks[1])?
+        } else {
+            doc
+        }
+        return Result.Ok(_format_json_val(target))
+    }
+    if op == "sum" || op == "stats" {
+        var count = 0
+        var count_f = 0.0
+        var total = 0.0
+        var min_v = 0.0
+        var max_v = 0.0
+        for l in to_lines(input) {
+            let t = Str.trim(l)
+            if t == "" {
+                continue
+            }
+            match Conv.parse_f64(t) {
+                Result.Ok(v) => {
+                    if count == 0 || v < min_v {
+                        min_v = v
+                    }
+                    if count == 0 || v > max_v {
+                        max_v = v
+                    }
+                    total += v
+                    count += 1
+                    count_f += 1.0
+                },
+                Result.Err(_) => {},
+            }
+        }
+        if op == "sum" {
+            return Result.Ok(Conv.f64_to_str(total))
+        }
+        if count == 0 {
+            return Result.Ok("count=0")
+        }
+        let avg = total / count_f
+        return Result.Ok("count=${count} sum=${total} min=${min_v} max=${max_v} avg=${avg}")
+    }
+    return Result.Err("unknown |> stage '${op}' (try: lines, grep, vgrep, head, tail, sort, rsort, uniq, count, trim, upper, lower, col, cols, json, sum, stats, sql)")
+}
+
+// Purely evaluate a chain of |> stages (guaranteed side-effect-free for live prompt previews).
+pub fn eval_pure_stages(input: str, stages: [str]) -> Result<str, str> {
+    var acc = input
+    for st in stages {
+        if !is_pure_stage(st) {
+            return Result.Err("stage '${st}' is effectful")
+        }
+        acc = eval_pure_stage(acc, st)?
+    }
+    return Result.Ok(acc)
+}
+
+// Compute a concise line-by-line diff between two captured outputs (used by `diff @2 @1`).
+pub fn diff_lines(a: str, b: str) -> str {
+    let la = to_lines(a)
+    let lb = to_lines(b)
+    var out: [str] = []
+    var i = 0
+    var j = 0
+    while i < len(la) || j < len(lb) {
+        if i < len(la) && j < len(lb) && la[i] == lb[j] {
+            i += 1
+            j += 1
+            continue
+        }
+        if i < len(la) && j + 1 < len(lb) && la[i] == lb[j + 1] {
+            out = push(out, "+ " + lb[j])
+            j += 1
+            continue
+        }
+        if i + 1 < len(la) && j < len(lb) && la[i + 1] == lb[j] {
+            out = push(out, "- " + la[i])
+            i += 1
+            continue
+        }
+        if i < len(la) {
+            out = push(out, "- " + la[i])
+            i += 1
+        }
+        if j < len(lb) {
+            out = push(out, "+ " + lb[j])
+            j += 1
+        }
+    }
+    if len(out) == 0 {
+        return "(no differences)"
+    }
+    return Str.join(out, "\n")
+}
+
+expect split_pipeline("ls -la | rg foo |> grep bar |> count") == ["ls -la | rg foo", "grep bar", "count"]
+expect split_pipeline("echo \"a |> b\" |> upper") == ["echo \"a |> b\"", "upper"]
+expect parse_run_ref("@last") == Option.Some(1)
+expect parse_run_ref("@3") == Option.Some(3)
+expect parse_run_ref("hello") == Option.None
+expect eval_pure_stages("ok 1\nFAIL 2\nFAIL 3\n", ["grep FAIL", "count"]) == Result.Ok("2")
+expect eval_pure_stages("{\"items\":[{\"name\":\"alpha\"},{\"name\":\"beta\"}]}", ["json .items.1.name", "upper"]) == Result.Ok("BETA")
+expect eval_pure_stages("alice 10\nbob 20\n", ["col 1", "sum"]) == Result.Ok("30")
+expect diff_lines("a\nb\nc\n", "a\nB\nc\n") == "- b\n+ B"

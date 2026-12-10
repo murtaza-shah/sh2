@@ -1,0 +1,1253 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Io
+import std.Map
+import std.Os
+import std.Str
+import std.Term
+import std.Time
+import ansi
+import config
+import db
+import editor
+import flow
+import par
+import pipe
+import runner
+import tape
+
+struct ShellState {
+    conn: Db.Db,
+    tape_path: str,
+    tape_mode: tape.TapeMode,
+    session_id: str,
+    author_kind: str,
+    home: str,
+    prev_cwd: str,
+    last_status: i64,
+    last_dur_ms: i64,
+    dry_mode: bool,
+    is_interactive: bool,
+    cfg: config.ProjectConfig,
+    applied_cfg_root: str,
+    should_exit: bool,
+    exit_code: i64,
+}
+
+fn _apply_project_env!(st: ShellState) -> ShellState {
+    let cwd = Os.cwd!()
+    let cfg = runner.load_project_config!(cwd)
+    if cfg.root != "" && cfg.root != st.applied_cfg_root {
+        for kv in Map.entries(cfg.env) {
+            let _ = Os.set_env!(kv.0, kv.1)
+        }
+        return ShellState {
+            ..st,
+            cfg: cfg,
+            applied_cfg_root: cfg.root,
+        }
+    }
+    return ShellState {
+        ..st,
+        cfg: cfg,
+    }
+}
+
+fn _confirm!(prompt_msg: str, is_interactive: bool) -> bool {
+    if !is_interactive {
+        Io.eprintln!("sh2: confirmation required (non-interactive mode denied): ${prompt_msg}")
+        return false
+    }
+    match Io.prompt!("${prompt_msg} [y/N] ") {
+        Option.Some(ans) => {
+            let low = Str.lower(Str.trim(ans))
+            return low == "y" || low == "yes"
+        },
+        Option.None => return false,
+    }
+}
+
+fn _check_safety!(st: ShellState, cmd: str, force_confirm: bool) -> bool {
+    let mutating = ansi.is_mutating_cmd(cmd)
+    let warn_st = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+    let err_st = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    match config.check_guards(st.cfg, cmd, st.author_kind, mutating) {
+        config.GuardDecision.Allow => {},
+        config.GuardDecision.Warn(info) => {
+            Io.eprintln!(Term.styled("[guard:${info.0}] ${info.1}", warn_st))
+        },
+        config.GuardDecision.Confirm(info) => {
+            Io.eprintln!(Term.styled("[guard:${info.0}] ${info.1}", warn_st))
+            if !_confirm!("Proceed with '${cmd}'?", st.is_interactive) {
+                Io.eprintln!("cancelled.")
+                return false
+            }
+            return true
+        },
+        config.GuardDecision.Deny(info) => {
+            Io.eprintln!(Term.styled("[guard:${info.0} DENIED] ${info.1}", err_st))
+            return false
+        },
+    }
+    if force_confirm || (st.dry_mode && mutating) {
+        let tag = if mutating {
+            "mutating!"
+        } else {
+            "preview"
+        }
+        Io.eprintln!(Term.styled("[${tag}] command: ${cmd}", warn_st))
+        if !_confirm!("Run this command?", st.is_interactive) {
+            Io.eprintln!("cancelled.")
+            return false
+        }
+    }
+    return true
+}
+
+fn _eval_pipeline_stages!(input: str, stages: [str]) -> Result<str, str> {
+    var acc = input
+    for stage in stages {
+        let toks = pipe.tokenize(stage)
+        if len(toks) == 0 {
+            continue
+        }
+        if toks[0] == "sql" {
+            if len(toks) < 2 {
+                return Result.Err("sql stage requires a SQL query string, e.g. |> sql \"SELECT * FROM _ LIMIT 5\"")
+            }
+            acc = db.sql_over_text!(acc, toks[1])?
+        } else {
+            acc = pipe.eval_pure_stage(acc, stage)?
+        }
+    }
+    return Result.Ok(acc)
+}
+
+fn _pipe_text_to_posix!(input: str, posix_cmd: str) -> Result<runner.RunResult, str> {
+    let started = Time.now_ms!()
+    let sh = runner.backing_shell!()
+    let p = Os.spawn_proc!(sh, ["-c", posix_cmd])?
+    let _ = Os.proc_write!(p, input)?
+    Os.proc_close_stdin!(p)
+    var chunks: [str] = []
+    while true {
+        match Os.proc_read!(p, 4096)? {
+            Option.Some(ch) => {
+                chunks = push(chunks, ch)
+            },
+            Option.None => break,
+        }
+    }
+    let code = Os.proc_wait!(p)?
+    let raw = Str.join(chunks, "")
+    return Result.Ok(runner.RunResult {
+        exit_code: code,
+        duration_ms: Time.now_ms!() - started,
+        raw_out: raw,
+        plain_out: ansi.strip_ansi(raw),
+        from_cache: false,
+    })
+}
+
+fn _print_help!() -> void {
+    let h = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    Io.println!(Term.styled("sh2 — Taza-powered pass-through shell", h))
+    Io.println!("  Regular bash/sh commands, POSIX pipes (|), redirects, and TUIs pass through a real PTY.")
+    Io.println!("  @last / @N          reference output of the N-th most recent run (works with | and |>)")
+    Io.println!("  |> stages           lines, grep, vgrep, head, tail, sort, rsort, uniq, count, trim,")
+    Io.println!("                      upper, lower, col, cols, json [.path], sum, stats, sql \"SELECT ... FROM _\"")
+    Io.println!("  par [a, b] { cmd }  run cmd concurrently across targets (returns structured rows for |>)")
+    Io.println!("  cache <sec> <cmd>   TTL/LRU SQLite-cached command via std.Replay (secret-scrubbed)")
+    Io.println!("  diff @2 @1          diff captured outputs of two runs")
+    Io.println!("  ? <cmd>             dry-run preview & confirmation prompt before running")
+    Io.println!("  cd / z <q>          change directory / smart SQLite frecency jump")
+    Io.println!("  export / unset      modify shell environment")
+    Io.println!("  :record start|status|stop [file]   record secret-scrubbed session tape (std.Replay)")
+    Io.println!("  :replay start|list|stop [file]     replay recorded tape strictly offline")
+    Io.println!("  :flow list|start|status|send|graph crash-proof resumable machine! workflows (sh2.toml)")
+    Io.println!("  :history [--author X] [N]   inspect provenance-tagged command history")
+    Io.println!("  :sql \"<query>\"      query sh2.db directly with SQL")
+    Io.println!("  :dry                toggle Review Mode (confirm mutating! commands)")
+    Io.println!("  :tasks / :<name>    list or run project tasks from sh2.toml")
+    Io.println!("  :guards             list active project guardrails from sh2.toml")
+    Io.println!("  Keys: Ctrl+R (SQL history search)  Ctrl+O (alt-screen @last output explorer)")
+}
+
+fn _print_history!(conn: Db.Db, toks: [str]) -> void {
+    var author = ""
+    var limit = 20
+    var i = 1
+    while i < len(toks) {
+        if toks[i] == "--author" && i + 1 < len(toks) {
+            author = toks[i + 1]
+            i += 2
+        } else {
+            match Conv.parse_i64(toks[i]) {
+                Result.Ok(n) if n > 0 => {
+                    limit = n
+                },
+                _ => {},
+            }
+            i += 1
+        }
+    }
+    let rows = if author != "" {
+        db.runs_by_author!(conn, author, limit)
+    } else {
+        db.recent_runs!(conn, limit)
+    }
+    if len(rows) == 0 {
+        Io.println!("(no recorded runs)")
+        return
+    }
+    let ok_s = Term.style() |> Term.fg(Term.Color.Green)
+    let err_s = Term.style() |> Term.fg(Term.Color.Red)
+    let dim_s = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    var rank = 1
+    for r in rows {
+        let mark = if r.exit_code == 0 {
+            Term.styled("✓", ok_s)
+        } else {
+            Term.styled("✗", err_s)
+        }
+        let mut_tag = if r.mutating {
+            "!"
+        } else {
+            ""
+        }
+        let meta = Term.styled("@${rank} [${r.author_kind}${mut_tag}] ${ansi.format_duration(r.duration_ms)}", dim_s)
+        Io.println!("${mark} ${meta}  ${r.cmd}")
+        rank += 1
+    }
+}
+
+fn _expand_home(path: str, home: str) -> str {
+    if path == "~" && home != "" {
+        return home
+    }
+    if home != "" && Str.starts_with(path, "~/") {
+        return home + Str.substr(path, 1, len(path) - 1)
+    }
+    return path
+}
+
+fn _handle_record_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) < 2 {
+        Io.eprintln!("usage: :record start <file.tape> | :record status | :record stop")
+        return ShellState {
+            ..st,
+            last_status: 1,
+        }
+    }
+    let sub = toks[1]
+    if sub == "start" {
+        let path = if len(toks) >= 3 {
+            toks[2]
+        } else {
+            "session.tape"
+        }
+        Io.println!("Recording session to '${path}' (secrets auto-redacted)")
+        return ShellState {
+            ..st,
+            tape_mode: tape.TapeMode.Recording(path),
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    if sub == "stop" {
+        match st.tape_mode {
+            tape.TapeMode.Recording(path) => {
+                match tape.tape_stats!(path) {
+                    Result.Ok(stats) => {
+                        Io.println!("Stopped recording: saved ${stats.entries} run(s) (${stats.total_bytes} bytes) to '${path}'")
+                    },
+                    Result.Err(_) => {
+                        Io.println!("Stopped recording '${path}'")
+                    },
+                }
+                return ShellState {
+                    ..st,
+                    tape_mode: tape.TapeMode.Off,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            _ => {
+                Io.println!("Not currently recording.")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                }
+            },
+        }
+    }
+    if sub == "status" {
+        match st.tape_mode {
+            tape.TapeMode.Recording(path) => {
+                match tape.tape_stats!(path) {
+                    Result.Ok(stats) => Io.println!("Recording to '${path}' (${stats.entries} entries, ${stats.total_bytes} bytes)"),
+                    Result.Err(_) => Io.println!("Recording to '${path}' (0 entries)"),
+                }
+            },
+            tape.TapeMode.Replaying(path) => Io.println!("Currently replaying '${path}' (offline)"),
+            tape.TapeMode.Off => Io.println!("Recording: off"),
+        }
+        return ShellState {
+            ..st,
+            last_status: 0,
+        }
+    }
+    Io.eprintln!("usage: :record start <file.tape> | :record status | :record stop")
+    return ShellState {
+        ..st,
+        last_status: 1,
+    }
+}
+
+fn _handle_replay_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) < 2 {
+        Io.eprintln!("usage: :replay start <file.tape> | :replay list <file.tape> | :replay stop")
+        return ShellState {
+            ..st,
+            last_status: 1,
+        }
+    }
+    let sub = toks[1]
+    if sub == "start" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :replay start <file.tape>")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        let path = toks[2]
+        match tape.tape_stats!(path) {
+            Result.Ok(stats) => {
+                Io.println!("Offline replay mode active: '${path}' (${stats.entries} recorded runs; live exec disabled)")
+                return ShellState {
+                    ..st,
+                    tape_mode: tape.TapeMode.Replaying(path),
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("replay error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "stop" {
+        Io.println!("Exited offline replay mode.")
+        return ShellState {
+            ..st,
+            tape_mode: tape.TapeMode.Off,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    if sub == "list" {
+        let path = if len(toks) >= 3 {
+            toks[2]
+        } else {
+            match st.tape_mode {
+                tape.TapeMode.Replaying(p) => p,
+                tape.TapeMode.Recording(p) => p,
+                tape.TapeMode.Off => "",
+            }
+        }
+        if path == "" {
+            Io.eprintln!("usage: :replay list <file.tape>")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        match tape.list_tape_cmds!(path) {
+            Result.Ok(cmds) => {
+                if len(cmds) == 0 {
+                    Io.println!("(tape '${path}' has no recorded commands)")
+                } else {
+                    var idx = 1
+                    for c in cmds {
+                        Io.println!("  ${idx}. ${c}")
+                        idx += 1
+                    }
+                }
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("replay list error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    Io.eprintln!("usage: :replay start <file.tape> | :replay list <file.tape> | :replay stop")
+    return ShellState {
+        ..st,
+        last_status: 1,
+    }
+}
+
+fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) < 2 || toks[1] == "list" {
+        if len(st.cfg.flows) == 0 {
+            Io.println!("Configured flows (sh2.toml): (none)")
+        } else {
+            Io.println!("Configured flows (sh2.toml):")
+            for f in st.cfg.flows {
+                Io.println!("  ${f.name}  (check='${f.check_cmd}' stage='${f.stage_cmd}' run='${f.run_cmd}')")
+            }
+        }
+        let runs = flow.recent_flows!(st.conn, 10)
+        if len(runs) > 0 {
+            Io.println!("Persisted flow runs (sh2.db):")
+            for r in runs {
+                let badge = if r.is_done {
+                    "done"
+                } else {
+                    "paused"
+                }
+                Io.println!("  #${r.id}  ${r.name} ${r.target}  [${r.state_name}] (${badge})")
+            }
+        }
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    let sub = toks[1]
+    if sub == "start" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :flow start <name> [target]")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        let fname = toks[2]
+        let target = if len(toks) >= 4 {
+            toks[3]
+        } else {
+            ""
+        }
+        match config.find_flow(st.cfg, fname) {
+            Option.None => {
+                Io.eprintln!("flow '${fname}' not found in sh2.toml (try :flow list)")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+            Option.Some(def) => {
+                match flow.start_flow!(st.conn, def, target) {
+                    Result.Ok(_) => return ShellState {
+                        ..st,
+                        last_status: 0,
+                        last_dur_ms: 0,
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("flow error: ${e}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if sub == "status" {
+        if len(toks) >= 3 {
+            match Conv.parse_i64(toks[2]) {
+                Result.Ok(fid) => {
+                    match flow.load_flow_row!(st.conn, fid) {
+                        Option.Some(r) => {
+                            let status_word = if r.is_done {
+                                "done"
+                            } else {
+                                "paused/active"
+                            }
+                            Io.println!("flow #${r.id}  ${r.name} ${r.target}  state=[${r.state_name}] (${status_word})")
+                            return ShellState {
+                                ..st,
+                                last_status: 0,
+                            }
+                        },
+                        Option.None => {
+                            Io.eprintln!("flow #${fid} not found")
+                            return ShellState {
+                                ..st,
+                                last_status: 1,
+                            }
+                        },
+                    }
+                },
+                Result.Err(_) => {
+                    Io.eprintln!("usage: :flow status [id]")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+        }
+        let runs = flow.recent_flows!(st.conn, 10)
+        if len(runs) == 0 {
+            Io.println!("(no persisted flows)")
+        } else {
+            for r in runs {
+                let badge = if r.is_done {
+                    "done"
+                } else {
+                    "paused"
+                }
+                Io.println!("  #${r.id}  ${r.name} ${r.target}  [${r.state_name}] (${badge})")
+            }
+        }
+        return ShellState {
+            ..st,
+            last_status: 0,
+        }
+    }
+    if sub == "send" {
+        if len(toks) < 4 {
+            Io.eprintln!("usage: :flow send <id> Approve|Reject [reason]")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        let fid = match Conv.parse_i64(toks[2]) {
+            Result.Ok(v) => v,
+            Result.Err(_) => {
+                Io.eprintln!("invalid flow id: ${toks[2]}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+        let ev_name = toks[3]
+        let reason = if len(toks) > 4 {
+            Str.join(Array.drop(toks, 4), " ")
+        } else {
+            ""
+        }
+        match flow.send_flow_event!(st.conn, fid, ev_name, reason) {
+            Result.Ok(_) => return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            },
+            Result.Err(e) => {
+                Io.eprintln!("flow send error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "graph" {
+        var cur_state = ""
+        if len(toks) >= 3 {
+            match Conv.parse_i64(toks[2]) {
+                Result.Ok(fid) => {
+                    match flow.load_flow_row!(st.conn, fid) {
+                        Option.Some(r) => {
+                            cur_state = r.state_name
+                            Io.println!("Flow #${r.id} (${r.name} ${r.target}):")
+                        },
+                        Option.None => {
+                            Io.eprintln!("flow #${fid} not found")
+                            return ShellState {
+                                ..st,
+                                last_status: 1,
+                            }
+                        },
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+        Io.println!(flow.render_graph(cur_state))
+        return ShellState {
+            ..st,
+            last_status: 0,
+        }
+    }
+    Io.eprintln!("usage: :flow list | start <name> [target] | status [id] | send <id> Approve|Reject | graph [id]")
+    return ShellState {
+        ..st,
+        last_status: 1,
+    }
+}
+
+fn _record!(st: ShellState, cmd: str, res: runner.RunResult) -> ShellState {
+    let cwd = Os.cwd!()
+    let br = runner.git_branch!()
+    let mutating = ansi.is_mutating_cmd(cmd)
+    let _ = db.record_run!(st.conn, st.session_id, st.author_kind, cwd, br, cmd, res.exit_code, res.duration_ms, mutating, res.raw_out, res.plain_out)
+    match st.tape_mode {
+        tape.TapeMode.Recording(tpath) => {
+            let _ = tape.record_entry!(tpath, cmd, res)
+        },
+        _ => {},
+    }
+    return ShellState {
+        ..st,
+        last_status: res.exit_code,
+        last_dur_ms: res.duration_ms,
+    }
+}
+
+fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
+    var st = st_in
+    let line = Str.trim(raw_line)
+    if line == "" || Str.starts_with(line, "#") {
+        return st
+    }
+    // Prefix `? <cmd>` -> force preview & confirmation
+    var force_confirm = false
+    var effective = line
+    if Str.starts_with(line, "? ") {
+        force_confirm = true
+        effective = Str.trim(Str.substr(line, 2, len(line) - 2))
+        if effective == "" {
+            return st
+        }
+    }
+    // Split structured pipeline `|>`
+    let pipe_parts = pipe.split_pipeline(effective)
+    let head_raw = pipe_parts[0]
+    let stages = Array.drop(pipe_parts, 1)
+    let toks = pipe.tokenize(head_raw)
+    if len(toks) == 0 {
+        return st
+    }
+    let cmd0 = toks[0]
+    // Built-ins (only when no |> stages follow, except @last / cache / :tasks)
+    if len(stages) == 0 {
+        if cmd0 == "exit" || cmd0 == "quit" {
+            var code = st.last_status
+            if len(toks) >= 2 {
+                match Conv.parse_i64(toks[1]) {
+                    Result.Ok(c) => {
+                        code = c
+                    },
+                    Result.Err(_) => {},
+                }
+            }
+            return ShellState {
+                ..st,
+                should_exit: true,
+                exit_code: code,
+            }
+        }
+        if cmd0 == ":help" {
+            _print_help!()
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        }
+        if cmd0 == ":dry" {
+            let next_dry = !st.dry_mode
+            let label = if next_dry {
+                "ON (mutating commands require confirmation)"
+            } else {
+                "OFF"
+            }
+            Io.println!("Review mode: ${label}")
+            return ShellState {
+                ..st,
+                dry_mode: next_dry,
+                last_status: 0,
+            }
+        }
+        if cmd0 == ":history" {
+            _print_history!(st.conn, toks)
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        }
+        if cmd0 == ":sql" {
+            if len(toks) < 2 {
+                Io.eprintln!("usage: :sql \"SELECT ... FROM CommandRun LIMIT 10\"")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            }
+            let query = Str.trim(Str.substr(head_raw, 4, len(head_raw) - 4))
+            let q = if len(toks) == 2 {
+                toks[1]
+            } else {
+                query
+            }
+            match db.query_tsv!(st.conn, q) {
+                Result.Ok(out) => {
+                    if out != "" {
+                        Io.println!(out)
+                    }
+                    return ShellState {
+                        ..st,
+                        last_status: 0,
+                        last_dur_ms: 0,
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("sql error: ${e}")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+        }
+        if cmd0 == ":tasks" {
+            let entries = Map.entries(st.cfg.tasks)
+            if len(entries) == 0 {
+                Io.println!("(no tasks in sh2.toml)")
+            } else {
+                for kv in entries {
+                    Io.println!("  :${kv.0}  ->  ${kv.1}")
+                }
+            }
+            return ShellState {
+                ..st,
+                last_status: 0,
+            }
+        }
+        if cmd0 == ":guards" {
+            if len(st.cfg.guards) == 0 {
+                Io.println!("(no guards in sh2.toml)")
+            } else {
+                for g in st.cfg.guards {
+                    Io.println!("  [${g.action}] ${g.name}  match=${g.match_cmd} author=${g.author} mutating=${g.only_mutating}")
+                }
+            }
+            return ShellState {
+                ..st,
+                last_status: 0,
+            }
+        }
+        if cmd0 == ":record" {
+            return _handle_record_cmd!(st, toks)
+        }
+        if cmd0 == ":replay" {
+            return _handle_replay_cmd!(st, toks)
+        }
+        if cmd0 == ":flow" {
+            return _handle_flow_cmd!(st, toks)
+        }
+        if Str.starts_with(cmd0, ":") && len(cmd0) > 1 {
+            let tname = Str.substr(cmd0, 1, len(cmd0) - 1)
+            match Map.get(st.cfg.tasks, tname) {
+                Option.Some(task_cmd) => {
+                    let extra = if len(toks) > 1 {
+                        " " + Str.join(Array.drop(toks, 1), " ")
+                    } else {
+                        ""
+                    }
+                    return _exec_line!(st, task_cmd + extra)
+                },
+                Option.None => {
+                    Io.eprintln!("sh2: unknown command or task '${cmd0}' (try :help or :tasks)")
+                    return ShellState {
+                        ..st,
+                        last_status: 127,
+                    }
+                },
+            }
+        }
+        if cmd0 == "cd" {
+            let cur = Os.cwd!()
+            let target = if len(toks) < 2 {
+                if st.home != "" {
+                    st.home
+                } else {
+                    "/"
+                }
+            } else if toks[1] == "-" {
+                if st.prev_cwd != "" {
+                    st.prev_cwd
+                } else {
+                    cur
+                }
+            } else {
+                _expand_home(toks[1], st.home)
+            }
+            match Os.chdir!(target) {
+                Result.Ok(_) => {
+                    let next_cwd = Os.cwd!()
+                    db.record_dir!(st.conn, next_cwd)
+                    st = ShellState {
+                        ..st,
+                        prev_cwd: cur,
+                        last_status: 0,
+                        last_dur_ms: 0,
+                    }
+                    return _apply_project_env!(st)
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("cd: ${target}: ${e}")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+        }
+        if cmd0 == "z" {
+            if len(toks) < 2 {
+                Io.eprintln!("usage: z <dir-fragment>")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            }
+            match db.best_dir!(st.conn, toks[1]) {
+                Option.Some(dest) => {
+                    let cur = Os.cwd!()
+                    match Os.chdir!(dest) {
+                        Result.Ok(_) => {
+                            db.record_dir!(st.conn, dest)
+                            Io.println!(dest)
+                            st = ShellState {
+                                ..st,
+                                prev_cwd: cur,
+                                last_status: 0,
+                                last_dur_ms: 0,
+                            }
+                            return _apply_project_env!(st)
+                        },
+                        Result.Err(e) => {
+                            Io.eprintln!("z: ${dest}: ${e}")
+                            return ShellState {
+                                ..st,
+                                last_status: 1,
+                            }
+                        },
+                    }
+                },
+                Option.None => {
+                    Io.eprintln!("z: no visited directory matching '${toks[1]}'")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+        }
+        if cmd0 == "export" {
+            var idx = 1
+            var ok_all = true
+            while idx < len(toks) {
+                let arg = toks[idx]
+                let eq = Str.find(arg, "=")
+                if eq > 0 {
+                    let k = Str.substr(arg, 0, eq)
+                    let v = Str.substr(arg, eq + 1, len(arg) - eq - 1)
+                    if !Os.set_env!(k, v) {
+                        ok_all = false
+                    }
+                }
+                idx += 1
+            }
+            return ShellState {
+                ..st,
+                last_status: if ok_all {
+                    0
+                } else {
+                    1
+                },
+                last_dur_ms: 0,
+            }
+        }
+        if cmd0 == "unset" {
+            var idx = 1
+            while idx < len(toks) {
+                let _ = Os.unset_env!(toks[idx])
+                idx += 1
+            }
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        }
+        if cmd0 == "diff" && len(toks) == 3 {
+            let r1_opt = pipe.parse_run_ref(toks[1])
+            let r2_opt = pipe.parse_run_ref(toks[2])
+            match r1_opt {
+                Option.Some(n1) => {
+                    match r2_opt {
+                        Option.Some(n2) => {
+                            let run1 = db.get_nth_run!(st.conn, n1)
+                            let run2 = db.get_nth_run!(st.conn, n2)
+                            match run1 {
+                                Option.Some(a) => {
+                                    match run2 {
+                                        Option.Some(b) => {
+                                            let d = pipe.diff_lines(a.plain_out, b.plain_out)
+                                            let red_s = Term.style() |> Term.fg(Term.Color.Red)
+                                            let grn_s = Term.style() |> Term.fg(Term.Color.Green)
+                                            for dl in pipe.to_lines(d) {
+                                                if Str.starts_with(dl, "- ") {
+                                                    Io.println!(Term.styled(dl, red_s))
+                                                } else if Str.starts_with(dl, "+ ") {
+                                                    Io.println!(Term.styled(dl, grn_s))
+                                                } else {
+                                                    Io.println!(dl)
+                                                }
+                                            }
+                                            return ShellState {
+                                                ..st,
+                                                last_status: 0,
+                                                last_dur_ms: 0,
+                                            }
+                                        },
+                                        Option.None => {
+                                            Io.eprintln!("diff: no run @${n2}")
+                                            return ShellState {
+                                                ..st,
+                                                last_status: 1,
+                                            }
+                                        },
+                                    }
+                                },
+                                Option.None => {
+                                    Io.eprintln!("diff: no run @${n1}")
+                                    return ShellState {
+                                        ..st,
+                                        last_status: 1,
+                                    }
+                                },
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                Option.None => {},
+            }
+        }
+    }
+    // Guardrails & review-mode safety check
+    if !_check_safety!(st, effective, force_confirm) {
+        return ShellState {
+            ..st,
+            last_status: 130,
+            last_dur_ms: 0,
+        }
+    }
+    // Determine source text / execution for head_raw:
+    // 1. `@last` / `@N` (alone or followed by POSIX `| ...`)
+    // 2. `cache <ttl_secs> <cmd>`
+    // 3. Regular shell command via real PTY
+    let has_stages = len(stages) > 0
+    var base_res = runner.RunResult {
+        exit_code: 0,
+        duration_ms: 0,
+        raw_out: "",
+        plain_out: "",
+        from_cache: false,
+    }
+    match pipe.parse_run_ref(cmd0) {
+        Option.Some(n) => {
+            match db.get_nth_run!(st.conn, n) {
+                Option.None => {
+                    Io.eprintln!("sh2: no captured run @${n}")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+                Option.Some(run) => {
+                    let rest = Str.trim(Str.substr(head_raw, len(cmd0), len(head_raw) - len(cmd0)))
+                    if rest == "" {
+                        base_res = runner.RunResult {
+                            exit_code: 0,
+                            duration_ms: 0,
+                            raw_out: run.raw_out,
+                            plain_out: run.plain_out,
+                            from_cache: false,
+                        }
+                        if !has_stages {
+                            if run.raw_out != "" {
+                                Io.print!(run.raw_out)
+                                if !Str.ends_with(run.raw_out, "\n") {
+                                    Io.println!("")
+                                }
+                            }
+                            return ShellState {
+                                ..st,
+                                last_status: 0,
+                                last_dur_ms: 0,
+                            }
+                        }
+                    } else if Str.starts_with(rest, "|") {
+                        let posix_rest = Str.trim(Str.substr(rest, 1, len(rest) - 1))
+                        match _pipe_text_to_posix!(run.plain_out, posix_rest) {
+                            Result.Ok(r) => {
+                                base_res = r
+                                if !has_stages && r.raw_out != "" {
+                                    Io.print!(r.raw_out)
+                                }
+                            },
+                            Result.Err(e) => {
+                                Io.eprintln!("sh2: ${e}")
+                                return ShellState {
+                                    ..st,
+                                    last_status: 1,
+                                }
+                            },
+                        }
+                    } else {
+                        Io.eprintln!("sh2: expected '|' or '|>' after ${cmd0}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    }
+                },
+            }
+        },
+        Option.None => {
+            if cmd0 == "cache" && len(toks) >= 3 {
+                let ttl_res = Conv.parse_i64(toks[1])
+                let ttl = match ttl_res {
+                    Result.Ok(v) => v,
+                    Result.Err(_) => 300,
+                }
+                let after_cache = Str.trim(Str.substr(head_raw, 5, len(head_raw) - 5))
+                let sp = Str.find(after_cache, " ")
+                let inner_cmd = if sp > 0 {
+                    Str.trim(Str.substr(after_cache, sp + 1, len(after_cache) - sp - 1))
+                } else {
+                    ""
+                }
+                match runner.run_cached!(st.tape_path, ttl, inner_cmd, !has_stages) {
+                    Result.Ok(r) => {
+                        base_res = r
+                        if r.from_cache && st.is_interactive {
+                            let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                            Io.eprintln!(Term.styled("[replay cache hit, ${ansi.format_duration(r.duration_ms)}]", dim))
+                        }
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("cache error: ${e}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                }
+            } else {
+                match par.parse_par(head_raw) {
+                    Option.Some(spec) => {
+                        for t in spec.targets {
+                            let expanded = par.expand_target_cmd(spec.cmd_template, t)
+                            if !_check_safety!(st, expanded, false) {
+                                return ShellState {
+                                    ..st,
+                                    last_status: 130,
+                                    last_dur_ms: 0,
+                                }
+                            }
+                        }
+                        base_res = par.run_par!(spec, !has_stages)
+                    },
+                    Option.None => {
+                        match st.tape_mode {
+                            tape.TapeMode.Replaying(rpath) => {
+                                match tape.replay_cmd!(rpath, head_raw, !has_stages) {
+                                    Result.Ok(r) => {
+                                        base_res = r
+                                        if st.is_interactive {
+                                            let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                                            Io.eprintln!(Term.styled("[offline replay]", dim))
+                                        }
+                                    },
+                                    Result.Err(e) => {
+                                        Io.eprintln!("replay miss: ${e}")
+                                        return ShellState {
+                                            ..st,
+                                            last_status: 1,
+                                        }
+                                    },
+                                }
+                            },
+                            _ => {
+                                match runner.run_pty!(head_raw, !has_stages) {
+                                    Result.Ok(r) => {
+                                        base_res = r
+                                    },
+                                    Result.Err(e) => {
+                                        Io.eprintln!("sh2: ${e}")
+                                        return ShellState {
+                                            ..st,
+                                            last_status: 127,
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+    if has_stages {
+        match _eval_pipeline_stages!(base_res.plain_out, stages) {
+            Result.Ok(final_txt) => {
+                if final_txt != "" {
+                    Io.println!(final_txt)
+                }
+                let pipe_res = runner.RunResult {
+                    exit_code: base_res.exit_code,
+                    duration_ms: base_res.duration_ms,
+                    raw_out: final_txt + "\n",
+                    plain_out: final_txt + "\n",
+                    from_cache: base_res.from_cache,
+                }
+                return _record!(st, effective, pipe_res)
+            },
+            Result.Err(e) => {
+                Io.eprintln!("pipeline error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    return _record!(st, effective, base_res)
+}
+
+fn main!() -> i64 {
+    let args = Os.args!()
+    var db_path = db.default_db_path!()
+    var tape_path = db.default_tape_path!()
+    var one_shot = ""
+    var i = 1
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            _print_help!()
+            return 0
+        }
+        if a == "--version" {
+            Io.println!("sh2 0.0.1 (Taza)")
+            return 0
+        }
+        if a == "--db" && i + 1 < len(args) {
+            db_path = args[i + 1]
+            i += 2
+            continue
+        }
+        if a == "--cache" && i + 1 < len(args) {
+            tape_path = args[i + 1]
+            i += 2
+            continue
+        }
+        if a == "-c" && i + 1 < len(args) {
+            one_shot = args[i + 1]
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let conn = match db.open_db!(db_path) {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Io.eprintln!("sh2: failed to open db '${db_path}': ${e}")
+            return 1
+        },
+    }
+    let interactive = one_shot == "" && Term.is_tty!()
+    let home = match Os.home_dir!() {
+        Option.Some(h) => h,
+        Option.None => "",
+    }
+    let cwd = Os.cwd!()
+    db.record_dir!(conn, cwd)
+    var st = ShellState {
+        conn: conn,
+        tape_path: tape_path,
+        tape_mode: tape.TapeMode.Off,
+        session_id: "sh2-${Os.pid!()}-${Time.now_ms!()}",
+        author_kind: runner.detect_author!(interactive),
+        home: home,
+        prev_cwd: cwd,
+        last_status: 0,
+        last_dur_ms: 0,
+        dry_mode: false,
+        is_interactive: interactive,
+        cfg: config.empty_config(),
+        applied_cfg_root: "",
+        should_exit: false,
+        exit_code: 0,
+    }
+    st = _apply_project_env!(st)
+    if one_shot != "" {
+        st = _exec_line!(st, one_shot)
+        return if st.should_exit {
+            st.exit_code
+        } else {
+            st.last_status
+        }
+    }
+    // REPL loop: inline raw-mode editor when attached to a TTY, clean line-mode fallback when piped.
+    while !st.should_exit {
+        if interactive {
+            let badge = match st.tape_mode {
+                tape.TapeMode.Recording(_) => "[REC]",
+                tape.TapeMode.Replaying(_) => "[REPLAY]",
+                tape.TapeMode.Off => if st.dry_mode {
+                    "[DRY]"
+                } else {
+                    ""
+                },
+            }
+            match editor.read_line_interactive!(st.conn, Os.cwd!(), st.home, st.last_status, st.last_dur_ms, st.cfg, badge) {
+                Result.Ok(out) => {
+                    match out {
+                        editor.ReadOutcome.Line(line) => {
+                            st = _exec_line!(st, line)
+                        },
+                        editor.ReadOutcome.Eof => break,
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("sh2 editor error: ${e}")
+                    break
+                },
+            }
+        } else {
+            match Io.read_line!() {
+                Option.Some(line) => {
+                    st = _exec_line!(st, line)
+                },
+                Option.None => break,
+            }
+        }
+    }
+    return st.exit_code
+}

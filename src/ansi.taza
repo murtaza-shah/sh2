@@ -1,0 +1,168 @@
+import std.Conv
+import std.Str
+
+// Strip ANSI CSI/OSC escape sequences and normalize CRLF to LF for searchable/pipeable plain output.
+pub fn strip_ansi(raw: str) -> str {
+    let n = len(raw)
+    var parts: [str] = []
+    var chunk_start = 0
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(raw, i)
+        if b == 27 {
+            if i > chunk_start {
+                parts = push(parts, Str.substr(raw, chunk_start, i - chunk_start))
+            }
+            if i + 1 >= n {
+                i += 1
+                chunk_start = i
+                continue
+            }
+            let b1 = Str.byte_at(raw, i + 1)
+            // CSI: ESC [ ... final_byte (0x40..0x7E)
+            if b1 == 91 {
+                var j = i + 2
+                while j < n {
+                    let c = Str.byte_at(raw, j)
+                    if c >= 64 && c <= 126 {
+                        j += 1
+                        break
+                    }
+                    j += 1
+                }
+                i = j
+                chunk_start = i
+                continue
+            }
+            // OSC: ESC ] ... (BEL 0x07 or ST ESC \)
+            if b1 == 93 {
+                var j = i + 2
+                while j < n {
+                    let c = Str.byte_at(raw, j)
+                    if c == 7 {
+                        j += 1
+                        break
+                    }
+                    if c == 27 && j + 1 < n && Str.byte_at(raw, j + 1) == 92 {
+                        j += 2
+                        break
+                    }
+                    j += 1
+                }
+                i = j
+                chunk_start = i
+                continue
+            }
+            // Two-byte ESC sequence (e.g. ESC ( B or ESC = )
+            if b1 == 40 || b1 == 41 {
+                i = if i + 3 <= n {
+                    i + 3
+                } else {
+                    n
+                }
+            } else {
+                i += 2
+            }
+            chunk_start = i
+            continue
+        }
+        if b == 13 {
+            if i > chunk_start {
+                parts = push(parts, Str.substr(raw, chunk_start, i - chunk_start))
+            }
+            i += 1
+            chunk_start = i
+            continue
+        }
+        i += 1
+    }
+    if chunk_start < n {
+        parts = push(parts, Str.substr(raw, chunk_start, n - chunk_start))
+    }
+    return Str.join(parts, "")
+}
+
+// Cap a captured output string to max_len bytes so SQLite history rows stay bounded.
+pub fn cap_bytes(s: str, max_len: i64) -> str {
+    if max_len <= 0 || len(s) <= max_len {
+        return s
+    }
+    return Str.substr(s, 0, max_len)
+}
+
+// Format a duration in milliseconds as a human-friendly badge ("14ms", "1.8s", "2m 05s").
+pub fn format_duration(ms: i64) -> str {
+    if ms < 1000 {
+        return "${ms}ms"
+    }
+    if ms < 60000 {
+        let secs = ms / 1000
+        let tenths = (ms % 1000) / 100
+        return "${secs}.${tenths}s"
+    }
+    let mins = ms / 60000
+    let secs = (ms % 60000) / 1000
+    let pad = if secs < 10 {
+        "0"
+    } else {
+        ""
+    }
+    return "${mins}m ${pad}${secs}s"
+}
+
+// Shorten a working directory path by replacing a matching $HOME prefix with "~".
+pub fn shorten_path(cwd: str, home: str) -> str {
+    if home != "" && cwd == home {
+        return "~"
+    }
+    if home != "" && Str.starts_with(cwd, home + "/") {
+        return "~" + Str.substr(cwd, len(home), len(cwd) - len(home))
+    }
+    return cwd
+}
+
+// Heuristic classifier for mutating/destructive commands (used for provenance tagging and review mode).
+pub fn is_mutating_cmd(raw: str) -> bool {
+    let s = Str.trim(raw)
+    if s == "" {
+        return false
+    }
+    let parts = Str.split(s, " ")
+    let head = parts[0]
+    if head == "rm" || head == "mv" || head == "cp" || head == "chmod" || head == "chown" || head == "mkdir" || head == "rmdir" || head == "touch" || head == "dd" || head == "kill" || head == "killall" || head == "pkill" || head == "sudo" || head == "tee" {
+        return true
+    }
+    if Str.contains(s, " > ") || Str.contains(s, " >> ") {
+        return true
+    }
+    if head == "git" && len(parts) >= 2 {
+        let sub = parts[1]
+        if sub == "push" || sub == "reset" || sub == "rebase" || sub == "clean" || sub == "checkout" || sub == "commit" || sub == "merge" || sub == "rm" {
+            return true
+        }
+    }
+    if head == "kubectl" && len(parts) >= 2 {
+        let sub = parts[1]
+        if sub == "apply" || sub == "delete" || sub == "scale" || sub == "patch" || sub == "edit" || sub == "rollout" {
+            return true
+        }
+    }
+    if head == "docker" && len(parts) >= 2 {
+        let sub = parts[1]
+        if sub == "rm" || sub == "rmi" || sub == "stop" || sub == "kill" || sub == "prune" {
+            return true
+        }
+    }
+    return false
+}
+
+expect strip_ansi("\x1b[32mPASS\x1b[0m\r\nhello") == "PASS\nhello"
+expect strip_ansi("\x1b]0;title\x07ok") == "ok"
+expect format_duration(42) == "42ms"
+expect format_duration(1850) == "1.8s"
+expect format_duration(125000) == "2m 05s"
+expect shorten_path("/home/ada/code/sh2", "/home/ada") == "~/code/sh2"
+expect is_mutating_cmd("rm -rf tmp") == true
+expect is_mutating_cmd("git push --force origin main") == true
+expect is_mutating_cmd("git status") == false
+expect is_mutating_cmd("ls -la") == false

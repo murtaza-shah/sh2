@@ -1,0 +1,278 @@
+import std.Conv
+import std.Db
+import std.Io
+import std.Os
+import std.Str
+import std.Term
+import std.Time
+import ansi
+import config
+import runner
+
+pub table FlowRun {
+    id: i64 primary_key autoincrement,
+    name: str,
+    target: str,
+    state_name: str,
+    snapshot_json: str,
+    is_done: bool,
+    updated_at: i64,
+}
+
+fn _run_step_cmd!(label: str, cmd: str, target: str) -> Result<str, str> {
+    if cmd == "" {
+        return Result.Ok("(skipped)")
+    }
+    let _ = Os.set_env!("SH2_FLOW_TARGET", target)
+    let cyan = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let err_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    let r = runner.run_pty!(cmd, false)?
+    let dur = ansi.format_duration(r.duration_ms)
+    if r.exit_code == 0 {
+        Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✓", ok_s)} ${cmd} ${Term.styled("(${dur})", dim)}")
+        return Result.Ok(Str.trim(r.plain_out))
+    }
+    Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✗ exit ${r.exit_code}", err_s)} ${cmd} ${Term.styled("(${dur})", dim)}")
+    let err_detail = Str.trim(r.plain_out)
+    let msg = if err_detail != "" {
+        "${label} exited ${r.exit_code}: ${ansi.cap_bytes(err_detail, 200)}"
+    } else {
+        "${label} exited ${r.exit_code}"
+    }
+    return Result.Err(msg)
+}
+
+// First-class hybrid Taza state machine for crash-proof, resumable multi-step workflows.
+// Active states run commands automatically; AwaitApproval pauses so M.save persists to sh2.db across disconnects/reboots.
+pub machine! PipelineFlow {
+    context {
+        name: str,
+        target: str,
+        check_cmd: str,
+        stage_cmd: str,
+        run_cmd: str,
+        verify_cmd: str,
+        rollback_cmd: str,
+        steps_completed: i64,
+    }
+
+    state Checking {
+        match _run_step_cmd!("Checking", ctx.check_cmd, ctx.target) {
+            Result.Ok(_) => {
+                ctx.steps_completed += 1
+                Staging
+            },
+            Result.Err(err) => Failed(err),
+        }
+    }
+    state Staging {
+        match _run_step_cmd!("Staging", ctx.stage_cmd, ctx.target) {
+            Result.Ok(summary) => {
+                ctx.steps_completed += 1
+                AwaitApproval(if summary != "" {
+                    summary
+                } else {
+                    "staged ${ctx.target}"
+                })
+            },
+            Result.Err(err) => Failed(err),
+        }
+    }
+    state AwaitApproval(summary: str)
+
+    on AwaitApproval, Approve -> Executing
+    on AwaitApproval, Reject(reason: str) -> Cancelled(reason)
+
+    state Executing {
+        match _run_step_cmd!("Executing", ctx.run_cmd, ctx.target) {
+            Result.Ok(_) => {
+                ctx.steps_completed += 1
+                Verifying
+            },
+            Result.Err(err) => RollingBack(err),
+        }
+    }
+    state Verifying {
+        match _run_step_cmd!("Verifying", ctx.verify_cmd, ctx.target) {
+            Result.Ok(summary) => {
+                ctx.steps_completed += 1
+                Done(if summary != "" {
+                    summary
+                } else {
+                    "completed ${ctx.target}"
+                })
+            },
+            Result.Err(err) => RollingBack(err),
+        }
+    }
+    state RollingBack(reason: str) {
+        let _ = _run_step_cmd!("RollingBack", ctx.rollback_cmd, ctx.target)
+        RolledBack(reason)
+    }
+    state Done(summary: str)
+    state Failed(reason: str)
+    state Cancelled(reason: str)
+    state RolledBack(reason: str)
+}
+
+pub fn ensure_flow_table!(conn: Db.Db) -> Result<i64, str> {
+    return Db.exec!(conn, "CREATE TABLE IF NOT EXISTS FlowRun (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, target TEXT NOT NULL, state_name TEXT NOT NULL, snapshot_json TEXT NOT NULL, is_done INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+}
+
+pub fn state_label(st: PipelineFlowState) -> str {
+    return match st {
+        PipelineFlowState.Checking => "Checking",
+        PipelineFlowState.Staging => "Staging",
+        PipelineFlowState.AwaitApproval(_) => "AwaitApproval",
+        PipelineFlowState.Executing => "Executing",
+        PipelineFlowState.Verifying => "Verifying",
+        PipelineFlowState.RollingBack(_) => "RollingBack",
+        PipelineFlowState.Done(_) => "Done",
+        PipelineFlowState.Failed(_) => "Failed",
+        PipelineFlowState.Cancelled(_) => "Cancelled",
+        PipelineFlowState.RolledBack(_) => "RolledBack",
+    }
+}
+
+pub fn state_detail(st: PipelineFlowState) -> str {
+    return match st {
+        PipelineFlowState.AwaitApproval(s) => s,
+        PipelineFlowState.RollingBack(r) => r,
+        PipelineFlowState.Done(s) => s,
+        PipelineFlowState.Failed(r) => r,
+        PipelineFlowState.Cancelled(r) => r,
+        PipelineFlowState.RolledBack(r) => r,
+        _ => "",
+    }
+}
+
+fn _persist_update!(conn: Db.Db, flow_id: i64, m: PipelineFlow) -> void {
+    let sname = state_label(m.state)
+    let snap = PipelineFlow.save(m)
+    let done = PipelineFlow.is_done(m)
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE FlowRun SET state_name = $sname, snapshot_json = $snap, is_done = $done, updated_at = $now WHERE id = $flow_id }
+}
+
+fn _step_until_pause_or_done!(conn: Db.Db, flow_id: i64, m_in: PipelineFlow) -> PipelineFlow {
+    var m = m_in
+    while !PipelineFlow.is_done(m) && !PipelineFlow.is_waiting(m) {
+        m = PipelineFlow.step!(m)
+        _persist_update!(conn, flow_id, m)
+    }
+    return m
+}
+
+fn _print_pause_or_final!(flow_id: i64, m: PipelineFlow) -> void {
+    let sname = state_label(m.state)
+    let detail = state_detail(m.state)
+    let ylw = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+    let grn = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let red = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    if PipelineFlow.is_waiting(m) {
+        Io.println!("  ${Term.styled("[${sname}] ⏸", ylw)} waiting for event: Approve | Reject  ${Term.styled("(flow #${flow_id} saved to sh2.db)", dim)}")
+        Io.println!("  Resume anytime: :flow send ${flow_id} Approve")
+    } else if sname == "Done" {
+        Io.println!("  ${Term.styled("[Done] ✓", grn)} flow #${flow_id} completed (${m.ctx.steps_completed} steps): ${detail}")
+    } else {
+        Io.println!("  ${Term.styled("[${sname}] ✗", red)} flow #${flow_id}: ${detail}")
+    }
+}
+
+// Start a new crash-proof flow from a sh2.toml [[flow]] definition.
+pub fn start_flow!(conn: Db.Db, def: config.FlowDef, target: str) -> Result<i64, str> {
+    let _ = ensure_flow_table!(conn)?
+    let ctx = PipelineFlowCtx {
+        name: def.name,
+        target: target,
+        check_cmd: def.check_cmd,
+        stage_cmd: def.stage_cmd,
+        run_cmd: def.run_cmd,
+        verify_cmd: def.verify_cmd,
+        rollback_cmd: def.rollback_cmd,
+        steps_completed: 0,
+    }
+    let m0 = PipelineFlow.new(ctx, PipelineFlowState.Checking)
+    let sname = state_label(m0.state)
+    let snap = PipelineFlow.save(m0)
+    let done = false
+    let now = Time.now_ms!()
+    let name = def.name
+    let _ = sql(conn) { INSERT INTO FlowRun(name, target, state_name, snapshot_json, is_done, updated_at) VALUES($name, $target, $sname, $snap, $done, $now) }
+    let rows = sql(conn) { SELECT * FROM FlowRun ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return Result.Err("failed to persist new flow run")
+    }
+    let flow_id = rows[0].id
+    Io.println!("Starting flow #${flow_id} (${def.name}${if target != "" {
+        " " + target
+    } else {
+        ""
+    }})")
+    let m_final = _step_until_pause_or_done!(conn, flow_id, m0)
+    _print_pause_or_final!(flow_id, m_final)
+    return Result.Ok(flow_id)
+}
+
+pub fn load_flow_row!(conn: Db.Db, flow_id: i64) -> Option<FlowRun> {
+    let _ = ensure_flow_table!(conn)
+    let rows = sql(conn) { SELECT * FROM FlowRun WHERE id = $flow_id LIMIT 1 }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return Option.Some(rows[0])
+}
+
+pub fn recent_flows!(conn: Db.Db, limit: i64) -> [FlowRun] {
+    let _ = ensure_flow_table!(conn)
+    return sql(conn) { SELECT * FROM FlowRun ORDER BY id DESC LIMIT $limit }
+}
+
+// Reload a persisted PipelineFlow from sh2.db, send Approve or Reject, and advance to completion.
+pub fn send_flow_event!(conn: Db.Db, flow_id: i64, ev_name: str, reason: str) -> Result<bool, str> {
+    let row = match load_flow_row!(conn, flow_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("flow #${flow_id} not found"),
+    }
+    let m0 = PipelineFlow.load(row.snapshot_json)?
+    if !PipelineFlow.is_waiting(m0) {
+        return Result.Err("flow #${flow_id} is not waiting (current state: ${state_label(m0.state)})")
+    }
+    let low = Str.lower(ev_name)
+    let ev = if low == "approve" {
+        PipelineFlowEvent.Approve
+    } else if low == "reject" || low == "cancel" {
+        PipelineFlowEvent.Reject(if reason != "" {
+            reason
+        } else {
+            "rejected by user"
+        })
+    } else {
+        return Result.Err("unknown event '${ev_name}' (expected: Approve or Reject)")
+    }
+    let m1 = PipelineFlow.send!(m0, ev)
+    _persist_update!(conn, flow_id, m1)
+    let m_final = _step_until_pause_or_done!(conn, flow_id, m1)
+    _print_pause_or_final!(flow_id, m_final)
+    return Result.Ok(true)
+}
+
+// Render a visual flow diagram highlighting the active state.
+pub fn render_graph(current_state: str) -> str {
+    let mark = |name: str| -> str {
+        if name == current_state {
+            return ">> ${name} <<"
+        }
+        return "[${name}]"
+    }
+    var lines: [str] = []
+    lines = push(lines, "  ${mark("Checking")} --> ${mark("Staging")} --> ${mark("AwaitApproval")}")
+    lines = push(lines, "                                 |--(Approve)--> ${mark("Executing")} --> ${mark("Verifying")} --> ${mark("Done")}")
+    lines = push(lines, "                                 |--(Reject)---> ${mark("Cancelled")}")
+    lines = push(lines, "                                                 (on err) --> ${mark("RollingBack")} --> ${mark("RolledBack")}")
+    lines = push(lines, "  (on check/stage err) --> ${mark("Failed")}")
+    return Str.join(lines, "\n")
+}

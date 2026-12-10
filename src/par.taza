@@ -1,0 +1,188 @@
+import std.Fs
+import std.Io
+import std.Os
+import std.Pty
+import std.Str
+import std.Term
+import std.Time
+import ansi
+import pipe
+import runner
+
+pub struct ParSpec {
+    targets: [str],
+    cmd_template: str,
+}
+
+pub struct ParItem {
+    target: str,
+    exit_code: i64,
+    duration_ms: i64,
+    stdout: str,
+}
+
+// Parse `par [a, b, c] { cmd }` or `par [a b c] { cmd }`.
+pub fn parse_par(raw: str) -> Option<ParSpec> {
+    let s = Str.trim(raw)
+    if !Str.starts_with(s, "par ") {
+        return Option.None
+    }
+    let lb = Str.find(s, "[")
+    let rb = Str.find(s, "]")
+    if lb < 0 || rb <= lb {
+        return Option.None
+    }
+    let targets_raw = Str.substr(s, lb + 1, rb - lb - 1)
+    let after_rb = Str.trim(Str.substr(s, rb + 1, len(s) - rb - 1))
+    if !Str.starts_with(after_rb, "{") || !Str.ends_with(after_rb, "}") {
+        return Option.None
+    }
+    let body = Str.trim(Str.substr(after_rb, 1, len(after_rb) - 2))
+    if body == "" {
+        return Option.None
+    }
+    let cleaned = Str.replace(targets_raw, ",", " ")
+    let targets = pipe.tokenize(cleaned)
+    if len(targets) == 0 {
+        return Option.None
+    }
+    return Option.Some(ParSpec {
+        targets: targets,
+        cmd_template: body,
+    })
+}
+
+// Expand `{}` placeholders in a par command template for a given target.
+pub fn expand_target_cmd(template: str, target: str) -> str {
+    if Str.contains(template, "{}") {
+        return Str.replace(template, "{}", target)
+    }
+    return template
+}
+
+fn _run_one_target!(sh: str, target: str, template: str) -> ParItem {
+    let started = Time.now_ms!()
+    let has_placeholder = Str.contains(template, "{}")
+    let cmd = expand_target_cmd(template, target)
+    var opts = Pty.default_options() |> Pty.with_env("SH2_TARGET", target)
+    if !has_placeholder && Fs.is_dir!(target) {
+        opts = Pty.with_cwd(opts, target)
+    }
+    match Pty.open_with!(sh, ["-c", cmd], opts) {
+        Result.Err(err) => {
+            return ParItem {
+                target: target,
+                exit_code: 127,
+                duration_ms: Time.now_ms!() - started,
+                stdout: err,
+            }
+        },
+        Result.Ok(p) => {
+            defer Pty.close!(p)
+            var chunks: [str] = []
+            var cap = 0
+            while true {
+                match Pty.read!(p, 4096) {
+                    Result.Ok(opt) => {
+                        match opt {
+                            Option.Some(ch) => {
+                                if cap < 65536 {
+                                    let take = ansi.cap_bytes(ch, 65536 - cap)
+                                    chunks = push(chunks, take)
+                                    cap += len(take)
+                                }
+                            },
+                            Option.None => break,
+                        }
+                    },
+                    Result.Err(_) => break,
+                }
+            }
+            let code = match Pty.wait_code!(p) {
+                Result.Ok(c) => c,
+                Result.Err(_) => 1,
+            }
+            let plain = ansi.strip_ansi(Str.join(chunks, ""))
+            return ParItem {
+                target: target,
+                exit_code: code,
+                duration_ms: Time.now_ms!() - started,
+                stdout: plain,
+            }
+        },
+    }
+}
+
+fn _first_non_empty_line(text: str) -> str {
+    for l in pipe.to_lines(text) {
+        let t = Str.trim(l)
+        if t != "" {
+            return t
+        }
+    }
+    return "(ok)"
+}
+
+// Execute a ParSpec concurrently across Taza's OS-thread pool and return structured tab-separated results.
+pub fn run_par!(spec: ParSpec, print_pretty: bool) -> runner.RunResult {
+    let started = Time.now_ms!()
+    let sh = runner.backing_shell!()
+    var tasks: [Task<ParItem>] = []
+    for t in spec.targets {
+        let target_copy = t
+        let tmpl = spec.cmd_template
+        let tk = spawn fn() => ParItem {
+            return _run_one_target!(sh, target_copy, tmpl)
+        }
+        tasks = push(tasks, tk)
+    }
+    var results: [ParItem] = []
+    var any_fail = 0
+    for tk in tasks {
+        let item = task_join!(tk)
+        if item.exit_code != 0 && any_fail == 0 {
+            any_fail = item.exit_code
+        }
+        results = push(results, item)
+    }
+    let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let err_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let dim_s = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    var plain_lines: [str] = []
+    var raw_lines: [str] = []
+    for item in results {
+        let summary = _first_non_empty_line(item.stdout)
+        let dur_str = ansi.format_duration(item.duration_ms)
+        let plain_row = "${item.target}\t${item.exit_code}\t${dur_str}\t${summary}"
+        plain_lines = push(plain_lines, plain_row)
+        let badge = if item.exit_code == 0 {
+            Term.styled("✓", ok_s)
+        } else {
+            Term.styled("✗(${item.exit_code})", err_s)
+        }
+        let pretty_row = "  ${item.target}\t${badge}\t${Term.styled(dur_str, dim_s)}\t${summary}"
+        raw_lines = push(raw_lines, pretty_row)
+        if print_pretty {
+            Io.println!(pretty_row)
+        }
+    }
+    let plain_out = Str.join(plain_lines, "\n") + "\n"
+    let raw_out = Str.join(raw_lines, "\n") + "\n"
+    return runner.RunResult {
+        exit_code: any_fail,
+        duration_ms: Time.now_ms!() - started,
+        raw_out: raw_out,
+        plain_out: plain_out,
+        from_cache: false,
+    }
+}
+
+expect match parse_par("par [api, web, worker] { git status -s }") {
+    Option.Some(s) => s.targets == ["api", "web", "worker"] && s.cmd_template == "git status -s",
+    Option.None => false,
+}
+expect match parse_par("par [a b] { echo {} }") {
+    Option.Some(s) => s.targets == ["a", "b"] && expand_target_cmd(s.cmd_template, "a") == "echo a",
+    Option.None => false,
+}
+expect parse_par("echo hello") == Option.None

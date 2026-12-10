@@ -1,0 +1,655 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Os
+import std.Str
+import std.Term
+import ansi
+import config
+import db
+import pipe
+import runner
+
+pub enum ReadOutcome {
+    Line(str),
+    Eof,
+}
+
+fn _truncate_vis(s: str, max_cols: i64) -> str {
+    if max_cols <= 0 {
+        return ""
+    }
+    if len(s) <= max_cols {
+        return s
+    }
+    if max_cols <= 3 {
+        return Str.substr(s, 0, max_cols)
+    }
+    return Str.substr(s, 0, max_cols - 1) + "…"
+}
+
+fn _prev_word_idx(buf: str, cur: i64) -> i64 {
+    var i = cur
+    while i > 0 && Str.byte_at(buf, i - 1) == 32 {
+        i -= 1
+    }
+    while i > 0 && Str.byte_at(buf, i - 1) != 32 {
+        i -= 1
+    }
+    return i
+}
+
+fn _sanitize_paste(raw: str) -> str {
+    let s1 = Str.replace(raw, "\r\n", " ")
+    let s2 = Str.replace(s1, "\n", " ")
+    return Str.replace(s2, "\r", " ")
+}
+
+fn _compute_live_preview!(conn: Db.Db, buf: str) -> [str] {
+    if !Str.contains(buf, "|>") {
+        return []
+    }
+    let parts = pipe.split_pipeline(buf)
+    if len(parts) < 2 {
+        return []
+    }
+    let ref_opt = pipe.parse_run_ref(parts[0])
+    let n = match ref_opt {
+        Option.Some(v) => v,
+        Option.None => return [],
+    }
+    let run_opt = db.get_nth_run!(conn, n)
+    let run = match run_opt {
+        Option.Some(r) => r,
+        Option.None => return ["(no captured run @${n})"],
+    }
+    let stages = Array.drop(parts, 1)
+    for st in stages {
+        if !pipe.is_pure_stage(st) {
+            return ["(live preview paused: effectful stage '${st}')"]
+        }
+    }
+    return match pipe.eval_pure_stages(run.plain_out, stages) {
+        Result.Ok(res) => {
+            let ls = pipe.to_lines(res)
+            if len(ls) == 0 {
+                return ["(empty result)"]
+            }
+            var out: [str] = []
+            let show = if len(ls) > 4 {
+                4
+            } else {
+                len(ls)
+            }
+            var i = 0
+            while i < show {
+                out = push(out, ls[i])
+                i += 1
+            }
+            if len(ls) > 4 {
+                out = push(out, "... (+${len(ls) - 4} more lines)")
+            }
+            out
+        },
+        Result.Err(err) => ["preview: " + err],
+    }
+}
+
+// Alt-screen interactive explorer for captured run output (Ctrl+O).
+// Scroll with Up/Down/PgUp/PgDn, press '/' to filter, Enter to yank the selected line into the prompt, Esc/q to close.
+pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
+    let all_lines = pipe.to_lines(plain_out)
+    let opts = Term.default_options()
+        |> Term.with_alt_screen(true)
+        |> Term.with_hide_cursor(true)
+        |> Term.with_mouse(false)
+    return Term.with_session!(opts, |sess| => {
+        var sz = match Term.size!() {
+            Result.Ok(s) => s,
+            Result.Err(_) => Term.Size {
+                cols: 80,
+                rows: 24,
+            },
+        }
+        var prev = Term.frame(0, 0)
+        var filter = ""
+        var filtering = false
+        var selected = 0
+        var scroll = 0
+        let hdr_style = Term.style()
+            |> Term.fg(Term.Color.Black)
+            |> Term.bg(Term.Color.Cyan)
+            |> Term.bold
+        let sel_style = Term.style()
+            |> Term.fg(Term.Color.Black)
+            |> Term.bg(Term.Color.BrightWhite)
+            |> Term.bold
+        let dim_style = Term.style() |> Term.fg(Term.Color.BrightBlack)
+        let body_style = Term.style()
+        while true {
+            var shown: [str] = []
+            if filter == "" {
+                shown = all_lines
+            } else {
+                let low_f = Str.lower(filter)
+                for l in all_lines {
+                    if Str.contains(Str.lower(l), low_f) {
+                        shown = push(shown, l)
+                    }
+                }
+            }
+            let view_h = if sz.rows > 3 {
+                sz.rows - 2
+            } else {
+                1
+            }
+            if selected >= len(shown) {
+                selected = if len(shown) > 0 {
+                    len(shown) - 1
+                } else {
+                    0
+                }
+            }
+            if selected < scroll {
+                scroll = selected
+            }
+            if selected >= scroll + view_h {
+                scroll = selected - view_h + 1
+            }
+            var ops: [Term.DrawOp] = []
+            ops = push(ops, Term.op_fill(0, 0, sz.cols, 1, " ", hdr_style))
+            ops = push(ops, Term.op_text(1, 0, _truncate_vis("sh2 inspector: ${title} (${len(shown)}/${len(all_lines)} lines)", sz.cols - 2), hdr_style))
+            var r = 0
+            while r < view_h {
+                let idx = scroll + r
+                if idx < len(shown) {
+                    let st = if idx == selected {
+                        sel_style
+                    } else {
+                        body_style
+                    }
+                    if idx == selected {
+                        ops = push(ops, Term.op_fill(0, r + 1, sz.cols, 1, " ", sel_style))
+                    }
+                    ops = push(ops, Term.op_text(1, r + 1, _truncate_vis(shown[idx], sz.cols - 2), st))
+                }
+                r += 1
+            }
+            let footer = if filtering {
+                "filter: /${filter}_  (Enter: done, Esc: clear)"
+            } else {
+                "Up/Down: move  /: filter  Enter: insert line into prompt  q/Esc: close"
+            }
+            ops = push(ops, Term.op_text(1, sz.rows - 1, _truncate_vis(footer, sz.cols - 2), dim_style))
+            let next = Term.build_frame(sz.cols, sz.rows, ops, Term.Cursor {
+                col: 0,
+                row: 0,
+                shape: Term.CursorShape.Hidden,
+            })
+            prev = Term.present!(sess, prev, next)?
+            match Term.poll_event!(sess, -1)? {
+                Option.None => {},
+                Option.Some(ev) => {
+                    match ev {
+                        Term.Event.Resize(nsz) => {
+                            sz = nsz
+                        },
+                        Term.Event.Key(ke) => {
+                            if filtering {
+                                match ke.key {
+                                    Term.Key.Enter => {
+                                        filtering = false
+                                    },
+                                    Term.Key.Esc => {
+                                        filtering = false
+                                        filter = ""
+                                        selected = 0
+                                        scroll = 0
+                                    },
+                                    Term.Key.Backspace => {
+                                        if len(filter) > 0 {
+                                            filter = Str.substr(filter, 0, len(filter) - 1)
+                                        }
+                                    },
+                                    Term.Key.Char(ch) if !ke.mods.ctrl && !ke.mods.alt => {
+                                        filter = filter + ch
+                                        selected = 0
+                                        scroll = 0
+                                    },
+                                    _ => {},
+                                }
+                            } else {
+                                match ke.key {
+                                    Term.Key.Esc => return Result.Ok(Option.None),
+                                    Term.Key.Char(ch) => {
+                                        if ch == "q" || (ch == "c" && ke.mods.ctrl) {
+                                            return Result.Ok(Option.None)
+                                        } else if ch == "/" {
+                                            filtering = true
+                                        } else if ch == "k" {
+                                            if selected > 0 {
+                                                selected -= 1
+                                            }
+                                        } else if ch == "j" {
+                                            if selected + 1 < len(shown) {
+                                                selected += 1
+                                            }
+                                        }
+                                    },
+                                    Term.Key.Up => {
+                                        if selected > 0 {
+                                            selected -= 1
+                                        }
+                                    },
+                                    Term.Key.Down => {
+                                        if selected + 1 < len(shown) {
+                                            selected += 1
+                                        }
+                                    },
+                                    Term.Key.PageUp => {
+                                        selected = if selected > view_h {
+                                            selected - view_h
+                                        } else {
+                                            0
+                                        }
+                                    },
+                                    Term.Key.PageDown => {
+                                        let nxt = selected + view_h
+                                        selected = if nxt < len(shown) {
+                                            nxt
+                                        } else if len(shown) > 0 {
+                                            len(shown) - 1
+                                        } else {
+                                            0
+                                        }
+                                    },
+                                    Term.Key.Enter => {
+                                        if len(shown) > 0 && selected < len(shown) {
+                                            return Result.Ok(Option.Some(shown[selected]))
+                                        }
+                                        return Result.Ok(Option.None)
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        Term.Event.Eof => return Result.Ok(Option.None),
+                        _ => {},
+                    }
+                },
+            }
+        }
+        return Result.Ok(Option.None)
+    })
+}
+
+fn _render_inline!(sess: Term.Session, cols: i64, prompt_ansi: str, prompt_vis: i64, buf: str, cursor: i64, drawer_title: str, drawer_lines: [str], highlight_idx: i64) -> Result<i64, str> {
+    let dim_sgr = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    let hl_sgr = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let cyan_sgr = Term.style() |> Term.fg(Term.Color.Cyan)
+    var out = "\x1b[?2026h\r\x1b[J" + prompt_ansi + buf
+    var extra_rows = 0
+    if drawer_title != "" || len(drawer_lines) > 0 {
+        out = out + "\r\n" + Term.styled(_truncate_vis("─ " + drawer_title + " ─", cols - 1), cyan_sgr)
+        extra_rows += 1
+        var idx = 0
+        for dl in drawer_lines {
+            let line_txt = _truncate_vis("  " + dl, cols - 1)
+            let styled = if idx == highlight_idx {
+                Term.styled(line_txt, hl_sgr)
+            } else {
+                Term.styled(line_txt, dim_sgr)
+            }
+            out = out + "\r\n" + styled
+            extra_rows += 1
+            idx += 1
+        }
+    }
+    if extra_rows > 0 {
+        out = out + "\x1b[${extra_rows}A"
+    }
+    let target_col = prompt_vis + cursor
+    out = out + "\r"
+    if target_col > 0 {
+        out = out + "\x1b[${target_col}C"
+    }
+    out = out + "\x1b[?2026l"
+    return Term.write!(sess, out)
+}
+
+// Inline raw-mode prompt with async git branch badge, history navigation, live pure |> preview, Ctrl+R SQL drawer, and Ctrl+O inspector.
+pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64, last_dur_ms: i64, cfg: config.ProjectConfig, mode_badge: str) -> Result<ReadOutcome, str> {
+    // Spawn async git branch check before entering raw mode so prompt appears in <1ms.
+    let branch_cell = cell_new!("")
+    let branch_task = spawn fn() => i64 {
+        let br = runner.git_branch!()
+        if br != "" {
+            cell_set!(branch_cell, br)
+            Term.wake!()
+        }
+        return 0
+    }
+    let hist_rows = db.recent_runs!(conn, 100)
+    var hist_cmds: [str] = []
+    for r in hist_rows {
+        hist_cmds = push(hist_cmds, r.cmd)
+    }
+    var buf = ""
+    var cursor = 0
+    var hist_idx = -1
+    var saved_buf = ""
+    var searching = false
+    var search_query = ""
+    var search_sel = 0
+    var search_hits: [db.CommandRun] = []
+    let short_cwd = ansi.shorten_path(cwd, home)
+    let arrow_style = if last_status == 0 {
+        Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    } else {
+        Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    }
+    let path_style = Term.style() |> Term.fg(Term.Color.Blue) |> Term.bold
+    let br_style = Term.style() |> Term.fg(Term.Color.Magenta)
+    let dim_style = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    let opts = Term.default_options()
+        |> Term.with_alt_screen(false)
+        |> Term.with_bracketed_paste(true)
+        |> Term.with_hide_cursor(false)
+        |> Term.with_mouse(false)
+    var keep_editing = true
+    var outcome = ReadOutcome.Eof
+    while keep_editing {
+        let sess = Term.enter!(opts)?
+        var cols = match Term.size!() {
+            Result.Ok(s) => s.cols,
+            Result.Err(_) => 80,
+        }
+        var need_inspector = false
+        // Print context header line (cwd, guards/tasks/flows badge, mode badge, last duration)
+        let badge_style = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+        var hdr = Term.styled(short_cwd, path_style)
+        let br0 = cell_get!(branch_cell)
+        if br0 != "" {
+            hdr = hdr + " " + Term.styled("(${br0})", br_style)
+        }
+        if mode_badge != "" {
+            hdr = hdr + " " + Term.styled(mode_badge, badge_style)
+        }
+        if cfg.root != "" {
+            hdr = hdr + " " + Term.styled("[sh2.toml: ${len(cfg.guards)}g/${len(cfg.tasks)}t/${len(cfg.flows)}f]", dim_style)
+        }
+        if last_dur_ms >= 200 {
+            hdr = hdr + " " + Term.styled(ansi.format_duration(last_dur_ms), dim_style)
+        }
+        let _ = Term.write!(sess, "\r\x1b[K" + hdr + "\r\n")
+        let prompt_ansi = Term.styled("sh2", dim_style) + " " + Term.styled("❯ ", arrow_style)
+        let prompt_vis = 6
+        var loop_active = true
+        while loop_active {
+            var drawer_title = ""
+            var drawer_lines: [str] = []
+            var hl = -1
+            if searching {
+                drawer_title = "Ctrl+R SQL history: ${search_query}"
+                search_hits = db.search_runs!(conn, search_query, cwd, 5)
+                if search_sel >= len(search_hits) {
+                    search_sel = if len(search_hits) > 0 {
+                        len(search_hits) - 1
+                    } else {
+                        0
+                    }
+                }
+                for hit in search_hits {
+                    let badge = if hit.exit_code == 0 {
+                        "✓"
+                    } else {
+                        "✗"
+                    }
+                    let tag = if hit.cwd == cwd {
+                        "●"
+                    } else {
+                        "·"
+                    }
+                    drawer_lines = push(drawer_lines, "${tag} ${badge} ${hit.cmd}")
+                }
+                if len(drawer_lines) == 0 {
+                    drawer_lines = push(drawer_lines, "(no matches)")
+                } else {
+                    hl = search_sel
+                }
+            } else {
+                let prev_lines = _compute_live_preview!(conn, buf)
+                if len(prev_lines) > 0 {
+                    drawer_title = "live preview (pure |>)"
+                    drawer_lines = prev_lines
+                }
+            }
+            let _ = _render_inline!(sess, cols, prompt_ansi, prompt_vis, buf, cursor, drawer_title, drawer_lines, hl)
+            match Term.poll_event!(sess, -1)? {
+                Option.None => {},
+                Option.Some(ev) => {
+                    match ev {
+                        Term.Event.Resize(sz) => {
+                            cols = sz.cols
+                        },
+                        Term.Event.Wake => {
+                            // Async git branch arrived: update header line above cursor if non-empty
+                            let br = cell_get!(branch_cell)
+                            if br != "" {
+                                var nhdr = Term.styled(short_cwd, path_style) + " " + Term.styled("(${br})", br_style)
+                                if mode_badge != "" {
+                                    nhdr = nhdr + " " + Term.styled(mode_badge, badge_style)
+                                }
+                                if cfg.root != "" {
+                                    nhdr = nhdr + " " + Term.styled("[sh2.toml: ${len(cfg.guards)}g/${len(cfg.tasks)}t/${len(cfg.flows)}f]", dim_style)
+                                }
+                                if last_dur_ms >= 200 {
+                                    nhdr = nhdr + " " + Term.styled(ansi.format_duration(last_dur_ms), dim_style)
+                                }
+                                let _ = Term.write!(sess, "\x1b[1A\r\x1b[K" + nhdr + "\r\n")
+                            }
+                        },
+                        Term.Event.Eof => {
+                            let _ = Term.write!(sess, "\r\x1b[J\r\n")
+                            outcome = ReadOutcome.Eof
+                            loop_active = false
+                            keep_editing = false
+                        },
+                        Term.Event.Paste(text) => {
+                            let clean = _sanitize_paste(text)
+                            if searching {
+                                search_query = search_query + clean
+                                search_sel = 0
+                            } else {
+                                let left = Str.substr(buf, 0, cursor)
+                                let right = Str.substr(buf, cursor, len(buf) - cursor)
+                                buf = left + clean + right
+                                cursor += len(clean)
+                            }
+                        },
+                        Term.Event.Key(ke) => {
+                            if searching {
+                                match ke.key {
+                                    Term.Key.Esc => {
+                                        searching = false
+                                    },
+                                    Term.Key.Enter => {
+                                        if len(search_hits) > 0 && search_sel < len(search_hits) {
+                                            buf = search_hits[search_sel].cmd
+                                            cursor = len(buf)
+                                        }
+                                        searching = false
+                                    },
+                                    Term.Key.Up => {
+                                        if search_sel > 0 {
+                                            search_sel -= 1
+                                        }
+                                    },
+                                    Term.Key.Down => {
+                                        if search_sel + 1 < len(search_hits) {
+                                            search_sel += 1
+                                        }
+                                    },
+                                    Term.Key.Backspace => {
+                                        if len(search_query) > 0 {
+                                            search_query = Str.substr(search_query, 0, len(search_query) - 1)
+                                            search_sel = 0
+                                        }
+                                    },
+                                    Term.Key.Char(ch) => {
+                                        if ke.mods.ctrl && ch == "c" {
+                                            searching = false
+                                        } else if ke.mods.ctrl && ch == "r" {
+                                            if len(search_hits) > 0 {
+                                                search_sel = (search_sel + 1) % len(search_hits)
+                                            }
+                                        } else if !ke.mods.ctrl && !ke.mods.alt {
+                                            search_query = search_query + ch
+                                            search_sel = 0
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            } else {
+                                match ke.key {
+                                    Term.Key.Enter => {
+                                        let _ = _render_inline!(sess, cols, prompt_ansi, prompt_vis, buf, len(buf), "", [], -1)
+                                        let _ = Term.write!(sess, "\r\n")
+                                        outcome = ReadOutcome.Line(buf)
+                                        loop_active = false
+                                        keep_editing = false
+                                    },
+                                    Term.Key.Char(ch) => {
+                                        if ke.mods.ctrl && ch == "c" {
+                                            let _ = _render_inline!(sess, cols, prompt_ansi, prompt_vis, buf, len(buf), "", [], -1)
+                                            let _ = Term.write!(sess, "^C\r\n")
+                                            buf = ""
+                                            cursor = 0
+                                            hist_idx = -1
+                                            outcome = ReadOutcome.Line("")
+                                            loop_active = false
+                                            keep_editing = false
+                                        } else if ke.mods.ctrl && ch == "d" {
+                                            if buf == "" {
+                                                let _ = Term.write!(sess, "\r\x1b[J\r\n")
+                                                outcome = ReadOutcome.Eof
+                                                loop_active = false
+                                                keep_editing = false
+                                            } else if cursor < len(buf) {
+                                                buf = Str.substr(buf, 0, cursor) + Str.substr(buf, cursor + 1, len(buf) - cursor - 1)
+                                            }
+                                        } else if ke.mods.ctrl && ch == "r" {
+                                            searching = true
+                                            search_query = ""
+                                            search_sel = 0
+                                        } else if ke.mods.ctrl && ch == "o" {
+                                            need_inspector = true
+                                            loop_active = false
+                                        } else if ke.mods.ctrl && ch == "l" {
+                                            let _ = Term.write!(sess, Term.clear_screen() + hdr + "\r\n")
+                                        } else if ke.mods.ctrl && ch == "a" {
+                                            cursor = 0
+                                        } else if ke.mods.ctrl && ch == "e" {
+                                            cursor = len(buf)
+                                        } else if ke.mods.ctrl && ch == "u" {
+                                            buf = Str.substr(buf, cursor, len(buf) - cursor)
+                                            cursor = 0
+                                        } else if ke.mods.ctrl && ch == "k" {
+                                            buf = Str.substr(buf, 0, cursor)
+                                        } else if ke.mods.ctrl && ch == "w" {
+                                            let prev_i = _prev_word_idx(buf, cursor)
+                                            buf = Str.substr(buf, 0, prev_i) + Str.substr(buf, cursor, len(buf) - cursor)
+                                            cursor = prev_i
+                                        } else if !ke.mods.ctrl && !ke.mods.alt {
+                                            let left = Str.substr(buf, 0, cursor)
+                                            let right = Str.substr(buf, cursor, len(buf) - cursor)
+                                            buf = left + ch + right
+                                            cursor += len(ch)
+                                        }
+                                    },
+                                    Term.Key.Home => {
+                                        cursor = 0
+                                    },
+                                    Term.Key.End => {
+                                        cursor = len(buf)
+                                    },
+                                    Term.Key.Left => {
+                                        if cursor > 0 {
+                                            cursor -= 1
+                                        }
+                                    },
+                                    Term.Key.Right => {
+                                        if cursor < len(buf) {
+                                            cursor += 1
+                                        }
+                                    },
+                                    Term.Key.Up => {
+                                        if len(hist_cmds) > 0 {
+                                            if hist_idx < 0 {
+                                                saved_buf = buf
+                                                hist_idx = 0
+                                            } else if hist_idx + 1 < len(hist_cmds) {
+                                                hist_idx += 1
+                                            }
+                                            buf = hist_cmds[hist_idx]
+                                            cursor = len(buf)
+                                        }
+                                    },
+                                    Term.Key.Down => {
+                                        if hist_idx >= 0 {
+                                            if hist_idx == 0 {
+                                                hist_idx = -1
+                                                buf = saved_buf
+                                            } else {
+                                                hist_idx -= 1
+                                                buf = hist_cmds[hist_idx]
+                                            }
+                                            cursor = len(buf)
+                                        }
+                                    },
+                                    Term.Key.Backspace => {
+                                        if cursor > 0 {
+                                            buf = Str.substr(buf, 0, cursor - 1) + Str.substr(buf, cursor, len(buf) - cursor)
+                                            cursor -= 1
+                                        }
+                                    },
+                                    Term.Key.Delete => {
+                                        if cursor < len(buf) {
+                                            buf = Str.substr(buf, 0, cursor) + Str.substr(buf, cursor + 1, len(buf) - cursor - 1)
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+        Term.leave!(sess)
+        if need_inspector {
+            match db.get_nth_run!(conn, 1) {
+                Option.Some(run) => {
+                    match inspect_output!(run.cmd, run.plain_out) {
+                        Result.Ok(picked_opt) => {
+                            match picked_opt {
+                                Option.Some(picked) => {
+                                    let left = Str.substr(buf, 0, cursor)
+                                    let right = Str.substr(buf, cursor, len(buf) - cursor)
+                                    buf = left + picked + right
+                                    cursor += len(picked)
+                                },
+                                Option.None => {},
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                },
+                Option.None => {},
+            }
+        }
+    }
+    let _ = task_join!(branch_task)
+    return Result.Ok(outcome)
+}

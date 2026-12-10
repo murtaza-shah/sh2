@@ -1,0 +1,342 @@
+import std.Map
+import std.Regex
+import std.Str
+
+pub struct Guard {
+    name: str,
+    match_cmd: str,
+    action: str,
+    author: str,
+    only_mutating: bool,
+    message: str,
+}
+
+pub struct FlowDef {
+    name: str,
+    check_cmd: str,
+    stage_cmd: str,
+    run_cmd: str,
+    verify_cmd: str,
+    rollback_cmd: str,
+}
+
+pub struct ProjectConfig {
+    root: str,
+    env: Map<str, str>,
+    tasks: Map<str, str>,
+    guards: [Guard],
+    flows: [FlowDef],
+}
+
+pub enum GuardDecision {
+    Allow,
+    Warn((str, str)),
+    Confirm((str, str)),
+    Deny((str, str)),
+}
+
+pub fn empty_config() -> ProjectConfig {
+    let empty_env: Map<str, str> = Map.new()
+    let empty_tasks: Map<str, str> = Map.new()
+    let empty_guards: [Guard] = []
+    let empty_flows: [FlowDef] = []
+    return ProjectConfig {
+        root: "",
+        env: empty_env,
+        tasks: empty_tasks,
+        guards: empty_guards,
+        flows: empty_flows,
+    }
+}
+
+fn _unquote(raw: str) -> str {
+    let s = Str.trim(raw)
+    if len(s) >= 2 {
+        let first = Str.byte_at(s, 0)
+        let last = Str.byte_at(s, len(s) - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return Str.substr(s, 1, len(s) - 2)
+        }
+    }
+    return s
+}
+
+fn _strip_comment(line: str) -> str {
+    let n = len(line)
+    var in_dq = false
+    var in_sq = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(line, i)
+        if b == 34 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 35 && !in_dq && !in_sq {
+            return Str.substr(line, 0, i)
+        }
+        i += 1
+    }
+    return line
+}
+
+fn _empty_guard() -> Guard {
+    return Guard {
+        name: "unnamed",
+        match_cmd: "",
+        action: "warn",
+        author: "",
+        only_mutating: false,
+        message: "",
+    }
+}
+
+fn _empty_flow() -> FlowDef {
+    return FlowDef {
+        name: "",
+        check_cmd: "",
+        stage_cmd: "",
+        run_cmd: "",
+        verify_cmd: "",
+        rollback_cmd: "",
+    }
+}
+
+// Parse a sh2.toml file into env vars, project tasks, [[guard]] rules, and [[flow]] definitions.
+pub fn parse_config(root: str, src: str) -> ProjectConfig {
+    var env: Map<str, str> = Map.new()
+    var tasks: Map<str, str> = Map.new()
+    var guards: [Guard] = []
+    var flows: [FlowDef] = []
+    var section = ""
+    var has_guard = false
+    var cur = _empty_guard()
+    var has_flow = false
+    var cur_flow = _empty_flow()
+    let lines = Str.split(src, "\n")
+    for raw_line in lines {
+        let line = Str.trim(_strip_comment(raw_line))
+        if line == "" {
+            continue
+        }
+        if line == "[env]" {
+            if has_guard {
+                guards = push(guards, cur)
+                has_guard = false
+            }
+            if has_flow {
+                flows = push(flows, cur_flow)
+                has_flow = false
+            }
+            section = "env"
+            continue
+        }
+        if line == "[tasks]" {
+            if has_guard {
+                guards = push(guards, cur)
+                has_guard = false
+            }
+            if has_flow {
+                flows = push(flows, cur_flow)
+                has_flow = false
+            }
+            section = "tasks"
+            continue
+        }
+        if line == "[[guard]]" {
+            if has_guard {
+                guards = push(guards, cur)
+            }
+            if has_flow {
+                flows = push(flows, cur_flow)
+                has_flow = false
+            }
+            cur = _empty_guard()
+            has_guard = true
+            section = "guard"
+            continue
+        }
+        if line == "[[flow]]" {
+            if has_guard {
+                guards = push(guards, cur)
+                has_guard = false
+            }
+            if has_flow {
+                flows = push(flows, cur_flow)
+            }
+            cur_flow = _empty_flow()
+            has_flow = true
+            section = "flow"
+            continue
+        }
+        if Str.starts_with(line, "[") {
+            if has_guard {
+                guards = push(guards, cur)
+                has_guard = false
+            }
+            if has_flow {
+                flows = push(flows, cur_flow)
+                has_flow = false
+            }
+            section = ""
+            continue
+        }
+        let eq = Str.find(line, "=")
+        if eq <= 0 {
+            continue
+        }
+        let key = Str.trim(Str.substr(line, 0, eq))
+        let val = _unquote(Str.substr(line, eq + 1, len(line) - eq - 1))
+        if section == "env" {
+            env = Map.set(env, key, val)
+        } else if section == "tasks" {
+            tasks = Map.set(tasks, key, val)
+        } else if section == "guard" && has_guard {
+            if key == "name" {
+                cur = Guard {
+                    ..cur,
+                    name: val,
+                }
+            } else if key == "match_cmd" {
+                cur = Guard {
+                    ..cur,
+                    match_cmd: val,
+                }
+            } else if key == "action" {
+                cur = Guard {
+                    ..cur,
+                    action: Str.lower(val),
+                }
+            } else if key == "author" {
+                cur = Guard {
+                    ..cur,
+                    author: Str.lower(val),
+                }
+            } else if key == "mutating" {
+                cur = Guard {
+                    ..cur,
+                    only_mutating: val == "true",
+                }
+            } else if key == "message" {
+                cur = Guard {
+                    ..cur,
+                    message: val,
+                }
+            }
+        } else if section == "flow" && has_flow {
+            if key == "name" {
+                cur_flow = FlowDef {
+                    ..cur_flow,
+                    name: val,
+                }
+            } else if key == "check" {
+                cur_flow = FlowDef {
+                    ..cur_flow,
+                    check_cmd: val,
+                }
+            } else if key == "stage" {
+                cur_flow = FlowDef {
+                    ..cur_flow,
+                    stage_cmd: val,
+                }
+            } else if key == "run" {
+                cur_flow = FlowDef {
+                    ..cur_flow,
+                    run_cmd: val,
+                }
+            } else if key == "verify" {
+                cur_flow = FlowDef {
+                    ..cur_flow,
+                    verify_cmd: val,
+                }
+            } else if key == "rollback" {
+                cur_flow = FlowDef {
+                    ..cur_flow,
+                    rollback_cmd: val,
+                }
+            }
+        }
+    }
+    if has_guard {
+        guards = push(guards, cur)
+    }
+    if has_flow {
+        flows = push(flows, cur_flow)
+    }
+    return ProjectConfig {
+        root: root,
+        env: env,
+        tasks: tasks,
+        guards: guards,
+        flows: flows,
+    }
+}
+
+pub fn find_flow(cfg: ProjectConfig, name: str) -> Option<FlowDef> {
+    for f in cfg.flows {
+        if f.name == name {
+            return Option.Some(f)
+        }
+    }
+    return Option.None
+}
+
+fn _guard_matches(g: Guard, cmd: str, author: str, mutating: bool) -> bool {
+    if g.author != "" && g.author != Str.lower(author) {
+        return false
+    }
+    if g.only_mutating && !mutating {
+        return false
+    }
+    if g.match_cmd != "" {
+        return match Regex.compile(g.match_cmd) {
+            Result.Ok(re) => Regex.is_match(re, cmd),
+            Result.Err(_) => Str.contains(cmd, g.match_cmd),
+        }
+    }
+    return g.only_mutating || g.author != ""
+}
+
+// Evaluate all [[guard]] rules against a command; returns the strongest triggered action (Deny > Confirm > Warn > Allow).
+pub fn check_guards(cfg: ProjectConfig, cmd: str, author: str, mutating: bool) -> GuardDecision {
+    var best = GuardDecision.Allow
+    var best_rank = 0
+    for g in cfg.guards {
+        if !_guard_matches(g, cmd, author, mutating) {
+            continue
+        }
+        let msg = if g.message != "" {
+            g.message
+        } else {
+            "Guard '${g.name}' triggered"
+        }
+        if g.action == "deny" && best_rank < 3 {
+            best = GuardDecision.Deny((g.name, msg))
+            best_rank = 3
+        } else if g.action == "confirm" && best_rank < 2 {
+            best = GuardDecision.Confirm((g.name, msg))
+            best_rank = 2
+        } else if best_rank < 1 {
+            best = GuardDecision.Warn((g.name, msg))
+            best_rank = 1
+        }
+    }
+    return best
+}
+
+expect {
+    let toml = "[env]\nNODE_ENV = \"dev\"\n[tasks]\ncheck = \"taza test\"\n[[guard]]\nname = \"no-force\"\nmatch_cmd = \"git push.*--force\"\naction = \"deny\"\nmessage = \"No force push\"\n[[guard]]\nname = \"agent-mut\"\nauthor = \"agent\"\nmutating = true\naction = \"confirm\"\nmessage = \"Approve agent write\"\n[[flow]]\nname = \"release\"\ncheck = \"echo check\"\nstage = \"echo stage\"\nrun = \"echo deploy\"\nverify = \"echo ok\"\nrollback = \"echo rollback\"\n"
+    let cfg = parse_config("/repo", toml)
+    let d1 = check_guards(cfg, "git push --force origin main", "human", true)
+    let d2 = check_guards(cfg, "rm -rf tmp", "agent", true)
+    let d3 = check_guards(cfg, "git status", "agent", false)
+    let ok1 = Map.get(cfg.tasks, "check") == Option.Some("taza test")
+    let ok2 = d1 == GuardDecision.Deny(("no-force", "No force push"))
+    let ok3 = d2 == GuardDecision.Confirm(("agent-mut", "Approve agent write"))
+    let ok4 = d3 == GuardDecision.Allow
+    let ok5 = match find_flow(cfg, "release") {
+        Option.Some(f) => f.check_cmd == "echo check" && f.run_cmd == "echo deploy" && f.rollback_cmd == "echo rollback",
+        Option.None => false,
+    }
+    ok1 && ok2 && ok3 && ok4 && ok5
+}

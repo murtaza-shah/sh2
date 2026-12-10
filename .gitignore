@@ -1,0 +1,22 @@
+# Build artifacts
+/sh2
+/dist/
+/bin/
+a.out
+*.o
+*.ll
+
+# Taza local AST DB & compiler cache
+/.taza/
+*.db
+*.db-shm
+*.db-wal
+*.tape
+*.tape-shm
+*.tape-wal
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+*~

@@ -1,0 +1,16 @@
+name = "sh2"
+version = "0.0.1"
+entry = "src/main.taza"
+target = "host"
+
+[[rule]]
+name = "pure-core-is-pure"
+files = "src/ansi.taza"
+forbid_impure = true
+message = "src/ansi.taza must remain pure"
+
+[[rule]]
+name = "config-parser-is-pure"
+files = "src/config.taza"
+forbid_impure = true
+message = "src/config.taza must remain pure"

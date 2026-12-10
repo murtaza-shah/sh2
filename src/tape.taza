@@ -1,0 +1,118 @@
+import std.Db
+import std.Io
+import std.Json
+import std.Os
+import std.Regex
+import std.Replay
+import std.Str
+import std.Term
+import std.Time
+import ansi
+import runner
+
+pub enum TapeMode {
+    Off,
+    Recording(str),
+    Replaying(str),
+}
+
+struct TapeKey {
+    cmd: str,
+}
+
+struct TapePayload {
+    exit_code: i64,
+    raw_out: str,
+    plain_out: str,
+}
+
+// Scrub common inline credentials (Bearer tokens, API keys, passwords) from shell command strings or output.
+pub fn scrub_secrets(text: str) -> str {
+    var out = text
+    let pats = ["Bearer [A-Za-z0-9._-]+", "Basic [A-Za-z0-9+/=]+", "sk-[A-Za-z0-9_-]{8,}", "ghp_[A-Za-z0-9_]{8,}", "(password|passwd|token|secret|api_key)=[^[:space:]\"']+"]
+    for pat in pats {
+        match Regex.compile_icase(pat) {
+            Result.Ok(re) => {
+                out = Regex.replace_all(re, out, "[REDACTED]")
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return out
+}
+
+fn _tape_policy() -> Replay.Policy {
+    let base = Replay.default_policy()
+    return Replay.Policy {
+        ..base,
+        ttl_ms: 0,
+    }
+}
+
+// Record a completed command run into a std.Replay tape with secret redaction.
+pub fn record_entry!(tape_path: str, cmd: str, res: runner.RunResult) -> Result<bool, str> {
+    let tape = Replay.open_with!(tape_path, Replay.Mode.Record, _tape_policy())?
+    let key = TapeKey {
+        cmd: scrub_secrets(cmd),
+    }
+    let payload = TapePayload {
+        exit_code: res.exit_code,
+        raw_out: scrub_secrets(res.raw_out),
+        plain_out: scrub_secrets(res.plain_out),
+    }
+    let _ = Replay.call!(tape, "sh2.session", key, || Result.Ok(payload))?
+    return Result.Ok(true)
+}
+
+// Replay a command strictly offline from a recorded std.Replay tape (zero side effects).
+pub fn replay_cmd!(tape_path: str, cmd: str, stream_to_stdout: bool) -> Result<runner.RunResult, str> {
+    let started = Time.now_ms!()
+    let tape = Replay.open_with!(tape_path, Replay.Mode.Replay, _tape_policy())?
+    let key = TapeKey {
+        cmd: scrub_secrets(cmd),
+    }
+    let res: TapePayload = Replay.call!(tape, "sh2.session", key, || Result.Err("offline replay miss for '${cmd}'"))?
+    if stream_to_stdout && res.raw_out != "" {
+        Io.print!(res.raw_out)
+    }
+    return Result.Ok(runner.RunResult {
+        exit_code: res.exit_code,
+        duration_ms: Time.now_ms!() - started,
+        raw_out: res.raw_out,
+        plain_out: res.plain_out,
+        from_cache: true,
+    })
+}
+
+// Return statistics for a tape file.
+pub fn tape_stats!(tape_path: str) -> Result<Replay.Stats, str> {
+    let tape = Replay.open_with!(tape_path, Replay.Mode.Replay, _tape_policy())?
+    return Result.Ok(Replay.stats!(tape))
+}
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+// List recorded commands inside a tape file.
+pub fn list_tape_cmds!(tape_path: str) -> Result<[str], str> {
+    let conn = Db.open!(tape_path)?
+    let st = taza_db_prepare!(conn, "SELECT input_json FROM _taza_replay_tape WHERE op = 'sh2.session' ORDER BY id ASC")
+    var out: [str] = []
+    while taza_db_step!(st) == 1 {
+        let raw_in = taza_db_col_str(st, 0)
+        match Json.parse(raw_in) {
+            Result.Ok(doc) => {
+                let c = Json.str_or(doc, "cmd", raw_in)
+                out = push(out, c)
+            },
+            Result.Err(_) => {
+                out = push(out, raw_in)
+            },
+        }
+    }
+    return Result.Ok(out)
+}
+
+expect scrub_secrets("curl -H 'Authorization: Bearer secret_abc_123' https://api") == "curl -H 'Authorization: [REDACTED]' https://api"
+expect scrub_secrets("export token=mysecret123 ok") == "export [REDACTED] ok"

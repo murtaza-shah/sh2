@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.0.1)'
+        required: true
+        default: 'v0.0.1'
+
+permissions: {}
+
+env:
+  TAZA_REPO: murtaza-shah/taza
+  TAZA_RELEASE: v0.0.2
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            taza_sha256: e066ea78c40e9071a541040338370d44808b8352331348015dfaa434b5201ded
+          - os: ubuntu-latest
+            target: linux-amd64
+            taza_sha256: ee5e10572dba3cb2195a3fa9e71a81b4786132a1076b26741db11abfd8997c46
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            taza_sha256: f1d5a05f19111195588eb691a38154fa505f8f9b0d05fde8e578b0cc4ea76647
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout sh2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libsqlite3-dev sqlite3
+
+      - name: Download & verify Taza compiler (${{ matrix.target }})
+        env:
+          GH_TOKEN: ${{ secrets.TAZA_GH_TOKEN }}
+          TARGET: ${{ matrix.target }}
+          EXPECTED_SHA256: ${{ matrix.taza_sha256 }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "error: set repository secret TAZA_GH_TOKEN (Contents: Read-only PAT for ${TAZA_REPO})"
+            exit 1
+          fi
+          archive="taza-${TAZA_RELEASE}-${TARGET}.tar.gz"
+          gh release download "${TAZA_RELEASE}" --repo "${TAZA_REPO}" --pattern "${archive}" --dir /tmp
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${EXPECTED_SHA256}  /tmp/${archive}" | sha256sum -c -
+          else
+            echo "${EXPECTED_SHA256}  /tmp/${archive}" | shasum -a 256 -c -
+          fi
+          mkdir -p "$HOME/.local/taza"
+          tar -xzf "/tmp/${archive}" -C "$HOME/.local/taza"
+          chmod +x "$HOME/.local/taza/taza"
+          echo "$HOME/.local/taza" >> "$GITHUB_PATH"
+          "$HOME/.local/taza/taza" --version
+
+      - name: Check & test sh2
+        run: |
+          taza check
+          taza test
+
+      - name: Build optimized sh2 binary
+        run: |
+          mkdir -p dist
+          taza build --release -o dist/sh2
+          ./dist/sh2 --version
+          ./dist/sh2 --help
+          out=$(./dist/sh2 --db /tmp/sh2_smoke.db -c 'echo hello |> upper')
+          test "$out" = "HELLO"
+          rm -f /tmp/sh2_smoke.db*
+
+      - name: Package release archive
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          archive="dist/sh2-${RELEASE_TAG}-${TARGET}.tar.gz"
+          tar -czf "$archive" -C dist sh2
+          ls -lh "$archive"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sh2-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          cat > /tmp/release_notes.md <<EOF
+          ## sh2 ${RELEASE_TAG}
+
+          A Taza-powered pass-through shell with real PTY execution, automatic \`@last\` capture, live pure \`|>\` previews, SQLite history & provenance (\`:history\`, \`:sql\`, \`z\`), \`Ctrl+R\` history search, \`Ctrl+O\` output explorer, parallel fan-out (\`par\`), secret-scrubbed \`:record\`/\`:replay\` tapes, project guardrails (\`sh2.toml\`), and crash-proof resumable \`machine!\` workflows (\`:flow\`).
+
+          ### Install \`sh2\` (macOS Apple Silicon)
+
+          \`\`\`sh
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/sh2-${RELEASE_TAG}-macos-arm64.tar.gz" | tar -xz
+          sudo mv sh2 /usr/local/bin/sh2
+          sh2 --help
+          \`\`\`
+
+          ### Install \`sh2\` (Linux)
+
+          \`\`\`sh
+          # Replace linux-amd64 with linux-arm64 on ARM
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/sh2-${RELEASE_TAG}-linux-amd64.tar.gz" | tar -xz
+          sudo mv sh2 /usr/local/bin/sh2
+          sh2 --help
+          \`\`\`
+
+          Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+
+          gh release create "${RELEASE_TAG}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "sh2 ${RELEASE_TAG}" \
+            --notes-file /tmp/release_notes.md \
+            --generate-notes

@@ -1,0 +1,286 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Fs
+import std.Os
+import std.Str
+import std.Time
+import ansi
+import pipe
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_exec_stmt!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+extern fn taza_db_last_error(db: Db.Db) -> str
+
+pub table CommandRun {
+    id: i64 primary_key autoincrement,
+    session_id: str,
+    author_kind: str,
+    cwd: str,
+    git_branch: str,
+    cmd: str,
+    exit_code: i64,
+    duration_ms: i64,
+    mutating: bool,
+    raw_out: str,
+    plain_out: str,
+    created_at: i64,
+}
+
+pub table DirVisit {
+    path: str primary_key,
+    visits: i64,
+    last_visit: i64,
+}
+
+pub fn default_db_path!() -> str {
+    let override_path = Os.env!("SH2_DB")
+    if override_path != "" {
+        return override_path
+    }
+    match Os.home_dir!() {
+        Option.Some(home) => {
+            let dir = home + "/.local/share/sh2"
+            let _ = Fs.mkdir_all!(dir)
+            return dir + "/sh2.db"
+        },
+        Option.None => return "/tmp/sh2.db",
+    }
+}
+
+pub fn default_tape_path!() -> str {
+    let override_path = Os.env!("SH2_CACHE_DB")
+    if override_path != "" {
+        return override_path
+    }
+    match Os.home_dir!() {
+        Option.Some(home) => {
+            let dir = home + "/.local/share/sh2"
+            let _ = Fs.mkdir_all!(dir)
+            return dir + "/cache.tape.db"
+        },
+        Option.None => return "/tmp/sh2_cache.tape.db",
+    }
+}
+
+pub fn open_db!(path: str) -> Result<Db.Db, str> {
+    let db = Db.open!(path)?
+    let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")
+    let _ = Db.exec!(db, "PRAGMA busy_timeout=5000")
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS CommandRun (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, author_kind TEXT NOT NULL, cwd TEXT NOT NULL, git_branch TEXT NOT NULL, cmd TEXT NOT NULL, exit_code INTEGER NOT NULL, duration_ms INTEGER NOT NULL, mutating INTEGER NOT NULL, raw_out TEXT NOT NULL, plain_out TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_runs_created ON CommandRun(created_at DESC)")?
+    let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_runs_cwd ON CommandRun(cwd, created_at DESC)")?
+    let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_runs_author ON CommandRun(author_kind, created_at DESC)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS DirVisit (path TEXT PRIMARY KEY, visits INTEGER NOT NULL, last_visit INTEGER NOT NULL)")?
+    return Result.Ok(db)
+}
+
+pub fn record_run!(db: Db.Db, session_id: str, author_kind: str, cwd: str, git_branch: str, cmd: str, exit_code: i64, duration_ms: i64, mutating: bool, raw_out: str, plain_out: str) -> Result<i64, str> {
+    let now = Time.now_ms!()
+    let capped_raw = ansi.cap_bytes(raw_out, 262144)
+    let capped_plain = ansi.cap_bytes(plain_out, 262144)
+    let inserted = sql(db) { INSERT INTO CommandRun(session_id, author_kind, cwd, git_branch, cmd, exit_code, duration_ms, mutating, raw_out, plain_out, created_at) VALUES($session_id, $author_kind, $cwd, $git_branch, $cmd, $exit_code, $duration_ms, $mutating, $capped_raw, $capped_plain, $now) }
+    return Result.Ok(inserted)
+}
+
+pub fn recent_runs!(db: Db.Db, limit: i64) -> [CommandRun] {
+    return sql(db) { SELECT * FROM CommandRun ORDER BY id DESC LIMIT $limit }
+}
+
+pub fn runs_by_author!(db: Db.Db, author_kind: str, limit: i64) -> [CommandRun] {
+    return sql(db) { SELECT * FROM CommandRun WHERE author_kind = $author_kind ORDER BY id DESC LIMIT $limit }
+}
+
+// Fetch the N-th most recent run (1 = @last / @1, 2 = @2, ...).
+pub fn get_nth_run!(db: Db.Db, n: i64) -> Option<CommandRun> {
+    if n < 1 {
+        return Option.None
+    }
+    let rows = sql(db) { SELECT * FROM CommandRun ORDER BY id DESC LIMIT $n }
+    if len(rows) < n {
+        return Option.None
+    }
+    return Option.Some(rows[n - 1])
+}
+
+// Search command history, ranking runs from the current directory above other directories.
+pub fn search_runs!(db: Db.Db, query: str, cwd: str, limit: i64) -> [CommandRun] {
+    let pat = "%" + query + "%"
+    let local_rows = sql(db) { SELECT * FROM CommandRun WHERE cwd = $cwd AND cmd LIKE $pat ORDER BY id DESC LIMIT $limit }
+    if len(local_rows) >= limit {
+        return local_rows
+    }
+    let other_rows = sql(db) { SELECT * FROM CommandRun WHERE cwd != $cwd AND cmd LIKE $pat ORDER BY id DESC LIMIT $limit }
+    var out = local_rows
+    for r in other_rows {
+        if len(out) >= limit {
+            break
+        }
+        out = push(out, r)
+    }
+    return out
+}
+
+pub fn record_dir!(db: Db.Db, path: str) -> void {
+    if path == "" {
+        return
+    }
+    let now = Time.now_ms!()
+    let st = taza_db_prepare!(db, "INSERT INTO DirVisit(path, visits, last_visit) VALUES(?1, 1, ?2) ON CONFLICT(path) DO UPDATE SET visits = visits + 1, last_visit = excluded.last_visit")
+    taza_db_bind_str!(st, 1, path)
+    taza_db_bind_i64!(st, 2, now)
+    let _ = taza_db_exec_stmt!(st)
+}
+
+pub fn best_dir!(db: Db.Db, query: str) -> Option<str> {
+    let pat = "%" + query + "%"
+    let rows = sql(db) { SELECT * FROM DirVisit WHERE path LIKE $pat ORDER BY visits DESC, last_visit DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return Option.Some(rows[0].path)
+}
+
+fn _estimate_select_cols(query: str) -> i64 {
+    let up = Str.upper(Str.trim(query))
+    if !Str.starts_with(up, "SELECT ") {
+        return 12
+    }
+    let from_idx = Str.find(up, " FROM ")
+    let proj = if from_idx > 7 {
+        Str.substr(up, 7, from_idx - 7)
+    } else {
+        Str.substr(up, 7, len(up) - 7)
+    }
+    if Str.contains(proj, "*") {
+        return 12
+    }
+    var depth = 0
+    var cols = 1
+    var i = 0
+    while i < len(proj) {
+        let b = Str.byte_at(proj, i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 && depth > 0 {
+            depth -= 1
+        } else if b == 44 && depth == 0 {
+            cols += 1
+        }
+        i += 1
+    }
+    return cols
+}
+
+// Run an ad-hoc SQL query against db and format result rows as tab-separated lines.
+pub fn query_tsv!(db: Db.Db, query: str) -> Result<str, str> {
+    let st = taza_db_prepare!(db, query)
+    let prep_err = taza_db_last_error(db)
+    if prep_err != "" {
+        return Result.Err(prep_err)
+    }
+    let max_cols = _estimate_select_cols(query)
+    var lines: [str] = []
+    while true {
+        let rc = taza_db_step!(st)
+        if rc == 0 {
+            break
+        }
+        if rc < 0 {
+            let step_err = taza_db_last_error(db)
+            return Result.Err(if step_err != "" {
+                step_err
+            } else {
+                "sqlite step failed"
+            })
+        }
+        var cells: [str] = []
+        var last_non_empty = -1
+        var c = 0
+        while c < max_cols {
+            let v = taza_db_col_str(st, c)
+            cells = push(cells, v)
+            if v != "" {
+                last_non_empty = c
+            }
+            c += 1
+        }
+        let keep = if last_non_empty >= 0 {
+            last_non_empty + 1
+        } else {
+            1
+        }
+        let trimmed = Array.take(cells, keep)
+        lines = push(lines, Str.join(trimmed, "\t"))
+    }
+    return Result.Ok(Str.join(lines, "\n"))
+}
+
+// Materialize plain text lines into an in-memory SQLite table `_` (line_no, line, c0..c7) and run a SQL query over it.
+pub fn sql_over_text!(input: str, query: str) -> Result<str, str> {
+    let mem = Db.open!(":memory:")?
+    let _ = Db.exec!(mem, "CREATE TABLE _ (line_no INTEGER PRIMARY KEY, line TEXT NOT NULL, c0 TEXT NOT NULL, c1 TEXT NOT NULL, c2 TEXT NOT NULL, c3 TEXT NOT NULL, c4 TEXT NOT NULL, c5 TEXT NOT NULL, c6 TEXT NOT NULL, c7 TEXT NOT NULL)")?
+    let ls = pipe.to_lines(input)
+    var idx = 1
+    for l in ls {
+        let toks = pipe.tokenize(l)
+        let c0 = if len(toks) > 0 {
+            toks[0]
+        } else {
+            ""
+        }
+        let c1 = if len(toks) > 1 {
+            toks[1]
+        } else {
+            ""
+        }
+        let c2 = if len(toks) > 2 {
+            toks[2]
+        } else {
+            ""
+        }
+        let c3 = if len(toks) > 3 {
+            toks[3]
+        } else {
+            ""
+        }
+        let c4 = if len(toks) > 4 {
+            toks[4]
+        } else {
+            ""
+        }
+        let c5 = if len(toks) > 5 {
+            toks[5]
+        } else {
+            ""
+        }
+        let c6 = if len(toks) > 6 {
+            toks[6]
+        } else {
+            ""
+        }
+        let c7 = if len(toks) > 7 {
+            toks[7]
+        } else {
+            ""
+        }
+        let ins = taza_db_prepare!(mem, "INSERT INTO _(line_no, line, c0, c1, c2, c3, c4, c5, c6, c7) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")
+        taza_db_bind_i64!(ins, 1, idx)
+        taza_db_bind_str!(ins, 2, l)
+        taza_db_bind_str!(ins, 3, c0)
+        taza_db_bind_str!(ins, 4, c1)
+        taza_db_bind_str!(ins, 5, c2)
+        taza_db_bind_str!(ins, 6, c3)
+        taza_db_bind_str!(ins, 7, c4)
+        taza_db_bind_str!(ins, 8, c5)
+        taza_db_bind_str!(ins, 9, c6)
+        taza_db_bind_str!(ins, 10, c7)
+        let _ = taza_db_exec_stmt!(ins)
+        idx += 1
+    }
+    return query_tsv!(mem, query)
+}
