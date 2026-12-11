@@ -1,0 +1,202 @@
+import std.Str
+import std.Term
+
+// Pure help text generator with concrete, copy-pasteable examples for every sh2 feature.
+pub fn render_help(topic_raw: str) -> str {
+    let h = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let b = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let d = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    let topic = Str.lower(Str.trim(topic_raw))
+    if topic == "" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("sh2 — Taza-powered pass-through shell", h))
+        lines = push(lines, "  Regular bash/sh commands, POSIX pipes (|), redirects, and TUIs run through a real PTY.")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Core Commands & Features:", b))
+        lines = push(lines, "  @last / @N            reference captured output of the N-th most recent run")
+        lines = push(lines, "  |> <stage>            structured pipeline (live pure preview as you type!)")
+        lines = push(lines, "  cache <ttl> <cmd>     SQLite-cached command via std.Replay (30s, 5m, 2h, 1d)")
+        lines = push(lines, "  :cache <subcmd>       inspect or clear the replay cache (stats, list, prune, clear)")
+        lines = push(lines, "  par [a, b] { cmd }    run cmd concurrently across targets into structured rows")
+        lines = push(lines, "  diff @2 @1            line-by-line colored diff between any two captured runs")
+        lines = push(lines, "  :record / :replay     record secret-scrubbed session tapes & replay offline")
+        lines = push(lines, "  :flow <subcmd>        crash-proof resumable machine! workflows from sh2.toml")
+        lines = push(lines, "  :web [port]           start live local web companion (HTTP + SSE dashboard)")
+        lines = push(lines, "  :history / :sql       query provenance-tagged SQLite history (sh2.db)")
+        lines = push(lines, "  cd / z <q>            change directory / smart SQLite frecency jump")
+        lines = push(lines, "  source / alias / export / unset   persistent shell state & ~/.sh2rc")
+        lines = push(lines, "  ? <cmd> / :dry / :guards / :tasks   review mode & sh2.toml guardrails")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Detailed help with examples:", b))
+        lines = push(lines, "  :help cache   :help flow    :help par     :help pipe    :help record")
+        lines = push(lines, "  :help guards  :help sql     :help source  :help web     :help keys")
+        return Str.join(lines, "\n")
+    }
+    if topic == "cache" || topic == ":cache" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("cache & :cache — TTL/LRU SQLite command cache (std.Replay)", h))
+        lines = push(lines, "  Caches command output per (cwd, cmd) with automatic secret scrubbing.")
+        lines = push(lines, "  Supports human durations: 30s, 5m, 2h, 1d, 1m30s (or plain seconds).")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  cache 5m gh api /repos/org/app/issues |> json .0.title")
+        lines = push(lines, "  cache 30s curl -s https://api.github.com/zen")
+        lines = push(lines, "  :cache stats                 " + Term.styled("# entry count & disk bytes", d))
+        lines = push(lines, "  :cache list                  " + Term.styled("# list cached commands", d))
+        lines = push(lines, "  :cache prune                 " + Term.styled("# enforce TTL & LRU limits", d))
+        lines = push(lines, "  :cache clear                 " + Term.styled("# wipe all cached entries", d))
+        return Str.join(lines, "\n")
+    }
+    if topic == "flow" || topic == ":flow" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled(":flow — Crash-proof resumable machine! workflows", h))
+        lines = push(lines, "  Define [[flow]] blocks in sh2.toml; state persists in sh2.db after every step.")
+        lines = push(lines, "  States: Checking -> Staging -> AwaitApproval -> Executing -> Verifying -> Done")
+        lines = push(lines, "  (Failures during Executing/Verifying automatically run RollingBack -> RolledBack.)")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("sh2.toml example:", b))
+        lines = push(lines, "  [[flow]]")
+        lines = push(lines, "  name = \"release\"")
+        lines = push(lines, "  check = \"taza check && taza test\"")
+        lines = push(lines, "  stage = \"echo staging $SH2_FLOW_TARGET\"")
+        lines = push(lines, "  run = \"echo deploying $SH2_FLOW_TARGET\"")
+        lines = push(lines, "  verify = \"curl -fsS https://example.com/health\"")
+        lines = push(lines, "  rollback = \"echo rolling back $SH2_FLOW_TARGET\"")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Commands:", b))
+        lines = push(lines, "  :flow list                   " + Term.styled("# list sh2.toml flows & saved runs", d))
+        lines = push(lines, "  :flow start release v2.4.0   " + Term.styled("# run until AwaitApproval pause", d))
+        lines = push(lines, "  :flow status 1               " + Term.styled("# inspect saved state (any terminal)", d))
+        lines = push(lines, "  :flow graph 1                " + Term.styled("# render state diagram with active node", d))
+        lines = push(lines, "  :flow send 1 Approve         " + Term.styled("# resume & finish deploy", d))
+        lines = push(lines, "  :flow send 1 Reject \"bug\"    " + Term.styled("# cancel cleanly", d))
+        return Str.join(lines, "\n")
+    }
+    if topic == "par" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("par — Parallel structured fan-out", h))
+        lines = push(lines, "  Runs a command concurrently across targets on Taza's OS-thread pool.")
+        lines = push(lines, "  Use {} to substitute each target, or omit {} to run inside each target directory")
+        lines = push(lines, "  (with $SH2_TARGET always set). Output rows are tab-separated for |>.")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  par [api, web, worker] { git status -s }")
+        lines = push(lines, "  par [src/main.taza, src/pipe.taza] { wc -l {} }")
+        lines = push(lines, "  par [us, eu, ap] { curl -fsS https://{}.example.com/health } |> grep -v ok")
+        lines = push(lines, "  par [a, b, c] { echo hi_{} } |> sql \"SELECT c0, c3 FROM _ ORDER BY c0\"")
+        return Str.join(lines, "\n")
+    }
+    if topic == "pipe" || topic == "|>" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("|> — Structured pipelines & live pure previews", h))
+        lines = push(lines, "  POSIX `|` streams raw bytes unchanged. `|>` runs typed sh2 stages.")
+        lines = push(lines, "  Typing `@last |> ...` previews pure stages live beneath your prompt!")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Pure stages (live-previewable):", b))
+        lines = push(lines, "  lines | trim | upper | lower | count | head [N] | tail [N] | sort | rsort | uniq")
+        lines = push(lines, "  grep/where/filter <regex> | vgrep/exclude <regex> | col <i0> | cols <i0> <i1> ...")
+        lines = push(lines, "  json [.path.to.field] (Tab completes JSON keys!) | sum | stats")
+        lines = push(lines, Term.styled("Effectful stage:", b))
+        lines = push(lines, "  sql \"SELECT ... FROM _\"   " + Term.styled("# table _ has columns: line_no, line, c0..c7", d))
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  @last |> grep ERROR |> head 5")
+        lines = push(lines, "  @last |> json .items.0.name |> upper")
+        lines = push(lines, "  ps aux |> sql \"SELECT c0, count(*) FROM _ GROUP BY c0 ORDER BY 2 DESC LIMIT 5\"")
+        return Str.join(lines, "\n")
+    }
+    if topic == "record" || topic == ":record" || topic == "replay" || topic == ":replay" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled(":record & :replay — Secret-scrubbed session tapes", h))
+        lines = push(lines, "  Record interactive sessions to a SQLite tape (redacting Bearer/sk-/ghp_/token=)")
+        lines = push(lines, "  so teammates or agents can replay outputs strictly offline with zero credentials.")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  :record start incident.tape  " + Term.styled("# start recording ([REC] badge)", d))
+        lines = push(lines, "  :record status               " + Term.styled("# show tape stats", d))
+        lines = push(lines, "  :record stop                 " + Term.styled("# stop recording", d))
+        lines = push(lines, "  :replay list incident.tape   " + Term.styled("# inspect recorded commands", d))
+        lines = push(lines, "  :replay start incident.tape  " + Term.styled("# offline replay mode ([REPLAY] badge)", d))
+        lines = push(lines, "  :replay stop                 " + Term.styled("# return to live execution", d))
+        return Str.join(lines, "\n")
+    }
+    if topic == "guards" || topic == ":guards" || topic == "dry" || topic == ":dry" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("sh2.toml Guardrails, Tasks & Review Mode", h))
+        lines = push(lines, "  Actions: warn (print & run) | confirm (prompt [y/N], fail-closed non-TTY) | deny (block)")
+        lines = push(lines, "  Filters: match_cmd (regex), author (human|agent|script), mutating = true")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  ? rm -rf build/*.tmp         " + Term.styled("# one-shot preview & confirmation", d))
+        lines = push(lines, "  :dry                         " + Term.styled("# toggle Review Mode for all mutating! cmds", d))
+        lines = push(lines, "  :guards                      " + Term.styled("# list active [[guard]] rules", d))
+        lines = push(lines, "  :tasks  /  :<task_name>      " + Term.styled("# list or run [tasks] from sh2.toml", d))
+        return Str.join(lines, "\n")
+    }
+    if topic == "sql" || topic == ":sql" || topic == "history" || topic == ":history" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled(":sql & :history — SQLite data plane (sh2.db)", h))
+        lines = push(lines, "  Tables: CommandRun (id, session_id, author_kind, cwd, git_branch, cmd, exit_code,")
+        lines = push(lines, "          duration_ms, mutating, raw_out, plain_out, created_at) and DirVisit.")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  :history 15")
+        lines = push(lines, "  :history --author agent 20")
+        lines = push(lines, "  :sql \"SELECT cmd, avg(duration_ms), count(*) FROM CommandRun GROUP BY cmd ORDER BY 3 DESC LIMIT 5\"")
+        return Str.join(lines, "\n")
+    }
+    if topic == "source" || topic == "alias" || topic == "rc" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("source, alias & ~/.sh2rc — Persistent shell state", h))
+        lines = push(lines, "  source executes a script in the backing shell and forwards all updated")
+        lines = push(lines, "  environment variables and cwd back into sh2 (great for .venv/nvm/direnv!).")
+        lines = push(lines, "  ~/.sh2rc is loaded automatically on startup.")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  source .venv/bin/activate")
+        lines = push(lines, "  . ./env.sh")
+        lines = push(lines, "  alias ll='ls -la'")
+        lines = push(lines, "  alias                        " + Term.styled("# list defined aliases", d))
+        lines = push(lines, "  unalias ll")
+        return Str.join(lines, "\n")
+    }
+    if topic == "web" || topic == ":web" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled(":web — Live local web companion (std.Http + SSE)", h))
+        lines = push(lines, "  Spins up a local token-authenticated browser dashboard in a background thread:")
+        lines = push(lines, "  - Live SSE timeline of runs across all panes (filter by human/agent/failed)")
+        lines = push(lines, "  - Full @last output & formatted JSON viewer + side-by-side run diff")
+        lines = push(lines, "  - Read-only SQL workbench over sh2.db or any @N run")
+        lines = push(lines, "  - Visual :flow state diagrams with one-click Approve / Reject buttons")
+        lines = push(lines, "  - :cache stats & one-click prune/clear")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  :web                         " + Term.styled("# start on default port 7420", d))
+        lines = push(lines, "  :web 8088                    " + Term.styled("# start on custom port", d))
+        lines = push(lines, "  :web status                  " + Term.styled("# show URL & connected SSE clients", d))
+        lines = push(lines, "  sh2 --web 7420               " + Term.styled("# run standalone web companion", d))
+        return Str.join(lines, "\n")
+    }
+    if topic == "keys" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("sh2 Interactive Keybindings", h))
+        lines = push(lines, "  Tab                   smart completion (paths, $PATH, :tasks, |>, JSON keys)")
+        lines = push(lines, "  Right (at EOL)        accept full ghost autosuggestion from sh2.db")
+        lines = push(lines, "  Option/Alt+Right      move forward a word (or accept 1 word of ghost text)")
+        lines = push(lines, "  Option/Alt+Left       move backward a word (also Ctrl+Left, Alt+B / Alt+F)")
+        lines = push(lines, "  Option/Alt+Backspace  delete previous word (also Ctrl+W)")
+        lines = push(lines, "  Ctrl+A / Ctrl+E       start / end of current line")
+        lines = push(lines, "  Ctrl+U / Ctrl+K       kill to start / kill to end of line")
+        lines = push(lines, "  Shift+Enter / Ctrl+J  insert newline for multi-line command (or trailing \\)")
+        lines = push(lines, "  Ctrl+R                fuzzy SQL history search drawer (ranked by cwd)")
+        lines = push(lines, "  Ctrl+O                alt-screen @last output explorer (/ filter, Enter yank)")
+        lines = push(lines, "  Ctrl+L / Ctrl+C / Ctrl+D   clear screen / cancel line / EOF exit")
+        return Str.join(lines, "\n")
+    }
+    return "Unknown help topic '${topic_raw}'. Try: :help cache | flow | par | pipe | record | guards | sql | source | keys"
+}
+
+expect Str.contains(render_help("cache"), "cache 5m")
+expect Str.contains(render_help("flow"), ":flow start")
+expect Str.contains(render_help("par"), "par [api")
+expect Str.contains(render_help("source"), "source .venv")

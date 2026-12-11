@@ -1,10 +1,12 @@
 import std.Array
 import std.Conv
 import std.Db
+import std.Map
 import std.Os
 import std.Str
 import std.Term
 import ansi
+import complete
 import config
 import db
 import pipe
@@ -283,15 +285,143 @@ pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
     })
 }
 
-fn _render_inline!(sess: Term.Session, cols: i64, prompt_ansi: str, prompt_vis: i64, buf: str, cursor: i64, drawer_title: str, drawer_lines: [str], highlight_idx: i64) -> Result<i64, str> {
+fn _cursor_row_col(buf: str, cursor: i64) -> (i64, i64) {
+    let lim = if cursor > len(buf) {
+        len(buf)
+    } else {
+        cursor
+    }
+    var row = 0
+    var col = 0
+    var i = 0
+    while i < lim {
+        if Str.byte_at(buf, i) == 10 {
+            row += 1
+            col = 0
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    return (row, col)
+}
+
+fn _line_start_idx(buf: str, cursor: i64) -> i64 {
+    var i = if cursor > len(buf) {
+        len(buf)
+    } else {
+        cursor
+    }
+    while i > 0 && Str.byte_at(buf, i - 1) != 10 {
+        i -= 1
+    }
+    return i
+}
+
+fn _line_end_idx(buf: str, cursor: i64) -> i64 {
+    let n = len(buf)
+    var i = if cursor > n {
+        n
+    } else {
+        cursor
+    }
+    while i < n && Str.byte_at(buf, i) != 10 {
+        i += 1
+    }
+    return i
+}
+
+fn _move_vert_in_buf(buf: str, cursor: i64, dir: i64) -> Option<i64> {
+    if !Str.contains(buf, "\n") {
+        return Option.None
+    }
+    let lines = Str.split(buf, "\n")
+    let (row, col) = _cursor_row_col(buf, cursor)
+    let target_row = row + dir
+    if target_row < 0 || target_row >= len(lines) {
+        return Option.None
+    }
+    var off = 0
+    var r = 0
+    while r < target_row {
+        off += len(lines[r]) + 1
+        r += 1
+    }
+    let target_col = if col < len(lines[target_row]) {
+        col
+    } else {
+        len(lines[target_row])
+    }
+    return Option.Some(off + target_col)
+}
+
+fn _format_candidates(cands: [str], max_cols: i64) -> [str] {
+    var lines: [str] = []
+    var cur = ""
+    let lim = if len(cands) > 24 {
+        24
+    } else {
+        len(cands)
+    }
+    var i = 0
+    while i < lim {
+        let item = cands[i]
+        let sep = if cur == "" {
+            ""
+        } else {
+            "  "
+        }
+        if cur != "" && len(cur) + len(sep) + len(item) > max_cols - 4 {
+            lines = push(lines, cur)
+            cur = item
+            if len(lines) >= 4 {
+                break
+            }
+        } else {
+            cur = cur + sep + item
+        }
+        i += 1
+    }
+    if cur != "" && len(lines) < 4 {
+        lines = push(lines, cur)
+    }
+    if len(cands) > lim {
+        lines = push(lines, "... (+${len(cands) - lim} more)")
+    }
+    return lines
+}
+
+// Render the (possibly multi-line) input buffer + ghost autosuggestion + inline drawer, returning the new cursor_row.
+fn _render_inline!(sess: Term.Session, cols: i64, prev_cursor_row: i64, prompt_ansi: str, prompt_vis: i64, buf: str, cursor: i64, ghost_suffix: str, drawer_title: str, drawer_lines: [str], highlight_idx: i64) -> Result<i64, str> {
     let dim_sgr = Term.style() |> Term.fg(Term.Color.BrightBlack)
     let hl_sgr = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
     let cyan_sgr = Term.style() |> Term.fg(Term.Color.Cyan)
-    var out = "\x1b[?2026h\r\x1b[J" + prompt_ansi + buf
-    var extra_rows = 0
+    let cont_ansi = Term.styled("... ", dim_sgr)
+    let cont_vis = 4
+    var out = "\x1b[?2026h"
+    if prev_cursor_row > 0 {
+        out = out + "\x1b[${prev_cursor_row}A"
+    }
+    out = out + "\r\x1b[J"
+    let buf_lines = Str.split(buf, "\n")
+    let num_buf_lines = len(buf_lines)
+    var li = 0
+    while li < num_buf_lines {
+        if li > 0 {
+            out = out + "\r\n" + cont_ansi
+        } else {
+            out = out + prompt_ansi
+        }
+        out = out + complete.highlight_line(buf_lines[li])
+        if li == num_buf_lines - 1 && ghost_suffix != "" && cursor == len(buf) {
+            out = out + Term.styled(ghost_suffix, dim_sgr)
+        }
+        li += 1
+    }
+    var drawer_rows = 0
     if drawer_title != "" || len(drawer_lines) > 0 {
         out = out + "\r\n" + Term.styled(_truncate_vis("─ " + drawer_title + " ─", cols - 1), cyan_sgr)
-        extra_rows += 1
+        drawer_rows += 1
         var idx = 0
         for dl in drawer_lines {
             let line_txt = _truncate_vis("  " + dl, cols - 1)
@@ -301,24 +431,34 @@ fn _render_inline!(sess: Term.Session, cols: i64, prompt_ansi: str, prompt_vis: 
                 Term.styled(line_txt, dim_sgr)
             }
             out = out + "\r\n" + styled
-            extra_rows += 1
+            drawer_rows += 1
             idx += 1
         }
     }
-    if extra_rows > 0 {
-        out = out + "\x1b[${extra_rows}A"
+    let (cur_row, cur_col) = _cursor_row_col(buf, cursor)
+    let last_rendered_row = (num_buf_lines - 1) + drawer_rows
+    let move_up = last_rendered_row - cur_row
+    if move_up > 0 {
+        out = out + "\x1b[${move_up}A"
     }
-    let target_col = prompt_vis + cursor
+    let p_vis = if cur_row == 0 {
+        prompt_vis
+    } else {
+        cont_vis
+    }
+    let target_col = p_vis + cur_col
     out = out + "\r"
     if target_col > 0 {
         out = out + "\x1b[${target_col}C"
     }
     out = out + "\x1b[?2026l"
-    return Term.write!(sess, out)
+    let _ = Term.write!(sess, out)?
+    return Result.Ok(cur_row)
 }
 
-// Inline raw-mode prompt with async git branch badge, history navigation, live pure |> preview, Ctrl+R SQL drawer, and Ctrl+O inspector.
-pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64, last_dur_ms: i64, cfg: config.ProjectConfig, mode_badge: str) -> Result<ReadOutcome, str> {
+// Inline raw-mode prompt with ghost autosuggestions, smart Tab completion, word navigation, multi-line editing,
+// syntax highlighting, async git branch badge, live pure |> preview, Ctrl+R SQL drawer, and Ctrl+O inspector.
+pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64, last_dur_ms: i64, cfg: config.ProjectConfig, aliases: Map<str, str>, mode_badge: str) -> Result<ReadOutcome, str> {
     // Spawn async git branch check before entering raw mode so prompt appears in <1ms.
     let branch_cell = cell_new!("")
     let branch_task = spawn fn() => i64 {
@@ -342,6 +482,7 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
     var search_query = ""
     var search_sel = 0
     var search_hits: [db.CommandRun] = []
+    var tab_cands: [str] = []
     let short_cwd = ansi.shorten_path(cwd, home)
     let arrow_style = if last_status == 0 {
         Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
@@ -365,6 +506,7 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
             Result.Err(_) => 80,
         }
         var need_inspector = false
+        var prev_cur_row = 0
         // Print context header line (cwd, guards/tasks/flows badge, mode badge, last duration)
         let badge_style = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
         var hdr = Term.styled(short_cwd, path_style)
@@ -386,6 +528,15 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
         let prompt_vis = 6
         var loop_active = true
         while loop_active {
+            var ghost = ""
+            if !searching && cursor == len(buf) && buf != "" && !Str.contains(buf, "\n") {
+                match db.suggest_command!(conn, buf, cwd) {
+                    Option.Some(suf) => {
+                        ghost = suf
+                    },
+                    Option.None => {},
+                }
+            }
             var drawer_title = ""
             var drawer_lines: [str] = []
             var hl = -1
@@ -417,6 +568,9 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                 } else {
                     hl = search_sel
                 }
+            } else if len(tab_cands) > 0 {
+                drawer_title = "completions (${len(tab_cands)})"
+                drawer_lines = _format_candidates(tab_cands, cols)
             } else {
                 let prev_lines = _compute_live_preview!(conn, buf)
                 if len(prev_lines) > 0 {
@@ -424,7 +578,7 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                     drawer_lines = prev_lines
                 }
             }
-            let _ = _render_inline!(sess, cols, prompt_ansi, prompt_vis, buf, cursor, drawer_title, drawer_lines, hl)
+            prev_cur_row = _render_inline!(sess, cols, prev_cur_row, prompt_ansi, prompt_vis, buf, cursor, ghost, drawer_title, drawer_lines, hl)?
             match Term.poll_event!(sess, -1)? {
                 Option.None => {},
                 Option.Some(ev) => {
@@ -433,9 +587,9 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                             cols = sz.cols
                         },
                         Term.Event.Wake => {
-                            // Async git branch arrived: update header line above cursor if non-empty
+                            // Async git branch arrived: update header line above prompt if single-line
                             let br = cell_get!(branch_cell)
-                            if br != "" {
+                            if br != "" && prev_cur_row == 0 {
                                 var nhdr = Term.styled(short_cwd, path_style) + " " + Term.styled("(${br})", br_style)
                                 if mode_badge != "" {
                                     nhdr = nhdr + " " + Term.styled(mode_badge, badge_style)
@@ -456,15 +610,18 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                             keep_editing = false
                         },
                         Term.Event.Paste(text) => {
-                            let clean = _sanitize_paste(text)
+                            tab_cands = []
                             if searching {
+                                let clean = _sanitize_paste(text)
                                 search_query = search_query + clean
                                 search_sel = 0
                             } else {
+                                // Preserve multi-line pasted scripts cleanly (normalize CRLF -> LF)
+                                let norm = Str.replace(Str.replace(text, "\r\n", "\n"), "\r", "\n")
                                 let left = Str.substr(buf, 0, cursor)
                                 let right = Str.substr(buf, cursor, len(buf) - cursor)
-                                buf = left + clean + right
-                                cursor += len(clean)
+                                buf = left + norm + right
+                                cursor += len(norm)
                             }
                         },
                         Term.Event.Key(ke) => {
@@ -512,16 +669,31 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                                 }
                             } else {
                                 match ke.key {
+                                    Term.Key.Tab => {
+                                        let res = complete.complete_input!(conn, buf, cursor, home, cfg, aliases)
+                                        buf = res.buf
+                                        cursor = res.cursor
+                                        tab_cands = res.candidates
+                                    },
                                     Term.Key.Enter => {
-                                        let _ = _render_inline!(sess, cols, prompt_ansi, prompt_vis, buf, len(buf), "", [], -1)
-                                        let _ = Term.write!(sess, "\r\n")
-                                        outcome = ReadOutcome.Line(buf)
-                                        loop_active = false
-                                        keep_editing = false
+                                        tab_cands = []
+                                        if ke.mods.shift || ke.mods.alt || complete.needs_continuation(buf) {
+                                            let left = Str.substr(buf, 0, cursor)
+                                            let right = Str.substr(buf, cursor, len(buf) - cursor)
+                                            buf = left + "\n" + right
+                                            cursor += 1
+                                        } else {
+                                            prev_cur_row = _render_inline!(sess, cols, prev_cur_row, prompt_ansi, prompt_vis, buf, len(buf), "", "", [], -1)?
+                                            let _ = Term.write!(sess, "\r\n")
+                                            outcome = ReadOutcome.Line(complete.collapse_multiline(buf))
+                                            loop_active = false
+                                            keep_editing = false
+                                        }
                                     },
                                     Term.Key.Char(ch) => {
+                                        tab_cands = []
                                         if ke.mods.ctrl && ch == "c" {
-                                            let _ = _render_inline!(sess, cols, prompt_ansi, prompt_vis, buf, len(buf), "", [], -1)
+                                            prev_cur_row = _render_inline!(sess, cols, prev_cur_row, prompt_ansi, prompt_vis, buf, len(buf), "", "", [], -1)?
                                             let _ = Term.write!(sess, "^C\r\n")
                                             buf = ""
                                             cursor = 0
@@ -538,6 +710,11 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                                             } else if cursor < len(buf) {
                                                 buf = Str.substr(buf, 0, cursor) + Str.substr(buf, cursor + 1, len(buf) - cursor - 1)
                                             }
+                                        } else if ke.mods.ctrl && ch == "j" {
+                                            let left = Str.substr(buf, 0, cursor)
+                                            let right = Str.substr(buf, cursor, len(buf) - cursor)
+                                            buf = left + "\n" + right
+                                            cursor += 1
                                         } else if ke.mods.ctrl && ch == "r" {
                                             searching = true
                                             search_query = ""
@@ -547,19 +724,37 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                                             loop_active = false
                                         } else if ke.mods.ctrl && ch == "l" {
                                             let _ = Term.write!(sess, Term.clear_screen() + hdr + "\r\n")
+                                            prev_cur_row = 0
                                         } else if ke.mods.ctrl && ch == "a" {
-                                            cursor = 0
+                                            cursor = _line_start_idx(buf, cursor)
                                         } else if ke.mods.ctrl && ch == "e" {
-                                            cursor = len(buf)
+                                            if cursor == len(buf) && ghost != "" {
+                                                buf = buf + ghost
+                                                cursor = len(buf)
+                                            } else {
+                                                cursor = _line_end_idx(buf, cursor)
+                                            }
                                         } else if ke.mods.ctrl && ch == "u" {
-                                            buf = Str.substr(buf, cursor, len(buf) - cursor)
-                                            cursor = 0
+                                            let ls = _line_start_idx(buf, cursor)
+                                            buf = Str.substr(buf, 0, ls) + Str.substr(buf, cursor, len(buf) - cursor)
+                                            cursor = ls
                                         } else if ke.mods.ctrl && ch == "k" {
-                                            buf = Str.substr(buf, 0, cursor)
+                                            let le = _line_end_idx(buf, cursor)
+                                            buf = Str.substr(buf, 0, cursor) + Str.substr(buf, le, len(buf) - le)
                                         } else if ke.mods.ctrl && ch == "w" {
-                                            let prev_i = _prev_word_idx(buf, cursor)
+                                            let prev_i = complete.prev_word_pos(buf, cursor)
                                             buf = Str.substr(buf, 0, prev_i) + Str.substr(buf, cursor, len(buf) - cursor)
                                             cursor = prev_i
+                                        } else if ke.mods.alt && (ch == "b" || ch == "B") {
+                                            cursor = complete.prev_word_pos(buf, cursor)
+                                        } else if ke.mods.alt && (ch == "f" || ch == "F") {
+                                            if cursor == len(buf) && ghost != "" {
+                                                let w = complete.next_ghost_word(ghost)
+                                                buf = buf + w
+                                                cursor = len(buf)
+                                            } else {
+                                                cursor = complete.next_word_pos(buf, cursor)
+                                            }
                                         } else if !ke.mods.ctrl && !ke.mods.alt {
                                             let left = Str.substr(buf, 0, cursor)
                                             let right = Str.substr(buf, cursor, len(buf) - cursor)
@@ -568,55 +763,102 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                                         }
                                     },
                                     Term.Key.Home => {
-                                        cursor = 0
+                                        tab_cands = []
+                                        cursor = _line_start_idx(buf, cursor)
                                     },
                                     Term.Key.End => {
-                                        cursor = len(buf)
+                                        tab_cands = []
+                                        if cursor == len(buf) && ghost != "" {
+                                            buf = buf + ghost
+                                            cursor = len(buf)
+                                        } else {
+                                            cursor = _line_end_idx(buf, cursor)
+                                        }
                                     },
                                     Term.Key.Left => {
-                                        if cursor > 0 {
+                                        tab_cands = []
+                                        if ke.mods.alt || ke.mods.ctrl {
+                                            cursor = complete.prev_word_pos(buf, cursor)
+                                        } else if cursor > 0 {
                                             cursor -= 1
                                         }
                                     },
                                     Term.Key.Right => {
-                                        if cursor < len(buf) {
+                                        tab_cands = []
+                                        if ke.mods.alt || ke.mods.ctrl {
+                                            if cursor == len(buf) && ghost != "" {
+                                                let w = complete.next_ghost_word(ghost)
+                                                buf = buf + w
+                                                cursor = len(buf)
+                                            } else {
+                                                cursor = complete.next_word_pos(buf, cursor)
+                                            }
+                                        } else if cursor < len(buf) {
                                             cursor += 1
+                                        } else if ghost != "" {
+                                            buf = buf + ghost
+                                            cursor = len(buf)
                                         }
                                     },
                                     Term.Key.Up => {
-                                        if len(hist_cmds) > 0 {
-                                            if hist_idx < 0 {
-                                                saved_buf = buf
-                                                hist_idx = 0
-                                            } else if hist_idx + 1 < len(hist_cmds) {
-                                                hist_idx += 1
-                                            }
-                                            buf = hist_cmds[hist_idx]
-                                            cursor = len(buf)
+                                        tab_cands = []
+                                        match _move_vert_in_buf(buf, cursor, -1) {
+                                            Option.Some(nc) => {
+                                                cursor = nc
+                                            },
+                                            Option.None => {
+                                                if len(hist_cmds) > 0 {
+                                                    if hist_idx < 0 {
+                                                        saved_buf = buf
+                                                        hist_idx = 0
+                                                    } else if hist_idx + 1 < len(hist_cmds) {
+                                                        hist_idx += 1
+                                                    }
+                                                    buf = hist_cmds[hist_idx]
+                                                    cursor = len(buf)
+                                                }
+                                            },
                                         }
                                     },
                                     Term.Key.Down => {
-                                        if hist_idx >= 0 {
-                                            if hist_idx == 0 {
-                                                hist_idx = -1
-                                                buf = saved_buf
-                                            } else {
-                                                hist_idx -= 1
-                                                buf = hist_cmds[hist_idx]
-                                            }
-                                            cursor = len(buf)
+                                        tab_cands = []
+                                        match _move_vert_in_buf(buf, cursor, 1) {
+                                            Option.Some(nc) => {
+                                                cursor = nc
+                                            },
+                                            Option.None => {
+                                                if hist_idx >= 0 {
+                                                    if hist_idx == 0 {
+                                                        hist_idx = -1
+                                                        buf = saved_buf
+                                                    } else {
+                                                        hist_idx -= 1
+                                                        buf = hist_cmds[hist_idx]
+                                                    }
+                                                    cursor = len(buf)
+                                                }
+                                            },
                                         }
                                     },
                                     Term.Key.Backspace => {
-                                        if cursor > 0 {
+                                        tab_cands = []
+                                        if ke.mods.alt {
+                                            let prev_i = complete.prev_word_pos(buf, cursor)
+                                            buf = Str.substr(buf, 0, prev_i) + Str.substr(buf, cursor, len(buf) - cursor)
+                                            cursor = prev_i
+                                        } else if cursor > 0 {
                                             buf = Str.substr(buf, 0, cursor - 1) + Str.substr(buf, cursor, len(buf) - cursor)
                                             cursor -= 1
                                         }
                                     },
                                     Term.Key.Delete => {
+                                        tab_cands = []
                                         if cursor < len(buf) {
                                             buf = Str.substr(buf, 0, cursor) + Str.substr(buf, cursor + 1, len(buf) - cursor - 1)
                                         }
+                                    },
+                                    Term.Key.Esc => {
+                                        tab_cands = []
                                     },
                                     _ => {},
                                 }

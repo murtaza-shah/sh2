@@ -1,0 +1,339 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Html
+import std.Http
+import std.Io
+import std.Json
+import std.Map
+import std.Os
+import std.Str
+import std.Sync
+import std.Time
+import ansi
+import db
+import flow
+import pipe
+import tape
+
+pub struct WebServer {
+    port: i64,
+    token: str,
+    db_path: str,
+    cache_path: str,
+    sse_mu: Sync.Mutex,
+    sse_conns: Cell<[i64]>,
+}
+
+// Pure read-only SQL validator for the browser SQL workbench (allows SELECT/WITH/EXPLAIN only).
+pub fn is_readonly_sql(query_raw: str) -> bool {
+    let q = Str.trim(query_raw)
+    if q == "" {
+        return false
+    }
+    var trimmed = q
+    while Str.ends_with(trimmed, ";") {
+        trimmed = Str.trim(Str.substr(trimmed, 0, len(trimmed) - 1))
+    }
+    if Str.contains(trimmed, ";") {
+        return false
+    }
+    let up = Str.upper(trimmed)
+    let ok_start = Str.starts_with(up, "SELECT ") || Str.starts_with(up, "WITH ") || Str.starts_with(up, "EXPLAIN ")
+    if !ok_start {
+        return false
+    }
+    let forbidden = ["INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "CREATE ", "REPLACE ", "ATTACH ", "DETACH ", "PRAGMA "]
+    for kw in forbidden {
+        if Str.contains(up, kw) {
+            return false
+        }
+    }
+    return true
+}
+
+fn _is_local_host(host_hdr: str) -> bool {
+    let h = Str.lower(Str.trim(host_hdr))
+    if h == "" {
+        return true
+    }
+    return Str.starts_with(h, "127.0.0.1") || Str.starts_with(h, "localhost") || Str.starts_with(h, "[::1]")
+}
+
+fn _cookie_has_token(cookie_hdr: str, expected: str) -> bool {
+    if cookie_hdr == "" || expected == "" {
+        return false
+    }
+    let needle = "sh2_token=" + expected
+    for part in Str.split(cookie_hdr, ";") {
+        if Str.trim(part) == needle {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn is_authorized(req: Http.Request, expected_token: str) -> bool {
+    if !_is_local_host(Http.header(req, "host")) {
+        return false
+    }
+    if Http.query_param(req, "token") == expected_token {
+        return true
+    }
+    if Http.header(req, "x-sh2-token") == expected_token {
+        return true
+    }
+    return _cookie_has_token(Http.header(req, "cookie"), expected_token)
+}
+
+pub fn url(srv: WebServer) -> str {
+    return "http://127.0.0.1:${srv.port}/?token=${srv.token}"
+}
+
+pub fn client_count!(srv: WebServer) -> i64 {
+    Sync.mutex_lock!(srv.sse_mu)
+    let list = cell_get!(srv.sse_conns)
+    var alive: [i64] = []
+    for c in list {
+        if Http.sse_is_open!(c) {
+            alive = push(alive, c)
+        }
+    }
+    cell_set!(srv.sse_conns, alive)
+    let n = len(alive)
+    Sync.mutex_unlock!(srv.sse_mu)
+    return n
+}
+
+// Broadcast a lightweight SSE refresh signal to all connected browser dashboards.
+pub fn notify!(srv: WebServer, kind: str) -> void {
+    Sync.mutex_lock!(srv.sse_mu)
+    let list = cell_get!(srv.sse_conns)
+    var alive: [i64] = []
+    for c in list {
+        if Http.sse_is_open!(c) {
+            Http.sse_send!(c, "event: ${kind}\ndata: 1")
+            alive = push(alive, c)
+        }
+    }
+    cell_set!(srv.sse_conns, alive)
+    Sync.mutex_unlock!(srv.sse_mu)
+}
+
+fn _runs_to_json(rows: [db.CommandRun], filter_author: str, filter_status: str, q: str) -> str {
+    let low_q = Str.lower(Str.trim(q))
+    var items: [str] = []
+    var rank = 1
+    for r in rows {
+        let cur_rank = rank
+        rank += 1
+        if filter_author != "" && filter_author != "all" && r.author_kind != filter_author {
+            continue
+        }
+        if filter_status == "ok" && r.exit_code != 0 {
+            continue
+        }
+        if filter_status == "fail" && r.exit_code == 0 {
+            continue
+        }
+        if low_q != "" && !Str.contains(Str.lower(r.cmd), low_q) && !Str.contains(Str.lower(r.plain_out), low_q) {
+            continue
+        }
+        let preview = ansi.cap_bytes(r.plain_out, 8192)
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("rank", Json.encode_i64(cur_rank)), Json.entry("author", Json.encode_str(r.author_kind)), Json.entry("cwd", Json.encode_str(r.cwd)), Json.entry("branch", Json.encode_str(r.git_branch)), Json.entry("cmd", Json.encode_str(r.cmd)), Json.entry("exit_code", Json.encode_i64(r.exit_code)), Json.entry("duration_ms", Json.encode_i64(r.duration_ms)), Json.entry("duration_str", Json.encode_str(ansi.format_duration(r.duration_ms))), Json.entry("mutating", Json.encode_bool(r.mutating)), Json.entry("plain_out", Json.encode_str(preview)), Json.entry("created_at", Json.encode_i64(r.created_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _flows_to_json(rows: [flow.FlowRun]) -> str {
+    var items: [str] = []
+    for r in rows {
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("target", Json.encode_str(r.target)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("is_done", Json.encode_bool(r.is_done)), Json.entry("is_waiting", Json.encode_bool(r.state_name == "AwaitApproval")), Json.entry("graph", Json.encode_str(flow.render_graph(r.state_name))), Json.entry("updated_at", Json.encode_i64(r.updated_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _index_html(port: i64) -> str {
+    let css = Str.join([":root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--red:#f85149;--yellow:#d29922;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}", "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:14px}", "header{display:flex;align-items:center;justify-content:space-between;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--border)}", ".brand{font-family:var(--mono);font-weight:700;color:var(--accent);font-size:15px}.pill{font-family:var(--mono);font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937;color:var(--green);border:1px solid var(--border)}", ".tabs{display:flex;gap:6px}.tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:500}", ".tab.active{color:var(--text);background:#21262d;border-color:var(--border)}", "main{padding:14px 18px;max-width:1400px;margin:0 auto}.hidden{display:none}", ".toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}", "input,select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-family:var(--mono);font-size:13px}", "button{background:#21262d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px}", "button:hover{border-color:var(--accent)}button.primary{background:#1f6feb;border-color:#1f6feb}button.danger{background:#8b1e24;border-color:#f85149}", ".split{display:grid;grid-template-columns:1fr 1.15fr;gap:14px}@media(max-width:900px){.split{grid-template-columns:1fr}}", ".card{background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden}", ".card-hdr{padding:8px 12px;border-bottom:1px solid var(--border);font-family:var(--mono);font-size:12px;color:var(--muted);display:flex;justify-content:space-between;align-items:center}", ".run-list{max-height:72vh;overflow:auto}.run-row{padding:8px 12px;border-bottom:1px solid #21262d;cursor:pointer;display:flex;flex-direction:column;gap:3px}", ".run-row:hover,.run-row.sel{background:#1f2937}.run-cmd{font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}", ".run-meta{font-family:var(--mono);font-size:11px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap}", ".ok{color:var(--green)}.err{color:var(--red)}.warn{color:var(--yellow)}", "pre{margin:0;padding:12px;font-family:var(--mono);font-size:12.5px;overflow:auto;max-height:66vh;white-space:pre-wrap;word-break:break-word;line-height:1.45}", "table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:12.5px}td,th{text-align:left;padding:6px 10px;border-bottom:1px solid var(--border)}", ".flow-card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:12px}", ".diff-add{color:var(--green)}.diff-del{color:var(--red)}"], "")
+    let body_html = Str.join(["<header>", "<div class=\"brand\">sh2 :web <span class=\"pill\" id=\"sse-pill\">live</span></div>", "<div class=\"tabs\">", "<button class=\"tab active\" onclick=\"showTab('timeline',this)\">Timeline &amp; @last</button>", "<button class=\"tab\" onclick=\"showTab('sql',this)\">SQL Workbench</button>", "<button class=\"tab\" onclick=\"showTab('flows',this)\">Flows</button>", "<button class=\"tab\" onclick=\"showTab('cache',this)\">Cache</button>", "</div></header>", "<main>", "<section id=\"tab-timeline\">", "<div class=\"toolbar\">", "<input id=\"q\" placeholder=\"Search commands or output...\" style=\"flex:1;min-width:200px\" oninput=\"loadRuns()\"/>", "<select id=\"author\" onchange=\"loadRuns()\"><option value=\"all\">all authors</option><option value=\"human\">human</option><option value=\"agent\">agent</option><option value=\"script\">script</option></select>", "<select id=\"status\" onchange=\"loadRuns()\"><option value=\"all\">all status</option><option value=\"ok\">exit 0</option><option value=\"fail\">failed</option></select>", "<button onclick=\"loadRuns()\">Refresh</button>", "</div>", "<div class=\"split\">", "<div class=\"card\"><div class=\"card-hdr\"><span>Recent Runs (sh2.db)</span><span id=\"run-count\"></span></div><div class=\"run-list\" id=\"run-list\"></div></div>", "<div class=\"card\"><div class=\"card-hdr\"><span id=\"detail-title\">Select a run</span><div><button onclick=\"compareDiff()\">Diff vs @1</button></div></div><pre id=\"detail-out\">Click any run to inspect its captured output or JSON.</pre></div>", "</div></section>", "<section id=\"tab-sql\" class=\"hidden\">", "<div class=\"toolbar\">", "<button onclick=\"setSql('SELECT id, author_kind, exit_code, duration_ms, cmd FROM CommandRun ORDER BY id DESC LIMIT 20')\">Recent runs</button>", "<button onclick=\"setSql('SELECT cmd, count(*) AS n, round(avg(duration_ms),1) AS avg_ms FROM CommandRun GROUP BY cmd ORDER BY avg_ms DESC LIMIT 10')\">Slowest</button>", "<button onclick=\"setSql('SELECT cmd, count(*) AS fails FROM CommandRun WHERE exit_code != 0 GROUP BY cmd ORDER BY fails DESC LIMIT 10')\">Top failures</button>", "<button onclick=\"setSql('SELECT id, cwd, cmd, exit_code FROM CommandRun WHERE author_kind = \\'agent\\' ORDER BY id DESC LIMIT 20')\">Agent runs</button>", "<button onclick=\"setSql('SELECT path, visits FROM DirVisit ORDER BY visits DESC LIMIT 15')\">Top dirs</button>", "</div>", "<div class=\"toolbar\"><input id=\"sql-input\" style=\"flex:1\" value=\"SELECT id, author_kind, exit_code, duration_ms, cmd FROM CommandRun ORDER BY id DESC LIMIT 20\"/>", "<input id=\"sql-ref\" style=\"width:90px\" placeholder=\"@ref\"/>", "<button class=\"primary\" onclick=\"runSql()\">Run SQL</button></div>", "<div class=\"card\"><div class=\"card-hdr\"><span>Read-only SQL Results</span><span id=\"sql-meta\"></span></div><div id=\"sql-out\" style=\"overflow:auto;max-height:60vh\"></div></div>", "</section>", "<section id=\"tab-flows\" class=\"hidden\">", "<div class=\"toolbar\"><button onclick=\"loadFlows()\">Refresh Flows</button></div>", "<div id=\"flows-list\"></div>", "</section>", "<section id=\"tab-cache\" class=\"hidden\">", "<div class=\"toolbar\"><button onclick=\"loadCache()\">Refresh</button><button onclick=\"cacheAction('prune')\">Prune</button><button class=\"danger\" onclick=\"cacheAction('clear')\">Clear Cache</button></div>", "<div class=\"card\"><div class=\"card-hdr\"><span>std.Replay Cache</span><span id=\"cache-stats\"></span></div><pre id=\"cache-list\"></pre></div>", "</section></main>"], "")
+    let js = Str.join(["let runs=[],selRun=null;", "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}", "function showTab(name,btn){document.querySelectorAll('main>section').forEach(s=>s.classList.add('hidden'));document.getElementById('tab-'+name).classList.remove('hidden');document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));btn.classList.add('active');if(name==='flows')loadFlows();if(name==='cache')loadCache();if(name==='sql')runSql();}", "async function loadRuns(){const q=encodeURIComponent(document.getElementById('q').value),a=document.getElementById('author').value,s=document.getElementById('status').value;const r=await fetch('/api/runs?q='+q+'&author='+a+'&status='+s);if(!r.ok)return;runs=await r.json();document.getElementById('run-count').textContent=runs.length+' runs';const el=document.getElementById('run-list');el.innerHTML=runs.map((x,i)=>'<div class=\"run-row'+(selRun&&selRun.id===x.id?' sel':'')+'\" onclick=\"pickRun('+i+')\"><div class=\"run-cmd\"><span class=\"'+(x.exit_code===0?'ok':'err')+'\">'+(x.exit_code===0?'✓':'✗')+'</span> '+esc(x.cmd)+'</div><div class=\"run-meta\"><span>@'+x.rank+'</span><span>['+esc(x.author)+(x.mutating?'!':'')+']</span><span>'+esc(x.duration_str)+'</span>'+(x.branch?'<span>('+esc(x.branch)+')</span>':'')+'<span>'+esc(x.cwd)+'</span></div></div>').join('');if(!selRun&&runs.length>0)pickRun(0);}", "function pickRun(i){selRun=runs[i];if(!selRun)return;document.getElementById('detail-title').textContent='@'+selRun.rank+' — '+selRun.cmd;let txt=selRun.plain_out||'(empty output)';try{const parsed=JSON.parse(txt.trim());txt=JSON.stringify(parsed,null,2);}catch(e){}document.getElementById('detail-out').textContent=txt;document.querySelectorAll('.run-row').forEach((n,idx)=>n.classList.toggle('sel',idx===i));}", "async function compareDiff(){if(!selRun)return;const r=await fetch('/api/diff?a='+selRun.rank+'&b=1');const t=await r.text();document.getElementById('detail-title').textContent='Diff @'+selRun.rank+' -> @1';document.getElementById('detail-out').innerHTML=t.split('\\n').map(l=>l.startsWith('+ ')?'<span class=\"diff-add\">'+esc(l)+'</span>':l.startsWith('- ')?'<span class=\"diff-del\">'+esc(l)+'</span>':esc(l)).join('\\n');}", "function setSql(q){document.getElementById('sql-input').value=q;runSql();}", "async function runSql(){const q=document.getElementById('sql-input').value,ref=document.getElementById('sql-ref').value.trim();const r=await fetch('/api/sql?q='+encodeURIComponent(q)+'&ref='+encodeURIComponent(ref));const txt=await r.text();const out=document.getElementById('sql-out');if(!r.ok){document.getElementById('sql-meta').textContent='error';out.innerHTML='<pre class=\"err\">'+esc(txt)+'</pre>';return;}const lines=txt?txt.split('\\n'):[];document.getElementById('sql-meta').textContent=lines.length+' rows';out.innerHTML='<table>'+lines.map(l=>'<tr>'+l.split('\\t').map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join('')+'</table>';}", "async function loadFlows(){const r=await fetch('/api/flows');if(!r.ok)return;const list=await r.json();const el=document.getElementById('flows-list');if(!list.length){el.innerHTML='<div class=\"flow-card\">No persisted flows yet. Define [[flow]] in sh2.toml and run :flow start &lt;name&gt;.</div>';return;}el.innerHTML=list.map(f=>'<div class=\"flow-card\"><div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:8px\"><strong>#'+f.id+' '+esc(f.name)+' '+esc(f.target)+' — ['+esc(f.state_name)+']</strong>'+(f.is_waiting?'<div><button class=\"primary\" onclick=\"flowSend('+f.id+',\\'Approve\\')\">Approve</button> <button class=\"danger\" onclick=\"flowSend('+f.id+',\\'Reject\\')\">Reject</button></div>':'')+'</div><pre>'+esc(f.graph)+'</pre></div>').join('');}", "async function flowSend(id,ev){await fetch('/api/flow/send?id='+id+'&event='+encodeURIComponent(ev),{method:'POST'});loadFlows();}", "async function loadCache(){const r=await fetch('/api/cache');if(!r.ok)return;const d=await r.json();document.getElementById('cache-stats').textContent=d.entries+' entries ('+d.total_bytes+' bytes)';document.getElementById('cache-list').textContent=d.items.length?d.items.join('\\n'):'(cache is empty)';}", "async function cacheAction(act){await fetch('/api/cache/'+act,{method:'POST'});loadCache();}", "const es=new EventSource('/events');es.addEventListener('refresh',()=>{loadRuns();loadFlows();loadCache();});es.onerror=()=>{document.getElementById('sse-pill').textContent='reconnecting';};es.onopen=()=>{document.getElementById('sse-pill').textContent='live :'+" + Conv.i64_to_str(port) + ";};", "loadRuns();"], "")
+    return Str.join(["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>sh2 :web</title><style>", css, "</style></head><body>", body_html, "<script>", js, "</script></body></html>"], "")
+}
+
+fn _handle_request!(srv: WebServer, req: Http.Request, conn: i64) -> void {
+    let p = Http.path(req)
+    if p == "/health" {
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+        return
+    }
+    if !is_authorized(req, srv.token) {
+        Http.respond_conn!(conn, 403, "text/plain; charset=utf-8", "403 Forbidden: open sh2 :web using the tokenized localhost URL")
+        return
+    }
+    if p == "/events" {
+        Http.sse_begin!(conn)
+        Sync.mutex_lock!(srv.sse_mu)
+        var list = cell_get!(srv.sse_conns)
+        list = push(list, conn)
+        cell_set!(srv.sse_conns, list)
+        Sync.mutex_unlock!(srv.sse_mu)
+        Http.sse_send!(conn, "event: ready\ndata: 1")
+        return
+    }
+    if p == "/" {
+        let mut_hdrs = Map.set(Map.new(), "Set-Cookie", "sh2_token=${srv.token}; Path=/; HttpOnly; SameSite=Strict")
+        let hdrs = Map.set(mut_hdrs, "Cache-Control", "no-store")
+        Http.respond_headers_conn!(conn, 200, "text/html; charset=utf-8", hdrs, _index_html(srv.port))
+        return
+    }
+    let db_conn = match db.open_db!(srv.db_path) {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Http.respond_conn!(conn, 500, "text/plain; charset=utf-8", "db error: ${e}")
+            return
+        },
+    }
+    if p == "/api/runs" {
+        let q = Http.query_param(req, "q")
+        let author = Http.query_param(req, "author")
+        let status = Http.query_param(req, "status")
+        let rows = db.recent_runs!(db_conn, 100)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _runs_to_json(rows, author, status, q))
+        return
+    }
+    if p == "/api/diff" {
+        let a_n = match Conv.parse_i64(Http.query_param(req, "a")) {
+            Result.Ok(v) => v,
+            Result.Err(_) => 2,
+        }
+        let b_n = match Conv.parse_i64(Http.query_param(req, "b")) {
+            Result.Ok(v) => v,
+            Result.Err(_) => 1,
+        }
+        let ra = db.get_nth_run!(db_conn, a_n)
+        let rb = db.get_nth_run!(db_conn, b_n)
+        match ra {
+            Option.Some(x) => {
+                match rb {
+                    Option.Some(y) => {
+                        Http.respond_conn!(conn, 200, "text/plain; charset=utf-8", pipe.diff_lines(x.plain_out, y.plain_out))
+                        return
+                    },
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
+        }
+        Http.respond_conn!(conn, 404, "text/plain; charset=utf-8", "run not found")
+        return
+    }
+    if p == "/api/sql" {
+        let q = Http.query_param(req, "q")
+        if !is_readonly_sql(q) {
+            Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", "only single read-only SELECT / WITH / EXPLAIN queries are permitted in :web")
+            return
+        }
+        let ref_s = Str.trim(Http.query_param(req, "ref"))
+        let res = if ref_s != "" {
+            match pipe.parse_run_ref(ref_s) {
+                Option.Some(n) => {
+                    match db.get_nth_run!(db_conn, n) {
+                        Option.Some(run) => db.sql_over_text!(run.plain_out, q),
+                        Option.None => Result.Err("no run ${ref_s}"),
+                    }
+                },
+                Option.None => Result.Err("invalid run ref '${ref_s}' (use @last or @1)"),
+            }
+        } else {
+            db.query_tsv!(db_conn, q)
+        }
+        match res {
+            Result.Ok(tsv) => Http.respond_conn!(conn, 200, "text/plain; charset=utf-8", tsv),
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/flows" {
+        let rows = flow.recent_flows!(db_conn, 20)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _flows_to_json(rows))
+        return
+    }
+    if p == "/api/flow/send" && req.method == "POST" {
+        let fid = match Conv.parse_i64(Http.query_param(req, "id")) {
+            Result.Ok(v) => v,
+            Result.Err(_) => {
+                Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", "invalid flow id")
+                return
+            },
+        }
+        let ev = Http.query_param(req, "event")
+        match flow.send_flow_event!(db_conn, fid, ev, "web dashboard") {
+            Result.Ok(_) => {
+                notify!(srv, "refresh")
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+            },
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/cache" {
+        let stats = match tape.cache_stats!(srv.cache_path) {
+            Result.Ok(s) => s,
+            Result.Err(_) => {
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"entries\":0,\"total_bytes\":0,\"items\":[]}")
+                return
+            },
+        }
+        let items = match tape.cache_list!(srv.cache_path) {
+            Result.Ok(xs) => xs,
+            Result.Err(_) => [],
+        }
+        var enc_items: [str] = []
+        for it in items {
+            enc_items = push(enc_items, Json.encode_str(it))
+        }
+        let body = Json.object([Json.entry("entries", Json.encode_i64(stats.entries)), Json.entry("total_bytes", Json.encode_i64(stats.total_bytes)), Json.entry("items", Json.array(enc_items))])
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", body)
+        return
+    }
+    if p == "/api/cache/prune" && req.method == "POST" {
+        let _ = tape.cache_prune!(srv.cache_path)
+        notify!(srv, "refresh")
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+        return
+    }
+    if p == "/api/cache/clear" && req.method == "POST" {
+        let _ = tape.cache_clear!(srv.cache_path)
+        notify!(srv, "refresh")
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+        return
+    }
+    Http.respond_conn!(conn, 404, "text/plain; charset=utf-8", "not found")
+}
+
+// Start the :web companion server on a background OS thread using Taza's non-blocking HTTP/SSE reactor.
+pub fn start_background!(port: i64, db_path: str, cache_path: str) -> WebServer {
+    let tok = "${Conv.i64_to_hex(Os.pid!())}${Conv.i64_to_hex(Time.now_ms!())}"
+    let empty_conns: [i64] = []
+    let srv = WebServer {
+        port: port,
+        token: tok,
+        db_path: db_path,
+        cache_path: cache_path,
+        sse_mu: Sync.mutex_new!(),
+        sse_conns: cell_new!(empty_conns),
+    }
+    let srv_bg = srv
+    let _bg = spawn fn() => i64 {
+        Http.serve_concurrent_conn!(port, fn(req: Http.Request, conn: i64) => void {
+            _handle_request!(srv_bg, req, conn)
+        })
+        return 0
+    }
+    return srv
+}
+
+expect is_readonly_sql("SELECT * FROM CommandRun LIMIT 10") == true
+expect is_readonly_sql("WITH x AS (SELECT 1) SELECT * FROM x") == true
+expect is_readonly_sql("DELETE FROM CommandRun") == false
+expect is_readonly_sql("SELECT 1; DROP TABLE CommandRun") == false

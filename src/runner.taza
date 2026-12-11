@@ -1,5 +1,6 @@
 import std.Fs
 import std.Io
+import std.Map
 import std.Os
 import std.Pty
 import std.Replay
@@ -269,4 +270,86 @@ pub fn run_cached!(tape_path: str, ttl_secs: i64, cmd: str, stream_to_stdout: bo
         plain_out: res.plain_out,
         from_cache: from_cache,
     })
+}
+
+fn _is_internal_env_key(k: str) -> bool {
+    return k == "_" || k == "SHLVL" || k == "PWD" || k == "OLDPWD"
+}
+
+// Run a snippet in the backing shell and forward all updated/unset env vars and cwd back into sh2.
+pub fn sync_from_backing!(snippet: str) -> Result<(i64, str), str> {
+    let sh = backing_shell!()
+    let prev_env = Os.env_all!()
+    let prev_cwd = Os.cwd!()
+    let pwd_mark = "__SH2_SRC_PWD_9f3c__"
+    let env_mark = "__SH2_SRC_ENV_9f3c__"
+    let wrapped = "${snippet} || exit \$?; printf '\\n${pwd_mark}\\n'; pwd; printf '${env_mark}\\n'; env"
+    let out = Os.exec!(sh, ["-c", wrapped])?
+    if out.stderr != "" {
+        Io.eprint!(out.stderr)
+    }
+    if out.status != 0 {
+        if out.stdout != "" {
+            Io.print!(out.stdout)
+        }
+        return Result.Err("backing shell exited with status ${out.status}")
+    }
+    let pwd_idx = Str.find(out.stdout, pwd_mark + "\n")
+    let env_idx = Str.find(out.stdout, env_mark + "\n")
+    if pwd_idx < 0 || env_idx < 0 || env_idx <= pwd_idx {
+        return Result.Err("failed to capture environment from backing shell")
+    }
+    let user_out = Str.substr(out.stdout, 0, pwd_idx)
+    if Str.trim(user_out) != "" {
+        Io.print!(user_out)
+    }
+    let pwd_start = pwd_idx + len(pwd_mark) + 1
+    let new_cwd = Str.trim(Str.substr(out.stdout, pwd_start, env_idx - pwd_start))
+    let env_start = env_idx + len(env_mark) + 1
+    let env_block = Str.substr(out.stdout, env_start, len(out.stdout) - env_start)
+    var next_env: Map<str, str> = Map.new()
+    for line in Str.split(env_block, "\n") {
+        let eq = Str.find(line, "=")
+        if eq > 0 {
+            let k = Str.substr(line, 0, eq)
+            let v = Str.substr(line, eq + 1, len(line) - eq - 1)
+            next_env = Map.set(next_env, k, v)
+        }
+    }
+    var changed = 0
+    for kv in Map.entries(next_env) {
+        if _is_internal_env_key(kv.0) {
+            continue
+        }
+        match Map.get(prev_env, kv.0) {
+            Option.Some(old_v) if old_v == kv.1 => {},
+            _ => {
+                let _ = Os.set_env!(kv.0, kv.1)
+                changed += 1
+            },
+        }
+    }
+    for kv in Map.entries(prev_env) {
+        if _is_internal_env_key(kv.0) {
+            continue
+        }
+        if !Map.has(next_env, kv.0) {
+            let _ = Os.unset_env!(kv.0)
+            changed += 1
+        }
+    }
+    if new_cwd != "" && new_cwd != prev_cwd {
+        let _ = Os.chdir!(new_cwd)
+    }
+    return Result.Ok((changed, new_cwd))
+}
+
+// Source a shell script in the backing shell and forward all updated/unset env vars and cwd back into sh2.
+pub fn source_script!(script_args: str) -> Result<(i64, str), str> {
+    return sync_from_backing!(". ${script_args}")
+}
+
+// Evaluate an `export ...` expression in the backing shell (preserving $VAR and $(...) expansions) and forward into sh2.
+pub fn eval_export!(export_args: str) -> Result<(i64, str), str> {
+    return sync_from_backing!("export ${export_args}")
 }

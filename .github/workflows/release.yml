@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.1)'
+        description: 'Release tag (e.g. v0.0.2)'
         required: true
-        default: 'v0.0.1'
+        default: 'v0.0.2'
 
 permissions: {}
 
@@ -132,7 +132,7 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## sh2 ${RELEASE_TAG}
 
-          A Taza-powered pass-through shell with real PTY execution, automatic \`@last\` capture, live pure \`|>\` previews, SQLite history & provenance (\`:history\`, \`:sql\`, \`z\`), \`Ctrl+R\` history search, \`Ctrl+O\` output explorer, parallel fan-out (\`par\`), secret-scrubbed \`:record\`/\`:replay\` tapes, project guardrails (\`sh2.toml\`), and crash-proof resumable \`machine!\` workflows (\`:flow\`).
+          A Taza-powered pass-through shell with real PTY execution, automatic \`@last\` capture, live pure \`|>\` previews, fish-style ghost autosuggestions, smart \`Tab\` completion (paths, \`\$PATH\`, \`:<tasks>\`, \`|>\`, JSON keys), word navigation & multi-line editing, \`source\`/\`export\` backing-shell env forwarding, \`alias\` & \`~/.sh2rc\`, human-readable \`cache\`/\`:cache\`, SQLite history & provenance (\`:history\`, \`:sql\`, \`z\`), \`Ctrl+R\` history search, \`Ctrl+O\` output explorer, parallel fan-out (\`par\`), secret-scrubbed \`:record\`/\`:replay\` tapes, project guardrails (\`sh2.toml\`), crash-proof resumable \`machine!\` workflows (\`:flow\`), and built-in live \`:web\` companion (HTTP + SSE).
 
           ### Install \`sh2\` (macOS Apple Silicon)
 

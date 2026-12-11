@@ -1,6 +1,7 @@
 import std.Array
 import std.Conv
 import std.Db
+import std.Fs
 import std.Io
 import std.Map
 import std.Os
@@ -8,19 +9,24 @@ import std.Str
 import std.Term
 import std.Time
 import ansi
+import complete
 import config
 import db
 import editor
 import flow
+import help
 import par
 import pipe
 import runner
 import tape
+import web
 
 struct ShellState {
     conn: Db.Db,
+    db_path: str,
     tape_path: str,
     tape_mode: tape.TapeMode,
+    web_srv: Option<web.WebServer>,
     session_id: str,
     author_kind: str,
     home: str,
@@ -30,6 +36,7 @@ struct ShellState {
     dry_mode: bool,
     is_interactive: bool,
     cfg: config.ProjectConfig,
+    aliases: Map<str, str>,
     applied_cfg_root: str,
     should_exit: bool,
     exit_code: i64,
@@ -150,28 +157,109 @@ fn _pipe_text_to_posix!(input: str, posix_cmd: str) -> Result<runner.RunResult, 
     })
 }
 
-fn _print_help!() -> void {
-    let h = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
-    Io.println!(Term.styled("sh2 — Taza-powered pass-through shell", h))
-    Io.println!("  Regular bash/sh commands, POSIX pipes (|), redirects, and TUIs pass through a real PTY.")
-    Io.println!("  @last / @N          reference output of the N-th most recent run (works with | and |>)")
-    Io.println!("  |> stages           lines, grep, vgrep, head, tail, sort, rsort, uniq, count, trim,")
-    Io.println!("                      upper, lower, col, cols, json [.path], sum, stats, sql \"SELECT ... FROM _\"")
-    Io.println!("  par [a, b] { cmd }  run cmd concurrently across targets (returns structured rows for |>)")
-    Io.println!("  cache <sec> <cmd>   TTL/LRU SQLite-cached command via std.Replay (secret-scrubbed)")
-    Io.println!("  diff @2 @1          diff captured outputs of two runs")
-    Io.println!("  ? <cmd>             dry-run preview & confirmation prompt before running")
-    Io.println!("  cd / z <q>          change directory / smart SQLite frecency jump")
-    Io.println!("  export / unset      modify shell environment")
-    Io.println!("  :record start|status|stop [file]   record secret-scrubbed session tape (std.Replay)")
-    Io.println!("  :replay start|list|stop [file]     replay recorded tape strictly offline")
-    Io.println!("  :flow list|start|status|send|graph crash-proof resumable machine! workflows (sh2.toml)")
-    Io.println!("  :history [--author X] [N]   inspect provenance-tagged command history")
-    Io.println!("  :sql \"<query>\"      query sh2.db directly with SQL")
-    Io.println!("  :dry                toggle Review Mode (confirm mutating! commands)")
-    Io.println!("  :tasks / :<name>    list or run project tasks from sh2.toml")
-    Io.println!("  :guards             list active project guardrails from sh2.toml")
-    Io.println!("  Keys: Ctrl+R (SQL history search)  Ctrl+O (alt-screen @last output explorer)")
+fn _print_help!(topic: str) -> void {
+    Io.println!(help.render_help(topic))
+}
+
+fn _handle_cache_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) < 2 || toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h" {
+        _print_help!("cache")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    let sub = toks[1]
+    if sub == "stats" {
+        match tape.cache_stats!(st.tape_path) {
+            Result.Ok(s) => {
+                Io.println!("Cache (${st.tape_path}): ${s.entries} entry/entries, ${s.total_bytes} bytes")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("cache stats error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "list" {
+        match tape.cache_list!(st.tape_path) {
+            Result.Ok(items) => {
+                if len(items) == 0 {
+                    Io.println!("(cache is empty)")
+                } else {
+                    var idx = 1
+                    for it in items {
+                        Io.println!("  ${idx}. ${it}")
+                        idx += 1
+                    }
+                }
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("cache list error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "prune" {
+        match tape.cache_prune!(st.tape_path) {
+            Result.Ok(n) => {
+                Io.println!("Pruned ${n} expired/LRU cache entry/entries.")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("cache prune error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "clear" {
+        match tape.cache_clear!(st.tape_path) {
+            Result.Ok(n) => {
+                Io.println!("Cleared ${n} cached entry/entries.")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("cache clear error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    _print_help!("cache")
+    return ShellState {
+        ..st,
+        last_status: 1,
+    }
 }
 
 fn _print_history!(conn: Db.Db, toks: [str]) -> void {
@@ -596,6 +684,76 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
     }
 }
 
+fn _notify_web!(st: ShellState) -> void {
+    match st.web_srv {
+        Option.Some(srv) => web.notify!(srv, "refresh"),
+        Option.None => {},
+    }
+}
+
+fn _handle_web_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+        _print_help!("web")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    if len(toks) >= 2 && toks[1] == "status" {
+        match st.web_srv {
+            Option.Some(srv) => {
+                let clients = web.client_count!(srv)
+                Io.println!("sh2 :web running at ${web.url(srv)} (${clients} SSE client(s))")
+            },
+            Option.None => {
+                Io.println!("sh2 :web is not running (start with :web [port])")
+            },
+        }
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    match st.web_srv {
+        Option.Some(srv) => {
+            let clients = web.client_count!(srv)
+            Io.println!("sh2 :web already running at ${web.url(srv)} (${clients} SSE client(s))")
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        },
+        Option.None => {},
+    }
+    var port = 7420
+    if len(toks) >= 2 {
+        match Conv.parse_i64(toks[1]) {
+            Result.Ok(p) if p > 0 && p <= 65535 => {
+                port = p
+            },
+            _ => {
+                Io.eprintln!("usage: :web [port] | :web status")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    let srv = web.start_background!(port, st.db_path, st.tape_path)
+    Io.println!("sh2 :web live companion listening at ${web.url(srv)}")
+    Io.flush!()
+    return ShellState {
+        ..st,
+        web_srv: Option.Some(srv),
+        last_status: 0,
+        last_dur_ms: 0,
+    }
+}
+
 fn _record!(st: ShellState, cmd: str, res: runner.RunResult) -> ShellState {
     let cwd = Os.cwd!()
     let br = runner.git_branch!()
@@ -607,6 +765,7 @@ fn _record!(st: ShellState, cmd: str, res: runner.RunResult) -> ShellState {
         },
         _ => {},
     }
+    _notify_web!(st)
     return ShellState {
         ..st,
         last_status: res.exit_code,
@@ -628,6 +787,17 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         effective = Str.trim(Str.substr(line, 2, len(line) - 2))
         if effective == "" {
             return st
+        }
+    }
+    // Single-pass alias expansion on leading command word
+    let first_toks = pipe.tokenize(effective)
+    if len(first_toks) > 0 && first_toks[0] != "alias" && first_toks[0] != "unalias" {
+        match Map.get(st.aliases, first_toks[0]) {
+            Option.Some(expansion) => {
+                let tail = Str.substr(effective, len(first_toks[0]), len(effective) - len(first_toks[0]))
+                effective = expansion + tail
+            },
+            Option.None => {},
         }
     }
     // Split structured pipeline `|>`
@@ -658,7 +828,12 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
             }
         }
         if cmd0 == ":help" {
-            _print_help!()
+            let topic = if len(toks) >= 2 {
+                toks[1]
+            } else {
+                ""
+            }
+            _print_help!(topic)
             return ShellState {
                 ..st,
                 last_status: 0,
@@ -749,13 +924,45 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
             }
         }
         if cmd0 == ":record" {
+            if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+                _print_help!("record")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
             return _handle_record_cmd!(st, toks)
         }
         if cmd0 == ":replay" {
+            if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+                _print_help!("replay")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
             return _handle_replay_cmd!(st, toks)
         }
         if cmd0 == ":flow" {
+            if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+                _print_help!("flow")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
             return _handle_flow_cmd!(st, toks)
+        }
+        if cmd0 == ":cache" {
+            let next_st = _handle_cache_cmd!(st, toks)
+            _notify_web!(next_st)
+            return next_st
+        }
+        if cmd0 == ":web" {
+            return _handle_web_cmd!(st, toks)
         }
         if Str.starts_with(cmd0, ":") && len(cmd0) > 1 {
             let tname = Str.substr(cmd0, 1, len(cmd0) - 1)
@@ -856,7 +1063,160 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                 },
             }
         }
+        if cmd0 == "source" || cmd0 == "." {
+            if len(toks) < 2 || toks[1] == "--help" || toks[1] == "-h" {
+                _print_help!("source")
+                return ShellState {
+                    ..st,
+                    last_status: if len(toks) < 2 {
+                        1
+                    } else {
+                        0
+                    },
+                    last_dur_ms: 0,
+                }
+            }
+            let src_args = Str.trim(Str.substr(head_raw, len(cmd0), len(head_raw) - len(cmd0)))
+            let cur_cwd = Os.cwd!()
+            match runner.source_script!(src_args) {
+                Result.Ok(info) => {
+                    let next_cwd = Os.cwd!()
+                    if next_cwd != cur_cwd {
+                        db.record_dir!(st.conn, next_cwd)
+                        st = ShellState {
+                            ..st,
+                            prev_cwd: cur_cwd,
+                        }
+                    }
+                    let _ = info
+                    st = ShellState {
+                        ..st,
+                        last_status: 0,
+                        last_dur_ms: 0,
+                    }
+                    return _apply_project_env!(st)
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("source: ${e}")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                        last_dur_ms: 0,
+                    }
+                },
+            }
+        }
+        if cmd0 == "alias" {
+            if len(toks) < 2 {
+                let entries = Map.entries(st.aliases)
+                if len(entries) == 0 {
+                    Io.println!("(no aliases defined; e.g. alias ll='ls -la')")
+                } else {
+                    for kv in entries {
+                        Io.println!("alias ${kv.0}='${kv.1}'")
+                    }
+                }
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
+            if toks[1] == "--help" || toks[1] == "-h" {
+                _print_help!("source")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
+            var next_aliases = st.aliases
+            let rest = Str.trim(Str.substr(head_raw, 5, len(head_raw) - 5))
+            let eq = Str.find(rest, "=")
+            if eq > 0 {
+                let k = Str.trim(Str.substr(rest, 0, eq))
+                var v = Str.trim(Str.substr(rest, eq + 1, len(rest) - eq - 1))
+                if len(v) >= 2 {
+                    let first = Str.byte_at(v, 0)
+                    let last = Str.byte_at(v, len(v) - 1)
+                    if (first == 34 && last == 34) || (first == 39 && last == 39) {
+                        v = Str.substr(v, 1, len(v) - 2)
+                    }
+                }
+                next_aliases = Map.set(next_aliases, k, v)
+                return ShellState {
+                    ..st,
+                    aliases: next_aliases,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
+            match Map.get(st.aliases, toks[1]) {
+                Option.Some(v) => Io.println!("alias ${toks[1]}='${v}'"),
+                Option.None => {
+                    Io.eprintln!("alias: '${toks[1]}' not found")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        }
+        if cmd0 == "unalias" {
+            if len(toks) < 2 {
+                Io.eprintln!("usage: unalias <name>")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            }
+            var next_aliases = st.aliases
+            var idx = 1
+            while idx < len(toks) {
+                next_aliases = Map.remove(next_aliases, toks[idx])
+                idx += 1
+            }
+            return ShellState {
+                ..st,
+                aliases: next_aliases,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        }
         if cmd0 == "export" {
+            if len(toks) < 2 {
+                for kv in Map.entries(Os.env_all!()) {
+                    Io.println!("${kv.0}=${kv.1}")
+                }
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
+            let export_rest = Str.trim(Str.substr(head_raw, 6, len(head_raw) - 6))
+            if Str.contains(export_rest, "\$") || Str.contains(export_rest, "`") || Str.contains(export_rest, "~") {
+                match runner.eval_export!(export_rest) {
+                    Result.Ok(_) => return ShellState {
+                        ..st,
+                        last_status: 0,
+                        last_dur_ms: 0,
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("export: ${e}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                            last_dur_ms: 0,
+                        }
+                    },
+                }
+            }
             var idx = 1
             var ok_all = true
             while idx < len(toks) {
@@ -1030,11 +1390,30 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
             }
         },
         Option.None => {
-            if cmd0 == "cache" && len(toks) >= 3 {
-                let ttl_res = Conv.parse_i64(toks[1])
-                let ttl = match ttl_res {
+            if cmd0 == "cache" {
+                if len(toks) < 3 || toks[1] == "--help" || toks[1] == "-h" || toks[1] == "help" {
+                    _print_help!("cache")
+                    return ShellState {
+                        ..st,
+                        last_status: if len(toks) < 3 {
+                            1
+                        } else {
+                            0
+                        },
+                        last_dur_ms: 0,
+                    }
+                }
+                let ttl = match complete.parse_duration_secs(toks[1]) {
                     Result.Ok(v) => v,
-                    Result.Err(_) => 300,
+                    Result.Err(err) => {
+                        Io.eprintln!("cache: ${err}")
+                        _print_help!("cache")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                            last_dur_ms: 0,
+                        }
+                    },
                 }
                 let after_cache = Str.trim(Str.substr(head_raw, 5, len(head_raw) - 5))
                 let sp = Str.find(after_cache, " ")
@@ -1058,6 +1437,17 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                             last_status: 1,
                         }
                     },
+                }
+            } else if cmd0 == "par" && (len(toks) < 2 || toks[1] == "--help" || toks[1] == "-h" || toks[1] == "help") {
+                _print_help!("par")
+                return ShellState {
+                    ..st,
+                    last_status: if len(toks) < 2 {
+                        1
+                    } else {
+                        0
+                    },
+                    last_dur_ms: 0,
                 }
             } else {
                 match par.parse_par(head_raw) {
@@ -1146,15 +1536,16 @@ fn main!() -> i64 {
     var db_path = db.default_db_path!()
     var tape_path = db.default_tape_path!()
     var one_shot = ""
+    var standalone_web_port = 0
     var i = 1
     while i < len(args) {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            _print_help!()
+            _print_help!("")
             return 0
         }
         if a == "--version" {
-            Io.println!("sh2 0.0.1 (Taza)")
+            Io.println!("sh2 0.0.2 (Taza)")
             return 0
         }
         if a == "--db" && i + 1 < len(args) {
@@ -1165,6 +1556,21 @@ fn main!() -> i64 {
         if a == "--cache" && i + 1 < len(args) {
             tape_path = args[i + 1]
             i += 2
+            continue
+        }
+        if a == "--web" {
+            standalone_web_port = 7420
+            if i + 1 < len(args) {
+                match Conv.parse_i64(args[i + 1]) {
+                    Result.Ok(p) if p > 0 && p <= 65535 => {
+                        standalone_web_port = p
+                        i += 2
+                        continue
+                    },
+                    _ => {},
+                }
+            }
+            i += 1
             continue
         }
         if a == "-c" && i + 1 < len(args) {
@@ -1181,6 +1587,20 @@ fn main!() -> i64 {
             return 1
         },
     }
+    if standalone_web_port > 0 {
+        let srv = web.start_background!(standalone_web_port, db_path, tape_path)
+        Io.println!("sh2 :web live companion listening at ${web.url(srv)}")
+        Io.println!("Press Ctrl+C to stop.")
+        Io.flush!()
+        match Os.signal_watch!([Os.Signal.Int, Os.Signal.Term]) {
+            Result.Ok(w) => {
+                let _ = Os.signal_poll!(w, -1)
+                Os.signal_close!(w)
+            },
+            Result.Err(_) => {},
+        }
+        return 0
+    }
     let interactive = one_shot == "" && Term.is_tty!()
     let home = match Os.home_dir!() {
         Option.Some(h) => h,
@@ -1188,10 +1608,13 @@ fn main!() -> i64 {
     }
     let cwd = Os.cwd!()
     db.record_dir!(conn, cwd)
+    let empty_aliases: Map<str, str> = Map.new()
     var st = ShellState {
         conn: conn,
+        db_path: db_path,
         tape_path: tape_path,
         tape_mode: tape.TapeMode.Off,
+        web_srv: Option.None,
         session_id: "sh2-${Os.pid!()}-${Time.now_ms!()}",
         author_kind: runner.detect_author!(interactive),
         home: home,
@@ -1201,11 +1624,28 @@ fn main!() -> i64 {
         dry_mode: false,
         is_interactive: interactive,
         cfg: config.empty_config(),
+        aliases: empty_aliases,
         applied_cfg_root: "",
         should_exit: false,
         exit_code: 0,
     }
     st = _apply_project_env!(st)
+    if home != "" {
+        let rc_path = home + "/.sh2rc"
+        if Fs.is_file!(rc_path) {
+            match Fs.read_file!(rc_path) {
+                Result.Ok(rc_src) => {
+                    for rc_line in Str.split(rc_src, "\n") {
+                        let t = Str.trim(rc_line)
+                        if t != "" && !Str.starts_with(t, "#") {
+                            st = _exec_line!(st, t)
+                        }
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
     if one_shot != "" {
         st = _exec_line!(st, one_shot)
         return if st.should_exit {
@@ -1223,10 +1663,13 @@ fn main!() -> i64 {
                 tape.TapeMode.Off => if st.dry_mode {
                     "[DRY]"
                 } else {
-                    ""
+                    match st.web_srv {
+                        Option.Some(ws) => "[WEB :${ws.port}]",
+                        Option.None => "",
+                    }
                 },
             }
-            match editor.read_line_interactive!(st.conn, Os.cwd!(), st.home, st.last_status, st.last_dur_ms, st.cfg, badge) {
+            match editor.read_line_interactive!(st.conn, Os.cwd!(), st.home, st.last_status, st.last_dur_ms, st.cfg, st.aliases, badge) {
                 Result.Ok(out) => {
                     match out {
                         editor.ReadOutcome.Line(line) => {

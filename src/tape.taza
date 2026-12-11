@@ -114,5 +114,49 @@ pub fn list_tape_cmds!(tape_path: str) -> Result<[str], str> {
     return Result.Ok(out)
 }
 
+// Inspect cache statistics for sh2's Replay cache DB.
+pub fn cache_stats!(cache_path: str) -> Result<Replay.Stats, str> {
+    let tape = Replay.open_with!(cache_path, Replay.Mode.Auto, Replay.default_policy())?
+    return Result.Ok(Replay.stats!(tape))
+}
+
+// Enforce TTL/LRU limits on sh2's Replay cache DB and return deleted entry count.
+pub fn cache_prune!(cache_path: str) -> Result<i64, str> {
+    let tape = Replay.open_with!(cache_path, Replay.Mode.Auto, Replay.default_policy())?
+    return Replay.prune!(tape)
+}
+
+// Clear all entries from sh2's Replay cache DB and return deleted entry count.
+pub fn cache_clear!(cache_path: str) -> Result<i64, str> {
+    let tape = Replay.open_with!(cache_path, Replay.Mode.Auto, Replay.default_policy())?
+    return Replay.clear!(tape)
+}
+
+// List cached commands currently stored in sh2's Replay cache DB.
+pub fn cache_list!(cache_path: str) -> Result<[str], str> {
+    let _ = Replay.open_with!(cache_path, Replay.Mode.Auto, Replay.default_policy())?
+    let conn = Db.open!(cache_path)?
+    let st = taza_db_prepare!(conn, "SELECT input_json FROM _taza_replay_tape WHERE op = 'sh2.cache' ORDER BY last_used_at DESC LIMIT 30")
+    var out: [str] = []
+    while taza_db_step!(st) == 1 {
+        let raw_in = taza_db_col_str(st, 0)
+        match Json.parse(raw_in) {
+            Result.Ok(doc) => {
+                let c = Json.str_or(doc, "cmd", raw_in)
+                let d = Json.str_or(doc, "cwd", "")
+                if d != "" {
+                    out = push(out, "${c}  (${d})")
+                } else {
+                    out = push(out, c)
+                }
+            },
+            Result.Err(_) => {
+                out = push(out, raw_in)
+            },
+        }
+    }
+    return Result.Ok(out)
+}
+
 expect scrub_secrets("curl -H 'Authorization: Bearer secret_abc_123' https://api") == "curl -H 'Authorization: [REDACTED]' https://api"
 expect scrub_secrets("export token=mysecret123 ok") == "export [REDACTED] ok"

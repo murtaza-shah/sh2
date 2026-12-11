@@ -1,0 +1,650 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Fs
+import std.Json
+import std.Map
+import std.Os
+import std.Set
+import std.Str
+import std.Term
+import ansi
+import config
+import db
+import pipe
+
+pub struct CompletionResult {
+    buf: str,
+    cursor: i64,
+    candidates: [str],
+}
+
+// Parse human-readable durations ("30", "30s", "5m", "2h", "1d", "1m30s") into seconds.
+pub fn parse_duration_secs(raw: str) -> Result<i64, str> {
+    let s = Str.lower(Str.trim(raw))
+    if s == "" {
+        return Result.Err("empty duration")
+    }
+    match Conv.parse_i64(s) {
+        Result.Ok(n) if n >= 0 => return Result.Ok(n),
+        _ => {},
+    }
+    var total = 0
+    var i = 0
+    let n = len(s)
+    var saw_any = false
+    while i < n {
+        let num_start = i
+        while i < n && Str.byte_at(s, i) >= 48 && Str.byte_at(s, i) <= 57 {
+            i += 1
+        }
+        if i == num_start || i >= n {
+            return Result.Err("invalid duration '${raw}' (examples: 30s, 5m, 2h, 1d, 1m30s)")
+        }
+        let val = Conv.parse_i64(Str.substr(s, num_start, i - num_start))?
+        let u = Str.byte_at(s, i)
+        i += 1
+        if u == 115 {
+            total += val
+        } else if u == 109 {
+            total += val * 60
+        } else if u == 104 {
+            total += val * 3600
+        } else if u == 100 {
+            total += val * 86400
+        } else {
+            return Result.Err("unknown duration unit in '${raw}' (use s, m, h, d)")
+        }
+        saw_any = true
+    }
+    if !saw_any {
+        return Result.Err("invalid duration '${raw}'")
+    }
+    return Result.Ok(total)
+}
+
+fn _is_word_byte(b: i64) -> bool {
+    let is_alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    return is_alnum || b == 95 || b == 45 || b == 46 || b == 47 || b == 58 || b == 64
+}
+
+// Move cursor left by one word (Alt+Left / Ctrl+Left / Alt+B).
+pub fn prev_word_pos(buf: str, cur: i64) -> i64 {
+    var i = if cur > len(buf) {
+        len(buf)
+    } else {
+        cur
+    }
+    while i > 0 && !_is_word_byte(Str.byte_at(buf, i - 1)) {
+        i -= 1
+    }
+    while i > 0 && _is_word_byte(Str.byte_at(buf, i - 1)) {
+        i -= 1
+    }
+    return i
+}
+
+// Move cursor right by one word (Alt+Right / Ctrl+Right / Alt+F).
+pub fn next_word_pos(buf: str, cur: i64) -> i64 {
+    let n = len(buf)
+    var i = if cur < 0 {
+        0
+    } else {
+        cur
+    }
+    while i < n && !_is_word_byte(Str.byte_at(buf, i)) {
+        i += 1
+    }
+    while i < n && _is_word_byte(Str.byte_at(buf, i)) {
+        i += 1
+    }
+    return i
+}
+
+// Return the next word prefix of a ghost autosuggestion suffix (for partial Alt+Right acceptance).
+pub fn next_ghost_word(suffix: str) -> str {
+    if suffix == "" {
+        return ""
+    }
+    let end = next_word_pos(suffix, 0)
+    if end <= 0 {
+        return Str.substr(suffix, 0, 1)
+    }
+    return Str.substr(suffix, 0, end)
+}
+
+// Return true if input ends with an unescaped trailing '\', unclosed quote, or unclosed '{'.
+pub fn needs_continuation(buf: str) -> bool {
+    let n = len(buf)
+    if n == 0 {
+        return false
+    }
+    var in_sq = false
+    var in_dq = false
+    var escaped = false
+    var brace_depth = 0
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(buf, i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if b == 92 && !in_sq {
+            escaped = true
+            i += 1
+            continue
+        }
+        if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 34 && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq {
+            if b == 123 {
+                brace_depth += 1
+            } else if b == 125 && brace_depth > 0 {
+                brace_depth -= 1
+            }
+        }
+        i += 1
+    }
+    return escaped || in_sq || in_dq || brace_depth > 0
+}
+
+// Collapse backslash-newline line continuations cleanly while preserving newlines inside quotes/braces.
+pub fn collapse_multiline(buf: str) -> str {
+    let s1 = Str.replace(buf, "\\\r\n", "")
+    return Str.replace(s1, "\\\n", "")
+}
+
+pub fn longest_common_prefix(items: [str]) -> str {
+    if len(items) == 0 {
+        return ""
+    }
+    var prefix = items[0]
+    var idx = 1
+    while idx < len(items) {
+        let cur = items[idx]
+        let lim = if len(prefix) < len(cur) {
+            len(prefix)
+        } else {
+            len(cur)
+        }
+        var j = 0
+        while j < lim && Str.byte_at(prefix, j) == Str.byte_at(cur, j) {
+            j += 1
+        }
+        prefix = Str.substr(prefix, 0, j)
+        if prefix == "" {
+            return ""
+        }
+        idx += 1
+    }
+    return prefix
+}
+
+pub fn stage_completions(prefix: str) -> [str] {
+    let stages = ["lines", "grep", "where", "filter", "vgrep", "exclude", "head", "tail", "sort", "rsort", "uniq", "count", "trim", "upper", "lower", "col", "cols", "json", "sum", "stats", "sql"]
+    var out: [str] = []
+    for st in stages {
+        if Str.starts_with(st, prefix) {
+            out = push(out, st)
+        }
+    }
+    return Array.sort_str(out)
+}
+
+pub fn builtin_completions(prefix: str, tasks: Map<str, str>, aliases: Map<str, str>) -> [str] {
+    let builtins = [":cache", ":dry", ":flow", ":guards", ":help", ":history", ":record", ":replay", ":sql", ":tasks", ":web", "alias", "cache", "cd", "diff", "exit", "export", "par", "source", "unalias", "unset", "z"]
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    for b in builtins {
+        if Str.starts_with(b, prefix) && !Set.has(seen, b) {
+            seen = Set.add(seen, b)
+            out = push(out, b)
+        }
+    }
+    for kv in Map.entries(tasks) {
+        let tname = ":" + kv.0
+        if Str.starts_with(tname, prefix) && !Set.has(seen, tname) {
+            seen = Set.add(seen, tname)
+            out = push(out, tname)
+        }
+    }
+    for kv in Map.entries(aliases) {
+        if Str.starts_with(kv.0, prefix) && !Set.has(seen, kv.0) {
+            seen = Set.add(seen, kv.0)
+            out = push(out, kv.0)
+        }
+    }
+    return Array.sort_str(out)
+}
+
+// Complete JSON object keys for `@last |> json .a.b<Tab>` purely from captured plain_out.
+pub fn json_keys_for_path(plain_out: str, partial_path: str) -> [str] {
+    let doc = match Json.parse(Str.trim(plain_out)) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return [],
+    }
+    let trimmed = if Str.starts_with(partial_path, ".") {
+        Str.substr(partial_path, 1, len(partial_path) - 1)
+    } else {
+        partial_path
+    }
+    var parent_segs: [str] = []
+    var leaf_prefix = trimmed
+    var base_prefix = "."
+    let last_dot = _last_index_of(trimmed, 46)
+    if last_dot >= 0 {
+        let parent_str = Str.substr(trimmed, 0, last_dot)
+        parent_segs = Str.split(parent_str, ".")
+        leaf_prefix = Str.substr(trimmed, last_dot + 1, len(trimmed) - last_dot - 1)
+        base_prefix = "." + parent_str + "."
+    }
+    var cur = doc
+    for seg in parent_segs {
+        if seg == "" {
+            continue
+        }
+        let k = Json.kind(cur)
+        if k == "object" && Json.has(cur, seg) {
+            cur = Json.get(cur, seg)
+        } else if k == "array" {
+            match Conv.parse_i64(seg) {
+                Result.Ok(idx) if idx >= 0 && idx < Json.len(cur) => {
+                    cur = Json.index(cur, idx)
+                },
+                _ => return [],
+            }
+        } else {
+            return []
+        }
+    }
+    var out: [str] = []
+    let k = Json.kind(cur)
+    if k == "object" {
+        for key in Json.keys(cur) {
+            if Str.starts_with(key, leaf_prefix) {
+                out = push(out, base_prefix + key)
+            }
+        }
+    } else if k == "array" {
+        let lim = if Json.len(cur) > 10 {
+            10
+        } else {
+            Json.len(cur)
+        }
+        var i = 0
+        while i < lim {
+            let idx_s = Conv.i64_to_str(i)
+            if Str.starts_with(idx_s, leaf_prefix) {
+                out = push(out, base_prefix + idx_s)
+            }
+            i += 1
+        }
+    }
+    return Array.sort_str(out)
+}
+
+fn _last_index_of(s: str, target_byte: i64) -> i64 {
+    var i = len(s) - 1
+    while i >= 0 {
+        if Str.byte_at(s, i) == target_byte {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// Highlight a single line of sh2 input cleanly (preserves exact visible characters & column widths).
+pub fn highlight_line(line: str) -> str {
+    let n = len(line)
+    if n == 0 {
+        return ""
+    }
+    let cmd_ok = Term.style() |> Term.fg(Term.Color.Green)
+    let cmd_mut = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+    let op_st = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let str_st = Term.style() |> Term.fg(Term.Color.Magenta)
+    let ref_st = Term.style() |> Term.fg(Term.Color.BrightCyan) |> Term.bold
+    let is_mut = ansi.is_mutating_cmd(line)
+    var out: [str] = []
+    var i = 0
+    var expect_cmd = true
+    while i < n {
+        let b = Str.byte_at(line, i)
+        if b == 32 || b == 9 {
+            out = push(out, Str.substr(line, i, 1))
+            i += 1
+            continue
+        }
+        // Quoted string
+        if b == 34 || b == 39 {
+            let quote = b
+            var j = i + 1
+            var esc = false
+            while j < n {
+                let c = Str.byte_at(line, j)
+                if esc {
+                    esc = false
+                } else if c == 92 && quote == 34 {
+                    esc = true
+                } else if c == quote {
+                    j += 1
+                    break
+                }
+                j += 1
+            }
+            out = push(out, Term.styled(Str.substr(line, i, j - i), str_st))
+            expect_cmd = false
+            i = j
+            continue
+        }
+        // Structured pipeline |>
+        if b == 124 && i + 1 < n && Str.byte_at(line, i + 1) == 62 {
+            out = push(out, Term.styled("|>", op_st))
+            expect_cmd = true
+            i += 2
+            continue
+        }
+        // POSIX pipe | or || or && or ;
+        if b == 124 || b == 59 || (b == 38 && i + 1 < n && Str.byte_at(line, i + 1) == 38) {
+            let step = if (b == 124 && i + 1 < n && Str.byte_at(line, i + 1) == 124) || b == 38 {
+                2
+            } else {
+                1
+            }
+            out = push(out, Term.styled(Str.substr(line, i, step), op_st))
+            expect_cmd = true
+            i += step
+            continue
+        }
+        // Regular token
+        var j = i
+        while j < n {
+            let c = Str.byte_at(line, j)
+            if c == 32 || c == 9 || c == 34 || c == 39 || c == 124 || c == 59 {
+                break
+            }
+            j += 1
+        }
+        let tok = Str.substr(line, i, j - i)
+        if Str.starts_with(tok, "@") && len(tok) > 1 {
+            out = push(out, Term.styled(tok, ref_st))
+        } else if expect_cmd {
+            let st = if is_mut {
+                cmd_mut
+            } else if Str.starts_with(tok, ":") {
+                op_st
+            } else {
+                cmd_ok
+            }
+            out = push(out, Term.styled(tok, st))
+        } else {
+            out = push(out, tok)
+        }
+        expect_cmd = false
+        i = j
+    }
+    return Str.join(out, "")
+}
+
+fn _scan_path_bins!(prefix: str) -> [str] {
+    if prefix == "" {
+        return []
+    }
+    let path_env = Os.env!("PATH")
+    if path_env == "" {
+        return []
+    }
+    let dirs = Str.split(path_env, ":")
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    for d in dirs {
+        if d == "" || !Fs.is_dir!(d) {
+            continue
+        }
+        match Fs.read_dir!(d) {
+            Result.Ok(entries) => {
+                for name in entries {
+                    if Str.starts_with(name, prefix) && !Set.has(seen, name) {
+                        seen = Set.add(seen, name)
+                        out = push(out, name)
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return Array.sort_str(out)
+}
+
+fn _complete_fs_path!(token: str, home: str) -> [str] {
+    var expanded = token
+    var used_tilde = false
+    if home != "" && (token == "~" || Str.starts_with(token, "~/")) {
+        used_tilde = true
+        expanded = home + Str.substr(token, 1, len(token) - 1)
+    }
+    let slash = _last_index_of(expanded, 47)
+    let dir_to_read = if slash < 0 {
+        "."
+    } else if slash == 0 {
+        "/"
+    } else {
+        Str.substr(expanded, 0, slash)
+    }
+    let base_prefix = if slash < 0 {
+        expanded
+    } else {
+        Str.substr(expanded, slash + 1, len(expanded) - slash - 1)
+    }
+    let orig_slash = _last_index_of(token, 47)
+    let display_dir = if orig_slash < 0 {
+        ""
+    } else {
+        Str.substr(token, 0, orig_slash + 1)
+    }
+    let _ = used_tilde
+    if !Fs.is_dir!(dir_to_read) {
+        return []
+    }
+    var out: [str] = []
+    match Fs.read_dir!(dir_to_read) {
+        Result.Ok(entries) => {
+            for name in entries {
+                if !Str.starts_with(base_prefix, ".") && Str.starts_with(name, ".") {
+                    continue
+                }
+                if Str.starts_with(name, base_prefix) {
+                    let full = if dir_to_read == "/" {
+                        "/" + name
+                    } else if dir_to_read == "." {
+                        name
+                    } else {
+                        dir_to_read + "/" + name
+                    }
+                    let suffix = if Fs.is_dir!(full) {
+                        "/"
+                    } else {
+                        ""
+                    }
+                    out = push(out, display_dir + name + suffix)
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return Array.sort_str(out)
+}
+
+fn _token_bounds(buf: str, cursor: i64) -> (i64, i64) {
+    let cur = if cursor > len(buf) {
+        len(buf)
+    } else {
+        cursor
+    }
+    var start = cur
+    while start > 0 {
+        let b = Str.byte_at(buf, start - 1)
+        if b == 32 || b == 9 || b == 10 {
+            break
+        }
+        start -= 1
+    }
+    return (start, cur)
+}
+
+// Context-aware Tab completion: |> stages, @last |> json .keys, :builtins/:tasks, $PATH executables, and filesystem paths.
+pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: config.ProjectConfig, aliases: Map<str, str>) -> CompletionResult {
+    let (tok_start, tok_end) = _token_bounds(buf, cursor)
+    let token = Str.substr(buf, tok_start, tok_end - tok_start)
+    let before = Str.substr(buf, 0, tok_start)
+    let after = Str.substr(buf, tok_end, len(buf) - tok_end)
+    let before_trim = Str.trim(before)
+    var cands: [str] = []
+    var append_space = true
+    // 1. Inside a |> structured pipeline
+    if Str.contains(before, "|>") {
+        let parts = pipe.split_pipeline(Str.substr(buf, 0, tok_end))
+        let last_part = if len(parts) > 0 {
+            parts[len(parts) - 1]
+        } else {
+            ""
+        }
+        let stage_toks = pipe.tokenize(last_part)
+        if len(stage_toks) == 0 || (len(stage_toks) == 1 && !Str.ends_with(before, " ")) {
+            cands = stage_completions(token)
+        } else if len(stage_toks) >= 1 && stage_toks[0] == "json" {
+            match pipe.parse_run_ref(parts[0]) {
+                Option.Some(n) => {
+                    match db.get_nth_run!(conn, n) {
+                        Option.Some(run) => {
+                            cands = json_keys_for_path(run.plain_out, token)
+                            append_space = false
+                        },
+                        Option.None => {},
+                    }
+                },
+                Option.None => {},
+            }
+        } else {
+            cands = _complete_fs_path!(token, home)
+            append_space = false
+        }
+    } else if before_trim == "" {
+        // 2. First command token: built-ins, :tasks, aliases, $PATH executables, or path if contains '/'
+        if Str.contains(token, "/") || Str.starts_with(token, ".") || Str.starts_with(token, "~") {
+            cands = _complete_fs_path!(token, home)
+            append_space = false
+        } else {
+            let b_cands = builtin_completions(token, cfg.tasks, aliases)
+            let p_cands = if Str.starts_with(token, ":") {
+                []
+            } else {
+                _scan_path_bins!(token)
+            }
+            var seen: Set<str> = Set.new()
+            for x in b_cands {
+                if !Set.has(seen, x) {
+                    seen = Set.add(seen, x)
+                    cands = push(cands, x)
+                }
+            }
+            for x in p_cands {
+                if !Set.has(seen, x) {
+                    seen = Set.add(seen, x)
+                    cands = push(cands, x)
+                }
+            }
+            cands = Array.sort_str(cands)
+        }
+    } else if before_trim == ":help" {
+        let topics = ["cache", "flow", "guards", "keys", "par", "pipe", "record", "replay", "source", "sql", "web"]
+        for t in topics {
+            if Str.starts_with(t, token) {
+                cands = push(cands, t)
+            }
+        }
+    } else if before_trim == ":cache" {
+        for sub in ["clear", "list", "prune", "stats"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":flow" {
+        for sub in ["graph", "list", "send", "start", "status"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":flow start" {
+        for f in cfg.flows {
+            if Str.starts_with(f.name, token) {
+                cands = push(cands, f.name)
+            }
+        }
+    } else {
+        // 3. Argument position: filesystem paths
+        cands = _complete_fs_path!(token, home)
+        append_space = false
+    }
+    if len(cands) == 0 {
+        return CompletionResult {
+            buf: buf,
+            cursor: cursor,
+            candidates: [],
+        }
+    }
+    if len(cands) == 1 {
+        let chosen = cands[0]
+        let trail = if append_space && !Str.ends_with(chosen, "/") {
+            " "
+        } else {
+            ""
+        }
+        let next_buf = before + chosen + trail + after
+        let next_cur = len(before) + len(chosen) + len(trail)
+        return CompletionResult {
+            buf: next_buf,
+            cursor: next_cur,
+            candidates: [],
+        }
+    }
+    let lcp = longest_common_prefix(cands)
+    if len(lcp) > len(token) {
+        let next_buf = before + lcp + after
+        let next_cur = len(before) + len(lcp)
+        return CompletionResult {
+            buf: next_buf,
+            cursor: next_cur,
+            candidates: cands,
+        }
+    }
+    return CompletionResult {
+        buf: buf,
+        cursor: cursor,
+        candidates: cands,
+    }
+}
+
+expect parse_duration_secs("45") == Result.Ok(45)
+expect parse_duration_secs("30s") == Result.Ok(30)
+expect parse_duration_secs("5m") == Result.Ok(300)
+expect parse_duration_secs("2h") == Result.Ok(7200)
+expect parse_duration_secs("1d") == Result.Ok(86400)
+expect parse_duration_secs("1m30s") == Result.Ok(90)
+expect prev_word_pos("git commit -m hi", 16) == 14
+expect prev_word_pos("git commit -m hi", 14) == 11
+expect next_word_pos("git commit -m hi", 0) == 3
+expect next_word_pos("git commit -m hi", 3) == 10
+expect needs_continuation("echo hi \\") == true
+expect needs_continuation("echo \"unclosed") == true
+expect needs_continuation("par [a, b] { echo hi") == true
+expect needs_continuation("echo \"closed\"") == false
+expect collapse_multiline("echo a \\\nb") == "echo a b"
+expect longest_common_prefix(["grep", "group", "grow"]) == "gr"
+expect json_keys_for_path("{\"user\":{\"name\":\"ada\",\"nick\":\"a\",\"age\":36}}", ".user.n") == [".user.name", ".user.nick"]
+expect ansi.strip_ansi(highlight_line("@last |> grep \"foo\"")) == "@last |> grep \"foo\""

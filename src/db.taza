@@ -125,6 +125,28 @@ pub fn search_runs!(db: Db.Db, query: str, cwd: str, limit: i64) -> [CommandRun]
     return out
 }
 
+// Return the best fish-style ghost autosuggestion suffix for a non-empty prefix,
+// preferring successful runs in the current cwd first, then global successful runs, then any recent match.
+pub fn suggest_command!(db: Db.Db, prefix: str, cwd: str) -> Option<str> {
+    if prefix == "" || Str.contains(prefix, "\n") {
+        return Option.None
+    }
+    let pat = prefix + "%"
+    let local_ok = sql(db) { SELECT * FROM CommandRun WHERE cwd = $cwd AND exit_code = 0 AND cmd LIKE $pat AND cmd != $prefix ORDER BY id DESC LIMIT 1 }
+    if len(local_ok) > 0 && Str.starts_with(local_ok[0].cmd, prefix) {
+        return Option.Some(Str.substr(local_ok[0].cmd, len(prefix), len(local_ok[0].cmd) - len(prefix)))
+    }
+    let global_ok = sql(db) { SELECT * FROM CommandRun WHERE exit_code = 0 AND cmd LIKE $pat AND cmd != $prefix ORDER BY id DESC LIMIT 1 }
+    if len(global_ok) > 0 && Str.starts_with(global_ok[0].cmd, prefix) {
+        return Option.Some(Str.substr(global_ok[0].cmd, len(prefix), len(global_ok[0].cmd) - len(prefix)))
+    }
+    let any_hit = sql(db) { SELECT * FROM CommandRun WHERE cmd LIKE $pat AND cmd != $prefix ORDER BY id DESC LIMIT 1 }
+    if len(any_hit) > 0 && Str.starts_with(any_hit[0].cmd, prefix) {
+        return Option.Some(Str.substr(any_hit[0].cmd, len(prefix), len(any_hit[0].cmd) - len(prefix)))
+    }
+    return Option.None
+}
+
 pub fn record_dir!(db: Db.Db, path: str) -> void {
     if path == "" {
         return
