@@ -156,6 +156,72 @@ pub fn is_mutating_cmd(raw: str) -> bool {
     return false
 }
 
+// Return true if cmd is a plain grid-mode `ls` (not -l/-1/-g/-n/-o and no pipes/redirects)
+// whose PTY output renders multiple entries per horizontal line.
+pub fn is_grid_ls_cmd(raw: str) -> bool {
+    let s = Str.trim(raw)
+    if s == "" {
+        return false
+    }
+    if Str.contains(s, "|") || Str.contains(s, ";") || Str.contains(s, "&&") || Str.contains(s, ">") {
+        return false
+    }
+    let parts = Str.split(s, " ")
+    let head = parts[0]
+    if head != "ls" && !Str.ends_with(head, "/ls") {
+        return false
+    }
+    var i = 1
+    while i < len(parts) {
+        let p = parts[i]
+        if Str.starts_with(p, "-") && !Str.starts_with(p, "--") {
+            if Str.contains(p, "l") || Str.contains(p, "1") || Str.contains(p, "g") || Str.contains(p, "n") || Str.contains(p, "o") {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+// Split multi-column terminal grid output (separated by tabs or 2+ consecutive spaces) into one entry per line.
+// Single spaces inside filenames (e.g. "My File.txt") are preserved intact.
+pub fn uncolumn_grid(plain: str) -> str {
+    let lines = Str.split(plain, "\n")
+    var out: [str] = []
+    for line in lines {
+        let n = len(line)
+        var i = 0
+        while i < n {
+            while i < n && (Str.byte_at(line, i) == 32 || Str.byte_at(line, i) == 9) {
+                i += 1
+            }
+            if i >= n {
+                break
+            }
+            let start = i
+            while i < n {
+                let b = Str.byte_at(line, i)
+                if b == 9 {
+                    break
+                }
+                if b == 32 && i + 1 < n && Str.byte_at(line, i + 1) == 32 {
+                    break
+                }
+                i += 1
+            }
+            let cell = Str.trim(Str.substr(line, start, i - start))
+            if cell != "" {
+                out = push(out, cell)
+            }
+        }
+    }
+    if len(out) == 0 {
+        return ""
+    }
+    return Str.join(out, "\n") + "\n"
+}
+
 expect strip_ansi("\x1b[32mPASS\x1b[0m\r\nhello") == "PASS\nhello"
 expect strip_ansi("\x1b]0;title\x07ok") == "ok"
 expect format_duration(42) == "42ms"
@@ -166,3 +232,8 @@ expect is_mutating_cmd("rm -rf tmp") == true
 expect is_mutating_cmd("git push --force origin main") == true
 expect is_mutating_cmd("git status") == false
 expect is_mutating_cmd("ls -la") == false
+expect is_grid_ls_cmd("ls") == true
+expect is_grid_ls_cmd("ls -a src") == true
+expect is_grid_ls_cmd("ls -la") == false
+expect is_grid_ls_cmd("ls -1") == false
+expect uncolumn_grid("AGENTS.md   My File.txt\tsrc   taza.toml\n") == "AGENTS.md\nMy File.txt\nsrc\ntaza.toml\n"

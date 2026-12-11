@@ -185,7 +185,7 @@ pub fn longest_common_prefix(items: [str]) -> str {
 }
 
 pub fn stage_completions(prefix: str) -> [str] {
-    let stages = ["lines", "grep", "where", "filter", "vgrep", "exclude", "head", "tail", "sort", "rsort", "uniq", "count", "trim", "upper", "lower", "col", "cols", "json", "sum", "stats", "sql"]
+    let stages = ["lines", "words", "split", "grep", "where", "filter", "vgrep", "exclude", "head", "tail", "sort", "rsort", "uniq", "count", "trim", "upper", "lower", "col", "cols", "json", "sum", "stats", "sql"]
     var out: [str] = []
     for st in stages {
         if Str.starts_with(st, prefix) {
@@ -562,7 +562,7 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
             cands = Array.sort_str(cands)
         }
     } else if before_trim == ":help" {
-        let topics = ["cache", "flow", "guards", "keys", "par", "pipe", "record", "replay", "source", "sql", "web"]
+        let topics = ["cache", "flow", "guards", "keys", "par", "pipe", "record", "replay", "source", "sql", "tasks", "web"]
         for t in topics {
             if Str.starts_with(t, token) {
                 cands = push(cands, t)
@@ -570,6 +570,12 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
         }
     } else if before_trim == ":cache" {
         for sub in ["clear", "list", "prune", "stats"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":web" {
+        for sub in ["help", "status", "stop"] {
             if Str.starts_with(sub, token) {
                 cands = push(cands, sub)
             }

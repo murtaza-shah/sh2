@@ -469,11 +469,7 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
         }
         return 0
     }
-    let hist_rows = db.recent_runs!(conn, 100)
-    var hist_cmds: [str] = []
-    for r in hist_rows {
-        hist_cmds = push(hist_cmds, r.cmd)
-    }
+    let hist_cmds = db.recent_prompt_lines!(conn, 200)
     var buf = ""
     var cursor = 0
     var hist_idx = -1
@@ -741,6 +737,28 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                                         } else if ke.mods.ctrl && ch == "k" {
                                             let le = _line_end_idx(buf, cursor)
                                             buf = Str.substr(buf, 0, cursor) + Str.substr(buf, le, len(buf) - le)
+                                        } else if ke.mods.ctrl && ch == "p" {
+                                            if len(hist_cmds) > 0 {
+                                                if hist_idx < 0 {
+                                                    saved_buf = buf
+                                                    hist_idx = 0
+                                                } else if hist_idx + 1 < len(hist_cmds) {
+                                                    hist_idx += 1
+                                                }
+                                                buf = hist_cmds[hist_idx]
+                                                cursor = len(buf)
+                                            }
+                                        } else if ke.mods.ctrl && ch == "n" {
+                                            if hist_idx >= 0 {
+                                                if hist_idx == 0 {
+                                                    hist_idx = -1
+                                                    buf = saved_buf
+                                                } else {
+                                                    hist_idx -= 1
+                                                    buf = hist_cmds[hist_idx]
+                                                }
+                                                cursor = len(buf)
+                                            }
                                         } else if ke.mods.ctrl && ch == "w" {
                                             let prev_i = complete.prev_word_pos(buf, cursor)
                                             buf = Str.substr(buf, 0, prev_i) + Str.substr(buf, cursor, len(buf) - cursor)

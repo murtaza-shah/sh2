@@ -37,6 +37,13 @@ pub table DirVisit {
     last_visit: i64,
 }
 
+pub table PromptHistory {
+    id: i64 primary_key autoincrement,
+    cwd: str,
+    line: str,
+    created_at: i64,
+}
+
 pub fn default_db_path!() -> str {
     let override_path = Os.env!("SH2_DB")
     if override_path != "" {
@@ -76,7 +83,44 @@ pub fn open_db!(path: str) -> Result<Db.Db, str> {
     let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_runs_cwd ON CommandRun(cwd, created_at DESC)")?
     let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_runs_author ON CommandRun(author_kind, created_at DESC)")?
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS DirVisit (path TEXT PRIMARY KEY, visits INTEGER NOT NULL, last_visit INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS PromptHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, cwd TEXT NOT NULL, line TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_prompt_hist_id ON PromptHistory(id DESC)")?
     return Result.Ok(db)
+}
+
+// Record every submitted command line (including built-ins and :commands) for Up/Down history recall without clobbering @last.
+pub fn record_prompt_line!(db: Db.Db, cwd: str, line: str) -> void {
+    let trimmed = Str.trim(line)
+    if trimmed == "" || Str.starts_with(trimmed, "#") {
+        return
+    }
+    let now = Time.now_ms!()
+    let _ = sql(db) { INSERT INTO PromptHistory(cwd, line, created_at) VALUES($cwd, $trimmed, $now) }
+}
+
+// Return recent prompt lines (most recent first, consecutive duplicates removed) for Up/Down arrow navigation.
+pub fn recent_prompt_lines!(db: Db.Db, limit: i64) -> [str] {
+    let rows = sql(db) { SELECT * FROM PromptHistory ORDER BY id DESC LIMIT $limit }
+    var out: [str] = []
+    var prev = ""
+    if len(rows) > 0 {
+        for r in rows {
+            if r.line != "" && r.line != prev {
+                out = push(out, r.line)
+                prev = r.line
+            }
+        }
+        return out
+    }
+    // Fallback for existing sh2.db databases that predate PromptHistory
+    let runs = sql(db) { SELECT * FROM CommandRun ORDER BY id DESC LIMIT $limit }
+    for r in runs {
+        if r.cmd != "" && r.cmd != prev {
+            out = push(out, r.cmd)
+            prev = r.cmd
+        }
+    }
+    return out
 }
 
 pub fn record_run!(db: Db.Db, session_id: str, author_kind: str, cwd: str, git_branch: str, cmd: str, exit_code: i64, duration_ms: i64, mutating: bool, raw_out: str, plain_out: str) -> Result<i64, str> {
@@ -143,6 +187,10 @@ pub fn suggest_command!(db: Db.Db, prefix: str, cwd: str) -> Option<str> {
     let any_hit = sql(db) { SELECT * FROM CommandRun WHERE cmd LIKE $pat AND cmd != $prefix ORDER BY id DESC LIMIT 1 }
     if len(any_hit) > 0 && Str.starts_with(any_hit[0].cmd, prefix) {
         return Option.Some(Str.substr(any_hit[0].cmd, len(prefix), len(any_hit[0].cmd) - len(prefix)))
+    }
+    let ph_hit = sql(db) { SELECT * FROM PromptHistory WHERE line LIKE $pat AND line != $prefix ORDER BY id DESC LIMIT 1 }
+    if len(ph_hit) > 0 && Str.starts_with(ph_hit[0].line, prefix) {
+        return Option.Some(Str.substr(ph_hit[0].line, len(prefix), len(ph_hit[0].line) - len(prefix)))
     }
     return Option.None
 }

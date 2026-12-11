@@ -376,7 +376,33 @@ pub fn eval_pure_stage(input: str, stage: str) -> Result<str, str> {
         let avg = total / count_f
         return Result.Ok("count=${count} sum=${total} min=${min_v} max=${max_v} avg=${avg}")
     }
-    return Result.Err("unknown |> stage '${op}' (try: lines, grep, vgrep, head, tail, sort, rsort, uniq, count, trim, upper, lower, col, cols, json, sum, stats, sql)")
+    if op == "words" {
+        var out: [str] = []
+        for l in to_lines(input) {
+            for w in _split_ws(l) {
+                out = push(out, w)
+            }
+        }
+        return Result.Ok(Str.join(out, "\n"))
+    }
+    if op == "split" {
+        let delim = if len(toks) >= 2 {
+            toks[1]
+        } else {
+            ","
+        }
+        var out: [str] = []
+        for l in to_lines(input) {
+            for part in Str.split(l, delim) {
+                let t = Str.trim(part)
+                if t != "" {
+                    out = push(out, t)
+                }
+            }
+        }
+        return Result.Ok(Str.join(out, "\n"))
+    }
+    return Result.Err("unknown |> stage '${op}' (try: lines, words, split, grep, vgrep, head, tail, sort, rsort, uniq, count, trim, upper, lower, col, cols, json, sum, stats, sql)")
 }
 
 // Purely evaluate a chain of |> stages (guaranteed side-effect-free for live prompt previews).
@@ -438,3 +464,5 @@ expect eval_pure_stages("ok 1\nFAIL 2\nFAIL 3\n", ["grep FAIL", "count"]) == Res
 expect eval_pure_stages("{\"items\":[{\"name\":\"alpha\"},{\"name\":\"beta\"}]}", ["json .items.1.name", "upper"]) == Result.Ok("BETA")
 expect eval_pure_stages("alice 10\nbob 20\n", ["col 1", "sum"]) == Result.Ok("30")
 expect diff_lines("a\nb\nc\n", "a\nB\nc\n") == "- b\n+ B"
+expect eval_pure_stages("foo   bar\tbaz\n", ["words", "grep bar"]) == Result.Ok("bar")
+expect eval_pure_stages("a, b, c\n", ["split ,", "count"]) == Result.Ok("3")

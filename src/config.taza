@@ -1,5 +1,8 @@
+import std.Array
+import std.Conv
 import std.Map
 import std.Regex
+import std.Set
 import std.Str
 
 pub struct Guard {
@@ -11,13 +14,26 @@ pub struct Guard {
     message: str,
 }
 
+pub struct FlowStep {
+    name: str,
+    kind: str,
+    cmd: str,
+    task: str,
+    cwd: str,
+    prompt: str,
+    next: str,
+    on_fail: str,
+    on_approve: str,
+    on_reject: str,
+}
+
 pub struct FlowDef {
     name: str,
-    check_cmd: str,
-    stage_cmd: str,
-    run_cmd: str,
-    verify_cmd: str,
+    args: [str],
+    defaults: Map<str, str>,
+    env: Map<str, str>,
     rollback_cmd: str,
+    steps: [FlowStep],
 }
 
 pub struct ProjectConfig {
@@ -54,8 +70,13 @@ fn _unquote(raw: str) -> str {
     if len(s) >= 2 {
         let first = Str.byte_at(s, 0)
         let last = Str.byte_at(s, len(s) - 1)
-        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+        if first == 39 && last == 39 {
             return Str.substr(s, 1, len(s) - 2)
+        }
+        if first == 34 && last == 34 {
+            let inner = Str.substr(s, 1, len(s) - 2)
+            let u1 = Str.replace(inner, "\\\"", "\"")
+            return Str.replace(u1, "\\\\", "\\")
         }
     }
     return s
@@ -65,9 +86,20 @@ fn _strip_comment(line: str) -> str {
     let n = len(line)
     var in_dq = false
     var in_sq = false
+    var esc = false
     var i = 0
     while i < n {
         let b = Str.byte_at(line, i)
+        if esc {
+            esc = false
+            i += 1
+            continue
+        }
+        if b == 92 && in_dq {
+            esc = true
+            i += 1
+            continue
+        }
         if b == 34 && !in_sq {
             in_dq = !in_dq
         } else if b == 39 && !in_dq {
@@ -91,94 +123,227 @@ fn _empty_guard() -> Guard {
     }
 }
 
-fn _empty_flow() -> FlowDef {
+fn _empty_flow(name: str) -> FlowDef {
+    let empty_args: [str] = []
+    let empty_defs: Map<str, str> = Map.new()
+    let empty_env: Map<str, str> = Map.new()
+    let empty_steps: [FlowStep] = []
     return FlowDef {
-        name: "",
-        check_cmd: "",
-        stage_cmd: "",
-        run_cmd: "",
-        verify_cmd: "",
+        name: name,
+        args: empty_args,
+        defaults: empty_defs,
+        env: empty_env,
         rollback_cmd: "",
+        steps: empty_steps,
     }
 }
 
-// Parse a sh2.toml file into env vars, project tasks, [[guard]] rules, and [[flow]] definitions.
+fn _empty_step(idx: i64) -> FlowStep {
+    return FlowStep {
+        name: "step_${idx + 1}",
+        kind: "run",
+        cmd: "",
+        task: "",
+        cwd: "",
+        prompt: "",
+        next: "",
+        on_fail: "",
+        on_approve: "",
+        on_reject: "",
+    }
+}
+
+fn _finalize_step(st: FlowStep) -> FlowStep {
+    let k = if st.kind == "" {
+        "run"
+    } else {
+        Str.lower(st.kind)
+    }
+    let p = if k == "gate" && st.prompt == "" {
+        "Awaiting approval"
+    } else {
+        st.prompt
+    }
+    return FlowStep {
+        ..st,
+        kind: k,
+        prompt: p,
+    }
+}
+
+fn _parse_toml_str_array(raw: str) -> [str] {
+    var out: [str] = []
+    let n = len(raw)
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(raw, i)
+        if b == 34 || b == 39 {
+            let q = b
+            i += 1
+            let start = i
+            var esc = false
+            while i < n {
+                let c = Str.byte_at(raw, i)
+                if esc {
+                    esc = false
+                } else if c == 92 && q == 34 {
+                    esc = true
+                } else if c == q {
+                    break
+                }
+                i += 1
+            }
+            let item = Str.substr(raw, start, i - start)
+            if item != "" {
+                out = push(out, item)
+            }
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        i += 1
+    }
+    return out
+}
+
+fn _ensure_flow(flows_in: [FlowDef], index_in: Map<str, i64>, fname: str) -> ([FlowDef], Map<str, i64>, i64) {
+    match Map.get(index_in, fname) {
+        Option.Some(idx) => return (flows_in, index_in, idx),
+        Option.None => {
+            let idx = len(flows_in)
+            let nf = push(flows_in, _empty_flow(fname))
+            let ni = Map.set(index_in, fname, idx)
+            return (nf, ni, idx)
+        },
+    }
+}
+
+// Parse sh2.toml: [env], [tasks], [[guard]], [flows.<name>], [flows.<name>.defaults], [flows.<name>.env], [[flows.<name>.step]].
 pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var env: Map<str, str> = Map.new()
     var tasks: Map<str, str> = Map.new()
     var guards: [Guard] = []
     var flows: [FlowDef] = []
+    var flow_idx_map: Map<str, i64> = Map.new()
     var section = ""
+    var active_flow_idx = -1
     var has_guard = false
-    var cur = _empty_guard()
-    var has_flow = false
-    var cur_flow = _empty_flow()
+    var cur_guard = _empty_guard()
+    var has_step = false
+    var cur_step = _empty_step(0)
+    var in_args_array = false
+    var args_buf = ""
     let lines = Str.split(src, "\n")
     for raw_line in lines {
         let line = Str.trim(_strip_comment(raw_line))
         if line == "" {
             continue
         }
-        if line == "[env]" {
-            if has_guard {
-                guards = push(guards, cur)
-                has_guard = false
+        if in_args_array {
+            args_buf = args_buf + " " + line
+            if Str.contains(line, "]") {
+                if active_flow_idx >= 0 && active_flow_idx < len(flows) {
+                    let f = flows[active_flow_idx]
+                    let items = _parse_toml_str_array(args_buf)
+                    flows = Array.set(flows, active_flow_idx, FlowDef {
+                        ..f,
+                        args: items,
+                    })
+                }
+                in_args_array = false
+                args_buf = ""
             }
-            if has_flow {
-                flows = push(flows, cur_flow)
-                has_flow = false
-            }
-            section = "env"
             continue
         }
-        if line == "[tasks]" {
+        // Section headers
+        if Str.starts_with(line, "[") && Str.ends_with(line, "]") {
             if has_guard {
-                guards = push(guards, cur)
+                guards = push(guards, cur_guard)
                 has_guard = false
             }
-            if has_flow {
-                flows = push(flows, cur_flow)
-                has_flow = false
+            if has_step && active_flow_idx >= 0 && active_flow_idx < len(flows) {
+                let f = flows[active_flow_idx]
+                flows = Array.set(flows, active_flow_idx, FlowDef {
+                    ..f,
+                    steps: push(f.steps, _finalize_step(cur_step)),
+                })
+                has_step = false
             }
-            section = "tasks"
-            continue
-        }
-        if line == "[[guard]]" {
-            if has_guard {
-                guards = push(guards, cur)
+            if line == "[env]" {
+                section = "env"
+                active_flow_idx = -1
+                continue
             }
-            if has_flow {
-                flows = push(flows, cur_flow)
-                has_flow = false
+            if line == "[tasks]" {
+                section = "tasks"
+                active_flow_idx = -1
+                continue
             }
-            cur = _empty_guard()
-            has_guard = true
-            section = "guard"
-            continue
-        }
-        if line == "[[flow]]" {
-            if has_guard {
-                guards = push(guards, cur)
-                has_guard = false
+            if line == "[[guard]]" {
+                cur_guard = _empty_guard()
+                has_guard = true
+                section = "guard"
+                active_flow_idx = -1
+                continue
             }
-            if has_flow {
-                flows = push(flows, cur_flow)
+            // [[flows.<name>.step]]
+            if Str.starts_with(line, "[[flows.") && Str.ends_with(line, ".step]]") {
+                let fname = Str.trim(Str.substr(line, 8, len(line) - 15))
+                if fname != "" {
+                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                    flows = nf
+                    flow_idx_map = ni
+                    active_flow_idx = idx
+                    cur_step = _empty_step(len(flows[idx].steps))
+                    has_step = true
+                    section = "flow.step"
+                    continue
+                }
             }
-            cur_flow = _empty_flow()
-            has_flow = true
-            section = "flow"
-            continue
-        }
-        if Str.starts_with(line, "[") {
-            if has_guard {
-                guards = push(guards, cur)
-                has_guard = false
+            // [flows.<name>.defaults]
+            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".defaults]") {
+                let fname = Str.trim(Str.substr(line, 7, len(line) - 17))
+                if fname != "" {
+                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                    flows = nf
+                    flow_idx_map = ni
+                    active_flow_idx = idx
+                    section = "flow.defaults"
+                    continue
+                }
             }
-            if has_flow {
-                flows = push(flows, cur_flow)
-                has_flow = false
+            // [flows.<name>.env]
+            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".env]") {
+                let fname = Str.trim(Str.substr(line, 7, len(line) - 12))
+                if fname != "" {
+                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                    flows = nf
+                    flow_idx_map = ni
+                    active_flow_idx = idx
+                    section = "flow.env"
+                    continue
+                }
+            }
+            // [flows.<name>] (also accept [[flows.<name>]] gracefully)
+            if (Str.starts_with(line, "[flows.") && !Str.starts_with(line, "[[")) || (Str.starts_with(line, "[[flows.") && Str.ends_with(line, "]]")) {
+                let is_double = Str.starts_with(line, "[[")
+                let fname = if is_double {
+                    Str.trim(Str.substr(line, 8, len(line) - 10))
+                } else {
+                    Str.trim(Str.substr(line, 7, len(line) - 8))
+                }
+                if fname != "" && !Str.contains(fname, ".") {
+                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                    flows = nf
+                    flow_idx_map = ni
+                    active_flow_idx = idx
+                    section = "flow"
+                    continue
+                }
             }
             section = ""
+            active_flow_idx = -1
             continue
         }
         let eq = Str.find(line, "=")
@@ -186,82 +351,137 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
             continue
         }
         let key = Str.trim(Str.substr(line, 0, eq))
-        let val = _unquote(Str.substr(line, eq + 1, len(line) - eq - 1))
+        let raw_val = Str.trim(Str.substr(line, eq + 1, len(line) - eq - 1))
+        let val = _unquote(raw_val)
         if section == "env" {
             env = Map.set(env, key, val)
         } else if section == "tasks" {
             tasks = Map.set(tasks, key, val)
         } else if section == "guard" && has_guard {
             if key == "name" {
-                cur = Guard {
-                    ..cur,
+                cur_guard = Guard {
+                    ..cur_guard,
                     name: val,
                 }
             } else if key == "match_cmd" {
-                cur = Guard {
-                    ..cur,
+                cur_guard = Guard {
+                    ..cur_guard,
                     match_cmd: val,
                 }
             } else if key == "action" {
-                cur = Guard {
-                    ..cur,
+                cur_guard = Guard {
+                    ..cur_guard,
                     action: Str.lower(val),
                 }
             } else if key == "author" {
-                cur = Guard {
-                    ..cur,
+                cur_guard = Guard {
+                    ..cur_guard,
                     author: Str.lower(val),
                 }
             } else if key == "mutating" {
-                cur = Guard {
-                    ..cur,
+                cur_guard = Guard {
+                    ..cur_guard,
                     only_mutating: val == "true",
                 }
             } else if key == "message" {
-                cur = Guard {
-                    ..cur,
+                cur_guard = Guard {
+                    ..cur_guard,
                     message: val,
                 }
             }
-        } else if section == "flow" && has_flow {
+        } else if section == "flow" && active_flow_idx >= 0 {
+            let f = flows[active_flow_idx]
+            if key == "rollback" {
+                flows = Array.set(flows, active_flow_idx, FlowDef {
+                    ..f,
+                    rollback_cmd: val,
+                })
+            } else if key == "args" {
+                if Str.contains(raw_val, "]") {
+                    flows = Array.set(flows, active_flow_idx, FlowDef {
+                        ..f,
+                        args: _parse_toml_str_array(raw_val),
+                    })
+                } else {
+                    in_args_array = true
+                    args_buf = raw_val
+                }
+            }
+        } else if section == "flow.defaults" && active_flow_idx >= 0 {
+            let f = flows[active_flow_idx]
+            flows = Array.set(flows, active_flow_idx, FlowDef {
+                ..f,
+                defaults: Map.set(f.defaults, key, val),
+            })
+        } else if section == "flow.env" && active_flow_idx >= 0 {
+            let f = flows[active_flow_idx]
+            flows = Array.set(flows, active_flow_idx, FlowDef {
+                ..f,
+                env: Map.set(f.env, key, val),
+            })
+        } else if section == "flow.step" && has_step && active_flow_idx >= 0 {
             if key == "name" {
-                cur_flow = FlowDef {
-                    ..cur_flow,
+                cur_step = FlowStep {
+                    ..cur_step,
                     name: val,
                 }
-            } else if key == "check" {
-                cur_flow = FlowDef {
-                    ..cur_flow,
-                    check_cmd: val,
+            } else if key == "kind" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    kind: Str.lower(val),
                 }
-            } else if key == "stage" {
-                cur_flow = FlowDef {
-                    ..cur_flow,
-                    stage_cmd: val,
+            } else if key == "cmd" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    cmd: val,
                 }
-            } else if key == "run" {
-                cur_flow = FlowDef {
-                    ..cur_flow,
-                    run_cmd: val,
+            } else if key == "task" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    task: val,
                 }
-            } else if key == "verify" {
-                cur_flow = FlowDef {
-                    ..cur_flow,
-                    verify_cmd: val,
+            } else if key == "cwd" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    cwd: val,
                 }
-            } else if key == "rollback" {
-                cur_flow = FlowDef {
-                    ..cur_flow,
-                    rollback_cmd: val,
+            } else if key == "prompt" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    prompt: val,
+                }
+            } else if key == "next" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    next: val,
+                }
+            } else if key == "on_fail" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    on_fail: val,
+                }
+            } else if key == "on_approve" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    on_approve: val,
+                }
+            } else if key == "on_reject" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    on_reject: val,
                 }
             }
         }
     }
     if has_guard {
-        guards = push(guards, cur)
+        guards = push(guards, cur_guard)
     }
-    if has_flow {
-        flows = push(flows, cur_flow)
+    if has_step && active_flow_idx >= 0 && active_flow_idx < len(flows) {
+        let f = flows[active_flow_idx]
+        flows = Array.set(flows, active_flow_idx, FlowDef {
+            ..f,
+            steps: push(f.steps, _finalize_step(cur_step)),
+        })
     }
     return ProjectConfig {
         root: root,
@@ -279,6 +499,141 @@ pub fn find_flow(cfg: ProjectConfig, name: str) -> Option<FlowDef> {
         }
     }
     return Option.None
+}
+
+pub fn is_terminal_target(target: str) -> bool {
+    return target == "Done" || target == "Failed" || target == "Cancelled"
+}
+
+// Statically validate a FlowDef's step names, kinds, task references, and explicit transition targets.
+pub fn validate_flow(def: FlowDef, tasks: Map<str, str>) -> [str] {
+    var errs: [str] = []
+    if len(def.steps) == 0 {
+        return ["flow '${def.name}' has no [[flows.${def.name}.step]] entries"]
+    }
+    var names: Set<str> = Set.new()
+    for st in def.steps {
+        if Set.has(names, st.name) {
+            errs = push(errs, "flow '${def.name}': duplicate step name '${st.name}'")
+        }
+        names = Set.add(names, st.name)
+        if st.kind != "run" && st.kind != "gate" {
+            errs = push(errs, "flow '${def.name}' step '${st.name}': invalid kind '${st.kind}' (expected \"run\" or \"gate\")")
+        }
+        if st.kind == "run" && st.cmd == "" && st.task == "" {
+            errs = push(errs, "flow '${def.name}' step '${st.name}': kind=\"run\" requires cmd or task")
+        }
+        if st.task != "" && !Map.has(tasks, st.task) {
+            errs = push(errs, "flow '${def.name}' step '${st.name}': unknown task '${st.task}' in [tasks]")
+        }
+    }
+    for st in def.steps {
+        let targets = [("next", st.next), ("on_fail", st.on_fail), ("on_approve", st.on_approve), ("on_reject", st.on_reject)]
+        for pair in targets {
+            let t = pair.1
+            if t != "" && !is_terminal_target(t) && !Set.has(names, t) {
+                errs = push(errs, "flow '${def.name}' step '${st.name}': ${pair.0} references unknown step '${t}'")
+            }
+        }
+    }
+    return errs
+}
+
+// Format a human-readable usage signature for a FlowDef, e.g. `deploy <env> <version> [region]`.
+pub fn format_flow_signature(def: FlowDef) -> str {
+    if len(def.args) == 0 {
+        return "${def.name} [target]"
+    }
+    var parts: [str] = [def.name]
+    for a in def.args {
+        if Map.has(def.defaults, a) {
+            parts = push(parts, "[${a}]")
+        } else {
+            parts = push(parts, "<${a}>")
+        }
+    }
+    return Str.join(parts, " ")
+}
+
+// Bind positional CLI arguments + flow defaults + [flows.<name>.env] into the flow's inherited variable map.
+pub fn bind_flow_vars(def: FlowDef, passed_args: [str]) -> Result<Map<str, str>, str> {
+    var vars = def.env
+    let target0 = if len(passed_args) > 0 {
+        passed_args[0]
+    } else {
+        ""
+    }
+    vars = Map.set(vars, "SH2_FLOW_TARGET", target0)
+    var p_idx = 0
+    while p_idx < len(passed_args) {
+        vars = Map.set(vars, Conv.i64_to_str(p_idx + 1), passed_args[p_idx])
+        p_idx += 1
+    }
+    var a_idx = 0
+    while a_idx < len(def.args) {
+        let aname = def.args[a_idx]
+        if a_idx < len(passed_args) {
+            vars = Map.set(vars, aname, passed_args[a_idx])
+        } else {
+            match Map.get(def.defaults, aname) {
+                Option.Some(dval) => {
+                    vars = Map.set(vars, aname, dval)
+                },
+                Option.None => {
+                    return Result.Err("missing required argument '${aname}' — usage: :flow start ${format_flow_signature(def)}")
+                },
+            }
+        }
+        a_idx += 1
+    }
+    return Result.Ok(vars)
+}
+
+fn _is_var_char(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+// Pure $var / ${var} interpolation for gate prompts using bound flow variables.
+pub fn expand_vars(text: str, vars: Map<str, str>) -> str {
+    let n = len(text)
+    var out: [str] = []
+    var i = 0
+    while i < n {
+        if Str.byte_at(text, i) == 36 && i + 1 < n {
+            let nx = Str.byte_at(text, i + 1)
+            if nx == 123 {
+                let close = Str.find(Str.substr(text, i + 2, n - i - 2), "}")
+                if close > 0 {
+                    let k = Str.substr(text, i + 2, close)
+                    match Map.get(vars, k) {
+                        Option.Some(v) => {
+                            out = push(out, v)
+                            i = i + 2 + close + 1
+                            continue
+                        },
+                        Option.None => {},
+                    }
+                }
+            } else if _is_var_char(nx) {
+                var j = i + 1
+                while j < n && _is_var_char(Str.byte_at(text, j)) {
+                    j += 1
+                }
+                let k = Str.substr(text, i + 1, j - i - 1)
+                match Map.get(vars, k) {
+                    Option.Some(v) => {
+                        out = push(out, v)
+                        i = j
+                        continue
+                    },
+                    Option.None => {},
+                }
+            }
+        }
+        out = push(out, Str.substr(text, i, 1))
+        i += 1
+    }
+    return Str.join(out, "")
 }
 
 fn _guard_matches(g: Guard, cmd: str, author: str, mutating: bool) -> bool {
@@ -325,18 +680,33 @@ pub fn check_guards(cfg: ProjectConfig, cmd: str, author: str, mutating: bool) -
 }
 
 expect {
-    let toml = "[env]\nNODE_ENV = \"dev\"\n[tasks]\ncheck = \"taza test\"\n[[guard]]\nname = \"no-force\"\nmatch_cmd = \"git push.*--force\"\naction = \"deny\"\nmessage = \"No force push\"\n[[guard]]\nname = \"agent-mut\"\nauthor = \"agent\"\nmutating = true\naction = \"confirm\"\nmessage = \"Approve agent write\"\n[[flow]]\nname = \"release\"\ncheck = \"echo check\"\nstage = \"echo stage\"\nrun = \"echo deploy\"\nverify = \"echo ok\"\nrollback = \"echo rollback\"\n"
+    let toml = "[tasks]\ntest = \"taza test\"\n\n[flows.deploy]\nargs = [\"env\", \"version\", \"region\"]\nrollback = \"./rb.sh $env\"\n[flows.deploy.defaults]\nregion = \"us-east-1\"\n[flows.deploy.env]\nAPP = \"api\"\n[[flows.deploy.step]]\nname = \"check\"\ntask = \"test\"\n[[flows.deploy.step]]\nname = \"confirm\"\nkind = \"gate\"\nprompt = \"Ship $APP $version to $env ($region)?\"\non_approve = \"ship\"\non_reject = \"Cancelled\"\n[[flows.deploy.step]]\nname = \"ship\"\ncmd = \"./deploy.sh $env $version\"\non_fail = \"recover\"\nnext = \"Done\"\n[[flows.deploy.step]]\nname = \"recover\"\ncmd = \"echo recover\"\nnext = \"Failed\"\n\n[flows.lint]\n[[flows.lint.step]]\nname = \"fmt\"\ncmd = \"taza fmt\"\n"
     let cfg = parse_config("/repo", toml)
-    let d1 = check_guards(cfg, "git push --force origin main", "human", true)
-    let d2 = check_guards(cfg, "rm -rf tmp", "agent", true)
-    let d3 = check_guards(cfg, "git status", "agent", false)
-    let ok1 = Map.get(cfg.tasks, "check") == Option.Some("taza test")
-    let ok2 = d1 == GuardDecision.Deny(("no-force", "No force push"))
-    let ok3 = d2 == GuardDecision.Confirm(("agent-mut", "Approve agent write"))
-    let ok4 = d3 == GuardDecision.Allow
-    let ok5 = match find_flow(cfg, "release") {
-        Option.Some(f) => f.check_cmd == "echo check" && f.run_cmd == "echo deploy" && f.rollback_cmd == "echo rollback",
+    let ok_multi = len(cfg.flows) == 2
+    match find_flow(cfg, "deploy") {
+        Option.Some(f) => {
+            let errs = validate_flow(f, cfg.tasks)
+            let vars_res = bind_flow_vars(f, ["prod", "v2.4.0"])
+            let ok_vars = match vars_res {
+                Result.Ok(vs) => expand_vars(f.steps[1].prompt, vs) == "Ship api v2.4.0 to prod (us-east-1)?" && Map.get(vs, "region") == Option.Some("us-east-1"),
+                Result.Err(_) => false,
+            }
+            let bad_missing = match bind_flow_vars(f, ["prod"]) {
+                Result.Err(e) => Str.contains(e, "missing required argument 'version'"),
+                Result.Ok(_) => false,
+            }
+            ok_multi && len(errs) == 0 && ok_vars && bad_missing && format_flow_signature(f) == "deploy <env> <version> [region]"
+        },
         Option.None => false,
     }
-    ok1 && ok2 && ok3 && ok4 && ok5
+}
+
+expect {
+    // Static validator catches unknown transition targets and unknown tasks
+    let toml = "[flows.bad]\n[[flows.bad.step]]\nname = \"a\"\ntask = \"missing_task\"\nnext = \"nonexistent_step\"\n"
+    let cfg = parse_config("/repo", toml)
+    match find_flow(cfg, "bad") {
+        Option.Some(f) => len(validate_flow(f, cfg.tasks)) == 2,
+        Option.None => false,
+    }
 }

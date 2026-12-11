@@ -149,7 +149,12 @@ pub fn run_pty!(cmd: str, stream_to_stdout: bool) -> Result<RunResult, str> {
         }
         let code = Pty.wait_code!(p)?
         let raw = Str.join(chunks, "")
-        let plain = ansi.strip_ansi(raw)
+        let stripped = ansi.strip_ansi(raw)
+        let plain = if ansi.is_grid_ls_cmd(cmd) {
+            ansi.uncolumn_grid(stripped)
+        } else {
+            stripped
+        }
         let dur = Time.now_ms!() - started
         return Result.Ok(RunResult {
             exit_code: code,
@@ -221,11 +226,87 @@ pub fn run_pty!(cmd: str, stream_to_stdout: bool) -> Result<RunResult, str> {
     let _ = task_join!(reader_task)
     let code = Pty.wait_code!(p)?
     let raw = cell_get!(out_cell)
-    let plain = ansi.strip_ansi(raw)
+    let stripped = ansi.strip_ansi(raw)
+    let plain = if ansi.is_grid_ls_cmd(cmd) {
+        ansi.uncolumn_grid(stripped)
+    } else {
+        stripped
+    }
     let dur = Time.now_ms!() - started
     return Result.Ok(RunResult {
         exit_code: code,
         duration_ms: dur,
+        raw_out: raw,
+        plain_out: plain,
+        from_cache: false,
+    })
+}
+
+// Execute a command with non-TTY pipes (stdout captured, stderr forwarded), ideal when feeding directly into `|>`.
+// Ensures TTY-aware tools like `ls`, `git`, and `rg` emit clean one-record-per-line output.
+pub fn run_captured!(cmd: str) -> Result<RunResult, str> {
+    let started = Time.now_ms!()
+    let sh = backing_shell!()
+    let out = Os.exec!(sh, ["-c", cmd])?
+    if out.stderr != "" {
+        Io.eprint!(out.stderr)
+    }
+    let raw = ansi.cap_bytes(out.stdout, 262144)
+    let plain = ansi.strip_ansi(raw)
+    return Result.Ok(RunResult {
+        exit_code: out.status,
+        duration_ms: Time.now_ms!() - started,
+        raw_out: raw,
+        plain_out: plain,
+        from_cache: false,
+    })
+}
+
+// Run a command in a non-interactive PTY with isolated per-step env vars, optional cwd, and positional args ($1..$N).
+pub fn run_pty_with_opts!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args: [str]) -> Result<RunResult, str> {
+    let started = Time.now_ms!()
+    let sh = backing_shell!()
+    var opts = Pty.default_options()
+    if cwd != "" {
+        opts = Pty.with_cwd(opts, cwd)
+    }
+    for kv in Map.entries(extra_env) {
+        let first = if len(kv.0) > 0 {
+            Str.byte_at(kv.0, 0)
+        } else {
+            0
+        }
+        // Only export valid POSIX env var identifiers (positional digits 1..N are passed via argv)
+        if !(first >= 48 && first <= 57) {
+            opts = Pty.with_env(opts, kv.0, kv.1)
+        }
+    }
+    var argv: [str] = ["-c", cmd, "sh2"]
+    for a in pos_args {
+        argv = push(argv, a)
+    }
+    let p = Pty.open_with!(sh, argv, opts)?
+    defer Pty.close!(p)
+    var chunks: [str] = []
+    var captured_bytes = 0
+    while true {
+        match Pty.read!(p, 4096)? {
+            Option.Some(chunk) => {
+                if captured_bytes < 262144 {
+                    let take = ansi.cap_bytes(chunk, 262144 - captured_bytes)
+                    chunks = push(chunks, take)
+                    captured_bytes += len(take)
+                }
+            },
+            Option.None => break,
+        }
+    }
+    let code = Pty.wait_code!(p)?
+    let raw = Str.join(chunks, "")
+    let plain = ansi.strip_ansi(raw)
+    return Result.Ok(RunResult {
+        exit_code: code,
+        duration_ms: Time.now_ms!() - started,
         raw_out: raw,
         plain_out: plain,
         from_cache: false,

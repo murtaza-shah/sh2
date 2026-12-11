@@ -491,11 +491,27 @@ fn _handle_replay_cmd!(st: ShellState, toks: [str]) -> ShellState {
 fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
     if len(toks) < 2 || toks[1] == "list" {
         if len(st.cfg.flows) == 0 {
-            Io.println!("Configured flows (sh2.toml): (none)")
+            Io.println!("Configured flows (sh2.toml): (none — see ':help flow')")
         } else {
             Io.println!("Configured flows (sh2.toml):")
             for f in st.cfg.flows {
-                Io.println!("  ${f.name}  (check='${f.check_cmd}' stage='${f.stage_cmd}' run='${f.run_cmd}')")
+                var labels: [str] = []
+                for step in f.steps {
+                    let tag = if step.kind == "gate" {
+                        "⏸" + step.name
+                    } else {
+                        step.name
+                    }
+                    labels = push(labels, tag)
+                }
+                let sig = config.format_flow_signature(f)
+                let errs = config.validate_flow(f, st.cfg.tasks)
+                let warn_tag = if len(errs) > 0 {
+                    "  [INVALID: ${errs[0]}]"
+                } else {
+                    ""
+                }
+                Io.println!("  ${sig}  (${Str.join(labels, " -> ")})${warn_tag}")
             }
         }
         let runs = flow.recent_flows!(st.conn, 10)
@@ -519,18 +535,14 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
     let sub = toks[1]
     if sub == "start" {
         if len(toks) < 3 {
-            Io.eprintln!("usage: :flow start <name> [target]")
+            Io.eprintln!("usage: :flow start <name> [args...]")
             return ShellState {
                 ..st,
                 last_status: 1,
             }
         }
         let fname = toks[2]
-        let target = if len(toks) >= 4 {
-            toks[3]
-        } else {
-            ""
-        }
+        let passed_args = Array.drop(toks, 3)
         match config.find_flow(st.cfg, fname) {
             Option.None => {
                 Io.eprintln!("flow '${fname}' not found in sh2.toml (try :flow list)")
@@ -540,11 +552,14 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
                 }
             },
             Option.Some(def) => {
-                match flow.start_flow!(st.conn, def, target) {
-                    Result.Ok(_) => return ShellState {
-                        ..st,
-                        last_status: 0,
-                        last_dur_ms: 0,
+                match flow.start_flow!(st.conn, def, st.cfg.tasks, passed_args) {
+                    Result.Ok(_) => {
+                        _notify_web!(st)
+                        return ShellState {
+                            ..st,
+                            last_status: 0,
+                            last_dur_ms: 0,
+                        }
                     },
                     Result.Err(e) => {
                         Io.eprintln!("flow error: ${e}")
@@ -568,7 +583,11 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
                             } else {
                                 "paused/active"
                             }
+                            let vars_str = flow.format_flow_vars(r.snapshot_json)
                             Io.println!("flow #${r.id}  ${r.name} ${r.target}  state=[${r.state_name}] (${status_word})")
+                            if vars_str != "" {
+                                Io.println!("  vars: ${vars_str}")
+                            }
                             return ShellState {
                                 ..st,
                                 last_status: 0,
@@ -635,10 +654,13 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
             ""
         }
         match flow.send_flow_event!(st.conn, fid, ev_name, reason) {
-            Result.Ok(_) => return ShellState {
-                ..st,
-                last_status: 0,
-                last_dur_ms: 0,
+            Result.Ok(_) => {
+                _notify_web!(st)
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
             },
             Result.Err(e) => {
                 Io.eprintln!("flow send error: ${e}")
@@ -651,12 +673,14 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
     }
     if sub == "graph" {
         var cur_state = ""
+        var snap = ""
         if len(toks) >= 3 {
             match Conv.parse_i64(toks[2]) {
                 Result.Ok(fid) => {
                     match flow.load_flow_row!(st.conn, fid) {
                         Option.Some(r) => {
                             cur_state = r.state_name
+                            snap = r.snapshot_json
                             Io.println!("Flow #${r.id} (${r.name} ${r.target}):")
                         },
                         Option.None => {
@@ -671,7 +695,7 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
                 Result.Err(_) => {},
             }
         }
-        Io.println!(flow.render_graph(cur_state))
+        Io.println!(flow.render_flow_graph(snap, cur_state))
         return ShellState {
             ..st,
             last_status: 0,
@@ -700,11 +724,34 @@ fn _handle_web_cmd!(st: ShellState, toks: [str]) -> ShellState {
             last_dur_ms: 0,
         }
     }
+    if len(toks) >= 2 && toks[1] == "stop" {
+        match st.web_srv {
+            Option.Some(srv) => {
+                let p = srv.port
+                web.stop!(srv)
+                Io.println!("Stopped sh2 :web companion (port ${p} released).")
+                return ShellState {
+                    ..st,
+                    web_srv: Option.None,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Option.None => {
+                Io.println!("sh2 :web is not running.")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+        }
+    }
     if len(toks) >= 2 && toks[1] == "status" {
         match st.web_srv {
             Option.Some(srv) => {
                 let clients = web.client_count!(srv)
-                Io.println!("sh2 :web running at ${web.url(srv)} (${clients} SSE client(s))")
+                Io.println!("sh2 :web running at ${web.url(srv)} (${clients} SSE client(s)) — stop with ':web stop'")
             },
             Option.None => {
                 Io.println!("sh2 :web is not running (start with :web [port])")
@@ -719,7 +766,7 @@ fn _handle_web_cmd!(st: ShellState, toks: [str]) -> ShellState {
     match st.web_srv {
         Option.Some(srv) => {
             let clients = web.client_count!(srv)
-            Io.println!("sh2 :web already running at ${web.url(srv)} (${clients} SSE client(s))")
+            Io.println!("sh2 :web already running at ${web.url(srv)} (${clients} SSE client(s)) — stop with ':web stop'")
             return ShellState {
                 ..st,
                 last_status: 0,
@@ -735,7 +782,7 @@ fn _handle_web_cmd!(st: ShellState, toks: [str]) -> ShellState {
                 port = p
             },
             _ => {
-                Io.eprintln!("usage: :web [port] | :web status")
+                Io.eprintln!("usage: :web [port] | :web status | :web stop")
                 return ShellState {
                     ..st,
                     last_status: 1,
@@ -743,14 +790,25 @@ fn _handle_web_cmd!(st: ShellState, toks: [str]) -> ShellState {
             },
         }
     }
-    let srv = web.start_background!(port, st.db_path, st.tape_path)
-    Io.println!("sh2 :web live companion listening at ${web.url(srv)}")
-    Io.flush!()
-    return ShellState {
-        ..st,
-        web_srv: Option.Some(srv),
-        last_status: 0,
-        last_dur_ms: 0,
+    match web.start_background!(port, st.db_path, st.tape_path) {
+        Result.Ok(srv) => {
+            Io.println!("sh2 :web live companion listening at ${web.url(srv)}")
+            Io.println!("Stop anytime with ':web stop' (or exit sh2).")
+            Io.flush!()
+            return ShellState {
+                ..st,
+                web_srv: Option.Some(srv),
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        },
+        Result.Err(e) => {
+            Io.eprintln!("web error: ${e}")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        },
     }
 }
 
@@ -897,9 +955,17 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
             }
         }
         if cmd0 == ":tasks" {
+            if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+                _print_help!("tasks")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            }
             let entries = Map.entries(st.cfg.tasks)
             if len(entries) == 0 {
-                Io.println!("(no tasks in sh2.toml)")
+                Io.println!("(no tasks in sh2.toml — see ':help tasks' for examples)")
             } else {
                 for kv in entries {
                     Io.println!("  :${kv.0}  ->  ${kv.1}")
@@ -1485,7 +1551,12 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                                 }
                             },
                             _ => {
-                                match runner.run_pty!(head_raw, !has_stages) {
+                                let run_res = if has_stages {
+                                    runner.run_captured!(head_raw)
+                                } else {
+                                    runner.run_pty!(head_raw, true)
+                                }
+                                match run_res {
                                     Result.Ok(r) => {
                                         base_res = r
                                     },
@@ -1545,7 +1616,7 @@ fn main!() -> i64 {
             return 0
         }
         if a == "--version" {
-            Io.println!("sh2 0.0.2 (Taza)")
+            Io.println!("sh2 0.0.3 (Taza)")
             return 0
         }
         if a == "--db" && i + 1 < len(args) {
@@ -1588,7 +1659,13 @@ fn main!() -> i64 {
         },
     }
     if standalone_web_port > 0 {
-        let srv = web.start_background!(standalone_web_port, db_path, tape_path)
+        let srv = match web.start_background!(standalone_web_port, db_path, tape_path) {
+            Result.Ok(s) => s,
+            Result.Err(e) => {
+                Io.eprintln!("sh2: ${e}")
+                return 1
+            },
+        }
         Io.println!("sh2 :web live companion listening at ${web.url(srv)}")
         Io.println!("Press Ctrl+C to stop.")
         Io.flush!()
@@ -1599,6 +1676,7 @@ fn main!() -> i64 {
             },
             Result.Err(_) => {},
         }
+        web.stop!(srv)
         return 0
     }
     let interactive = one_shot == "" && Term.is_tty!()
@@ -1673,6 +1751,7 @@ fn main!() -> i64 {
                 Result.Ok(out) => {
                     match out {
                         editor.ReadOutcome.Line(line) => {
+                            db.record_prompt_line!(st.conn, Os.cwd!(), line)
                             st = _exec_line!(st, line)
                         },
                         editor.ReadOutcome.Eof => break,
@@ -1686,11 +1765,16 @@ fn main!() -> i64 {
         } else {
             match Io.read_line!() {
                 Option.Some(line) => {
+                    db.record_prompt_line!(st.conn, Os.cwd!(), line)
                     st = _exec_line!(st, line)
                 },
                 Option.None => break,
             }
         }
+    }
+    match st.web_srv {
+        Option.Some(srv) => web.stop!(srv),
+        Option.None => {},
     }
     return st.exit_code
 }

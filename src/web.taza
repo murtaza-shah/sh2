@@ -16,13 +16,25 @@ import flow
 import pipe
 import tape
 
-pub struct WebServer {
+extern fn taza_http_reactor_listen!(port: i64) -> i64
+extern fn taza_http_reactor_accept!(server: i64) -> i64
+extern fn taza_http_reactor_take_request!(conn: i64) -> str
+extern fn taza_http_reactor_close!(server: i64) -> void
+
+struct WebCtx {
     port: i64,
     token: str,
     db_path: str,
     cache_path: str,
     sse_mu: Sync.Mutex,
     sse_conns: Cell<[i64]>,
+}
+
+pub struct WebServer {
+    port: i64,
+    server_id: i64,
+    ctx: WebCtx,
+    accept_task: Task<i64>,
 }
 
 // Pure read-only SQL validator for the browser SQL workbench (allows SELECT/WITH/EXPLAIN only).
@@ -87,28 +99,27 @@ pub fn is_authorized(req: Http.Request, expected_token: str) -> bool {
 }
 
 pub fn url(srv: WebServer) -> str {
-    return "http://127.0.0.1:${srv.port}/?token=${srv.token}"
+    return "http://127.0.0.1:${srv.port}/?token=${srv.ctx.token}"
 }
 
 pub fn client_count!(srv: WebServer) -> i64 {
-    Sync.mutex_lock!(srv.sse_mu)
-    let list = cell_get!(srv.sse_conns)
+    Sync.mutex_lock!(srv.ctx.sse_mu)
+    let list = cell_get!(srv.ctx.sse_conns)
     var alive: [i64] = []
     for c in list {
         if Http.sse_is_open!(c) {
             alive = push(alive, c)
         }
     }
-    cell_set!(srv.sse_conns, alive)
+    cell_set!(srv.ctx.sse_conns, alive)
     let n = len(alive)
-    Sync.mutex_unlock!(srv.sse_mu)
+    Sync.mutex_unlock!(srv.ctx.sse_mu)
     return n
 }
 
-// Broadcast a lightweight SSE refresh signal to all connected browser dashboards.
-pub fn notify!(srv: WebServer, kind: str) -> void {
-    Sync.mutex_lock!(srv.sse_mu)
-    let list = cell_get!(srv.sse_conns)
+fn _notify_ctx!(ctx: WebCtx, kind: str) -> void {
+    Sync.mutex_lock!(ctx.sse_mu)
+    let list = cell_get!(ctx.sse_conns)
     var alive: [i64] = []
     for c in list {
         if Http.sse_is_open!(c) {
@@ -116,8 +127,13 @@ pub fn notify!(srv: WebServer, kind: str) -> void {
             alive = push(alive, c)
         }
     }
-    cell_set!(srv.sse_conns, alive)
-    Sync.mutex_unlock!(srv.sse_mu)
+    cell_set!(ctx.sse_conns, alive)
+    Sync.mutex_unlock!(ctx.sse_mu)
+}
+
+// Broadcast a lightweight SSE refresh signal to all connected browser dashboards.
+pub fn notify!(srv: WebServer, kind: str) -> void {
+    _notify_ctx!(srv.ctx, kind)
 }
 
 fn _runs_to_json(rows: [db.CommandRun], filter_author: str, filter_status: str, q: str) -> str {
@@ -148,7 +164,7 @@ fn _runs_to_json(rows: [db.CommandRun], filter_author: str, filter_status: str, 
 fn _flows_to_json(rows: [flow.FlowRun]) -> str {
     var items: [str] = []
     for r in rows {
-        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("target", Json.encode_str(r.target)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("is_done", Json.encode_bool(r.is_done)), Json.entry("is_waiting", Json.encode_bool(r.state_name == "AwaitApproval")), Json.entry("graph", Json.encode_str(flow.render_graph(r.state_name))), Json.entry("updated_at", Json.encode_i64(r.updated_at))]))
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("target", Json.encode_str(r.target)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("is_done", Json.encode_bool(r.is_done)), Json.entry("is_waiting", Json.encode_bool(r.state_name == "AwaitApproval")), Json.entry("graph", Json.encode_str(flow.render_flow_graph(r.snapshot_json, r.state_name))), Json.entry("updated_at", Json.encode_i64(r.updated_at))]))
     }
     return Json.array(items)
 }
@@ -160,7 +176,7 @@ fn _index_html(port: i64) -> str {
     return Str.join(["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>sh2 :web</title><style>", css, "</style></head><body>", body_html, "<script>", js, "</script></body></html>"], "")
 }
 
-fn _handle_request!(srv: WebServer, req: Http.Request, conn: i64) -> void {
+fn _handle_request!(srv: WebCtx, req: Http.Request, conn: i64) -> void {
     let p = Http.path(req)
     if p == "/health" {
         Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
@@ -269,7 +285,7 @@ fn _handle_request!(srv: WebServer, req: Http.Request, conn: i64) -> void {
         let ev = Http.query_param(req, "event")
         match flow.send_flow_event!(db_conn, fid, ev, "web dashboard") {
             Result.Ok(_) => {
-                notify!(srv, "refresh")
+                _notify_ctx!(srv, "refresh")
                 Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
             },
             Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
@@ -298,13 +314,13 @@ fn _handle_request!(srv: WebServer, req: Http.Request, conn: i64) -> void {
     }
     if p == "/api/cache/prune" && req.method == "POST" {
         let _ = tape.cache_prune!(srv.cache_path)
-        notify!(srv, "refresh")
+        _notify_ctx!(srv, "refresh")
         Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
         return
     }
     if p == "/api/cache/clear" && req.method == "POST" {
         let _ = tape.cache_clear!(srv.cache_path)
-        notify!(srv, "refresh")
+        _notify_ctx!(srv, "refresh")
         Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
         return
     }
@@ -312,10 +328,15 @@ fn _handle_request!(srv: WebServer, req: Http.Request, conn: i64) -> void {
 }
 
 // Start the :web companion server on a background OS thread using Taza's non-blocking HTTP/SSE reactor.
-pub fn start_background!(port: i64, db_path: str, cache_path: str) -> WebServer {
+// Returns Result.Err if the port cannot be bound. Stop cleanly via web.stop!(srv).
+pub fn start_background!(port: i64, db_path: str, cache_path: str) -> Result<WebServer, str> {
+    let server_id = taza_http_reactor_listen!(port)
+    if server_id < 0 {
+        return Result.Err("could not listen on port ${port} (is it already in use?)")
+    }
     let tok = "${Conv.i64_to_hex(Os.pid!())}${Conv.i64_to_hex(Time.now_ms!())}"
     let empty_conns: [i64] = []
-    let srv = WebServer {
+    let wctx = WebCtx {
         port: port,
         token: tok,
         db_path: db_path,
@@ -323,14 +344,45 @@ pub fn start_background!(port: i64, db_path: str, cache_path: str) -> WebServer 
         sse_mu: Sync.mutex_new!(),
         sse_conns: cell_new!(empty_conns),
     }
-    let srv_bg = srv
-    let _bg = spawn fn() => i64 {
-        Http.serve_concurrent_conn!(port, fn(req: Http.Request, conn: i64) => void {
-            _handle_request!(srv_bg, req, conn)
-        })
+    let bg_ctx = wctx
+    let accept_task = spawn fn() => i64 {
+        while true {
+            let conn = taza_http_reactor_accept!(server_id)
+            if conn < 0 {
+                break
+            }
+            let h_ctx = bg_ctx
+            let _w = spawn fn() => i64 {
+                let raw = taza_http_reactor_take_request!(conn)
+                let req = Http.parse_request(raw)
+                _handle_request!(h_ctx, req, conn)
+                return 0
+            }
+        }
         return 0
     }
-    return srv
+    return Result.Ok(WebServer {
+        port: port,
+        server_id: server_id,
+        ctx: wctx,
+        accept_task: accept_task,
+    })
+}
+
+// Gracefully stop the background :web server, close open SSE connections, and release its port immediately.
+pub fn stop!(srv: WebServer) -> void {
+    Sync.mutex_lock!(srv.ctx.sse_mu)
+    let list = cell_get!(srv.ctx.sse_conns)
+    let empty: [i64] = []
+    cell_set!(srv.ctx.sse_conns, empty)
+    Sync.mutex_unlock!(srv.ctx.sse_mu)
+    for c in list {
+        if Http.sse_is_open!(c) {
+            Http.sse_close!(c)
+        }
+    }
+    taza_http_reactor_close!(srv.server_id)
+    let _ = task_join!(srv.accept_task)
 }
 
 expect is_readonly_sql("SELECT * FROM CommandRun LIMIT 10") == true
