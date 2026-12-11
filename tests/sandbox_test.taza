@@ -1,0 +1,779 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Prop
+import std.Set
+import std.Str
+import std.Test
+import config
+import sandbox
+import sandbox_core
+
+fn _gen_rel_path() -> Prop.Gen<str> {
+    return Prop.one_of_vals(["a.txt", "b.txt", "c.txt", "src/main.taza", "src/lib.taza", "docs/readme.md"])
+}
+
+fn _gen_content() -> Prop.Gen<str> {
+    return Prop.one_of_vals(["", "v1\n", "v2\nline2\n", "hello world\n", "alpha\nbeta\ngamma\n"])
+}
+
+fn _gen_manifest() -> Prop.Gen<Map<str, sandbox_core.FileEntry>> {
+    return Prop.array_of(Prop.zip2(_gen_rel_path(), _gen_content()), 0, 8) |> Prop.map(|pairs| {
+        var m: Map<str, sandbox_core.FileEntry> = Map.new()
+        for p in pairs {
+            let fe = sandbox_core.FileEntry {
+                rel_path: p.0,
+                size: len(p.1),
+                hash: sandbox_core.content_hash(p.1),
+            }
+            m = Map.set(m, p.0, fe)
+        }
+        return m
+    })
+}
+
+// ============================================================================
+// 1. Pure Property Tests for sandbox_core
+// ============================================================================
+fn test_prop_sandbox_manifest_algebra!() -> void {
+    // 1. diff + apply exactness & invert_diff exact round-trip!
+    Prop.for_all!("apply_manifest(base, diff(base, next)) == next and invert_diff round-trips to base", Prop.zip2(_gen_manifest(), _gen_manifest()), |pair| {
+        let (base, next) = pair
+        let self_d = sandbox_core.diff_manifests(base, base)
+        if len(self_d.changes) != 0 {
+            return false
+        }
+        let d = sandbox_core.diff_manifests(base, next)
+        let applied = sandbox_core.apply_manifest(base, d)
+        let inv = sandbox_core.invert_diff(d)
+        let undone = sandbox_core.apply_manifest(applied, inv)
+        let counts_ok = d.added + d.modified + d.deleted == len(d.changes)
+        return applied == next && undone == base && counts_ok
+    })
+    // 2. 3-way conflict detection soundness & completeness
+    Prop.for_all!("detect_conflicts is sound and complete across arbitrary 3-way trees", Prop.zip3(_gen_manifest(), _gen_manifest(), _gen_manifest()), |t| {
+        let (base, sb, real) = t
+        let conflicts = sandbox_core.detect_conflicts(base, sb, real)
+        var conflict_set: Set<str> = Set.new()
+        for c in conflicts {
+            conflict_set = Set.add(conflict_set, c.rel_path)
+        }
+        // Check every path across base, sb, real
+        var all_paths: Set<str> = Set.new()
+        for k in Map.keys(base) {
+            all_paths = Set.add(all_paths, k)
+        }
+        for k in Map.keys(sb) {
+            all_paths = Set.add(all_paths, k)
+        }
+        for k in Map.keys(real) {
+            all_paths = Set.add(all_paths, k)
+        }
+        for p in all_paths {
+            let b_opt = Map.get(base, p)
+            let s_opt = Map.get(sb, p)
+            let r_opt = Map.get(real, p)
+            let sb_changed = b_opt != s_opt
+            let real_changed = b_opt != r_opt
+            let diverged = sb_changed && real_changed && s_opt != r_opt
+            if diverged != Set.has(conflict_set, p) {
+                return false
+            }
+        }
+        // When conflict-free, applying sb_diff to real preserves every non-overlapping real edit
+        if len(conflicts) == 0 {
+            let sb_diff = sandbox_core.diff_manifests(base, sb)
+            let merged = sandbox_core.apply_manifest(real, sb_diff)
+            for p in all_paths {
+                let b_opt = Map.get(base, p)
+                let s_opt = Map.get(sb, p)
+                let r_opt = Map.get(real, p)
+                let m_opt = Map.get(merged, p)
+                if b_opt != s_opt {
+                    if m_opt != s_opt {
+                        return false
+                    }
+                } else {
+                    if m_opt != r_opt {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    })
+    // 3. Path traversal safety & config [sandbox] parsing
+    let bad_paths = Prop.one_of_vals(["", "/", "/etc/passwd", "..", "../a", "a/../b", "a/..", ".", "./a", "a/./b", "a//b", "a\\b", "a/"])
+    Prop.for_all!("is_safe_rel_path rejects all traversal and malformed paths", bad_paths, |p| {
+        return !sandbox_core.is_safe_rel_path(p)
+    })
+    let toml = "[sandbox]\nsymlink_dirs = [\"node_modules\", \"vendor\"]\nignore = [\"tmp_out\"]\nmax_mb = 128\nauto_undo = false\n"
+    let cfg = config.parse_config("/repo", toml)
+    Test.assert_eq!(cfg.sandbox.symlink_dirs, ["node_modules", "vendor"], "config [sandbox].symlink_dirs")
+    Test.assert_eq!(cfg.sandbox.ignore, ["tmp_out"], "config [sandbox].ignore")
+    Test.assert_eq!(cfg.sandbox.max_mb, 128, "config [sandbox].max_mb")
+    Test.assert_eq!(cfg.sandbox.auto_undo, false, "config [sandbox].auto_undo")
+}
+
+// ============================================================================
+// 2. Pure Strict Machine MBT + Prop.with_snapshot for SandboxLifecycle
+// ============================================================================
+struct LcModel {
+    state: str,
+    resets: i64,
+    undo_id: i64,
+}
+
+enum LcCmd {
+    Leave,
+    Resume,
+    Reset,
+    Commit(i64),
+    Discard,
+}
+
+fn test_mbt_sandbox_lifecycle_with_snapshot!() -> void {
+    let base_spec: Prop.Model<LcModel, sandbox_core.SandboxLifecycle, LcCmd> = Prop.Model {
+        init: || {
+            let ctx = sandbox_core.SandboxLifecycleCtx {
+                name: "test-sb",
+                root_path: "/repo",
+                sandbox_path: "/tmp/sb/1",
+                resets: 0,
+            }
+            return (LcModel {
+                state: "Active",
+                resets: 0,
+                undo_id: 0,
+            }, sandbox_core.SandboxLifecycle.new(ctx))
+        },
+        gen_cmd: |_m| Prop.one_of([Prop.just(LcCmd.Leave), Prop.just(LcCmd.Resume), Prop.just(LcCmd.Reset), Prop.int_range(1, 10) |> Prop.map(|u| LcCmd.Commit(u)), Prop.just(LcCmd.Discard)]),
+        precond: |_m, _cmd| true,
+        step_model: |m, cmd| {
+            return match cmd {
+                LcCmd.Leave => if m.state == "Active" {
+                    LcModel {
+                        ..m,
+                        state: "Detached",
+                    }
+                } else {
+                    m
+                },
+                LcCmd.Resume => if m.state == "Detached" {
+                    LcModel {
+                        ..m,
+                        state: "Active",
+                    }
+                } else {
+                    m
+                },
+                LcCmd.Reset => if m.state == "Active" || m.state == "Detached" {
+                    LcModel {
+                        ..m,
+                        resets: m.resets + 1,
+                    }
+                } else {
+                    m
+                },
+                LcCmd.Commit(u) => if m.state == "Active" || m.state == "Detached" {
+                    LcModel {
+                        ..m,
+                        state: "Committed",
+                        undo_id: u,
+                    }
+                } else {
+                    m
+                },
+                LcCmd.Discard => if m.state == "Active" || m.state == "Detached" {
+                    LcModel {
+                        ..m,
+                        state: "Discarded",
+                    }
+                } else {
+                    m
+                },
+            }
+        },
+        step_sut: |s, cmd| {
+            let ev = match cmd {
+                LcCmd.Leave => sandbox_core.SandboxLifecycleEvent.Leave,
+                LcCmd.Resume => sandbox_core.SandboxLifecycleEvent.Resume,
+                LcCmd.Reset => sandbox_core.SandboxLifecycleEvent.Reset,
+                LcCmd.Commit(u) => sandbox_core.SandboxLifecycleEvent.Commit(u),
+                LcCmd.Discard => sandbox_core.SandboxLifecycleEvent.Discard,
+            }
+            return match sandbox_core.SandboxLifecycle.send(s, ev) {
+                Result.Ok(s1) => s1,
+                Result.Err(_) => s,
+            }
+        },
+        check: |m, s, _cmd| {
+            let st_ok = match s.state {
+                sandbox_core.SandboxLifecycleState.Active => m.state == "Active",
+                sandbox_core.SandboxLifecycleState.Detached => m.state == "Detached",
+                sandbox_core.SandboxLifecycleState.Committed(u) => m.state == "Committed" && m.undo_id == u,
+                sandbox_core.SandboxLifecycleState.Discarded => m.state == "Discarded",
+            }
+            let done_ok = sandbox_core.SandboxLifecycle.is_done(s) == (m.state == "Committed" || m.state == "Discarded")
+            if st_ok && done_ok && s.ctx.resets == m.resets {
+                return Prop.Verdict.Pass
+            }
+            return Prop.Verdict.Fail("lifecycle mismatch: model=${inspect(m)} sut=${inspect(s.state)}")
+        },
+    }
+    // Wrap with Prop.with_snapshot so EVERY step verifies SandboxLifecycle.load(SandboxLifecycle.save(s)) == Ok(s)!
+    let spec = Prop.with_snapshot(base_spec, sandbox_core.SandboxLifecycle.save, sandbox_core.SandboxLifecycle.load)
+    Prop.model_for_all!("SandboxLifecycle strict machine + snapshot roundtrip MBT", spec)
+}
+
+// ============================================================================
+// 3. Real Filesystem + SQLite ModelIO MBT for Sandbox Sessions + Undo/Redo
+// ============================================================================
+struct FsModel {
+    real_files: Map<str, str>,
+    sb_active: bool,
+    sb_detached: bool,
+    sb_base: Map<str, str>,
+    sb_files: Map<str, str>,
+    undo_stack: [Map<str, str>],
+    redo_stack: [Map<str, str>],
+}
+
+struct FsSut {
+    conn: Db.Db,
+    data_dir: str,
+    root_path: str,
+    sb_handle: Option<sandbox.ActiveSandbox>,
+    sb_name: str,
+    last_commit_blocked: bool,
+}
+
+enum FsCmd {
+    StartSandbox,
+    WriteSandbox((str, str)),
+    DeleteSandbox(str),
+    LeaveSandbox,
+    ResumeSandbox,
+    ResetSandbox,
+    ExternalEditReal((str, str)),
+    CommitSandbox(bool),
+    DiscardSandbox,
+    Undo,
+    Redo,
+}
+
+fn _must_open_mem_db!() -> Db.Db {
+    match Db.open!(":memory:") {
+        Result.Ok(c) => return c,
+        Result.Err(e) => {
+            Prop.panic("Db.open failed: ${e}")
+            return _must_open_mem_db!()
+        },
+    }
+}
+
+fn _read_real_tree!(root: str, sb_cfg: config.SandboxConfig) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    match sandbox.scan_manifest!(root, false, sb_cfg, false, "") {
+        Result.Ok(m) => {
+            for k in Map.keys(m) {
+                match Fs.read_file!(root + "/" + k) {
+                    Result.Ok(txt) => {
+                        out = Map.set(out, k, txt)
+                    },
+                    Result.Err(_) => {},
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+fn _model_has_conflict(m: FsModel) -> bool {
+    var all_k: Set<str> = Set.new()
+    for k in Map.keys(m.sb_base) {
+        all_k = Set.add(all_k, k)
+    }
+    for k in Map.keys(m.sb_files) {
+        all_k = Set.add(all_k, k)
+    }
+    for k in Map.keys(m.real_files) {
+        all_k = Set.add(all_k, k)
+    }
+    for k in all_k {
+        let b = Map.get(m.sb_base, k)
+        let s = Map.get(m.sb_files, k)
+        let r = Map.get(m.real_files, k)
+        if b != s && b != r && s != r {
+            return true
+        }
+    }
+    return false
+}
+
+fn _model_apply_sb_to_real(m: FsModel) -> (Map<str, str>, bool) {
+    var next_real = m.real_files
+    var changed = false
+    var all_k: Set<str> = Set.new()
+    for k in Map.keys(m.sb_base) {
+        all_k = Set.add(all_k, k)
+    }
+    for k in Map.keys(m.sb_files) {
+        all_k = Set.add(all_k, k)
+    }
+    for k in all_k {
+        let b = Map.get(m.sb_base, k)
+        let s = Map.get(m.sb_files, k)
+        if b != s {
+            let r = Map.get(next_real, k)
+            if r != s {
+                changed = true
+                match s {
+                    Option.Some(v) => {
+                        next_real = Map.set(next_real, k, v)
+                    },
+                    Option.None => {
+                        next_real = Map.remove(next_real, k)
+                    },
+                }
+            }
+        }
+    }
+    return (next_real, changed)
+}
+
+fn test_mbt_sandbox_and_undo_filesystem!() -> void {
+    let tmp_root = match Fs.temp_dir!("sh2-mbt-sb-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp_root)
+    }
+    let case_ctr = cell_new!(0)
+    let sb_cfg = config.default_sandbox_config()
+    let path_g = Prop.one_of_vals(["a.txt", "b.txt", "sub/c.txt"])
+    let txt_g = Prop.one_of_vals(["v1\n", "v2\n", "v3\n", ""])
+    let spec: Prop.ModelIO<FsModel, FsSut, FsCmd> = Prop.ModelIO {
+        init: || => {
+            let cid = cell_get!(case_ctr) + 1
+            cell_set!(case_ctr, cid)
+            let case_dir = "${tmp_root}/c_${cid}"
+            let repo = "${case_dir}/repo"
+            let data_dir = "${case_dir}/data"
+            let _ = Fs.mkdir_all!(repo)
+            let _ = Fs.mkdir_all!(data_dir)
+            let _ = Fs.write_file!("${repo}/a.txt", "init_a\n")
+            let conn = _must_open_mem_db!()
+            let _ = sandbox.ensure_tables!(conn)
+            var init_files: Map<str, str> = Map.new()
+            init_files = Map.set(init_files, "a.txt", "init_a\n")
+            let empty_map: Map<str, str> = Map.new()
+            let empty_stack: [Map<str, str>] = []
+            let m0 = FsModel {
+                real_files: init_files,
+                sb_active: false,
+                sb_detached: false,
+                sb_base: empty_map,
+                sb_files: empty_map,
+                undo_stack: empty_stack,
+                redo_stack: empty_stack,
+            }
+            let s0 = FsSut {
+                conn: conn,
+                data_dir: data_dir,
+                root_path: repo,
+                sb_handle: Option.None,
+                sb_name: "",
+                last_commit_blocked: false,
+            }
+            return (m0, s0)
+        },
+        gen_cmd: |m| {
+            let has_sb = m.sb_active || m.sb_detached
+            if !has_sb {
+                return Prop.frequency([(4, Prop.just(FsCmd.StartSandbox)), (2, Prop.just(FsCmd.Undo)), (2, Prop.just(FsCmd.Redo))])
+            }
+            return Prop.frequency([(4, Prop.zip2(path_g, txt_g) |> Prop.map(|p| FsCmd.WriteSandbox(p))), (2, path_g |> Prop.map(|p| FsCmd.DeleteSandbox(p))), (2, Prop.just(FsCmd.LeaveSandbox)), (2, Prop.just(FsCmd.ResumeSandbox)), (2, Prop.just(FsCmd.ResetSandbox)), (2, Prop.zip2(path_g, txt_g) |> Prop.map(|p| FsCmd.ExternalEditReal(p))), (3, Prop.bool() |> Prop.map(|f| FsCmd.CommitSandbox(f))), (1, Prop.just(FsCmd.DiscardSandbox))])
+        },
+        precond: |m, cmd| {
+            let has_sb = m.sb_active || m.sb_detached
+            return match cmd {
+                FsCmd.StartSandbox => !has_sb,
+                FsCmd.WriteSandbox(_) => m.sb_active,
+                FsCmd.DeleteSandbox(_) => m.sb_active,
+                FsCmd.LeaveSandbox => m.sb_active,
+                FsCmd.ResumeSandbox => m.sb_detached,
+                FsCmd.ResetSandbox => has_sb,
+                FsCmd.ExternalEditReal(_) => has_sb,
+                FsCmd.CommitSandbox(_) => has_sb,
+                FsCmd.DiscardSandbox => has_sb,
+                FsCmd.Undo => !has_sb && len(m.undo_stack) > 0,
+                FsCmd.Redo => !has_sb && len(m.redo_stack) > 0,
+            }
+        },
+        step_model: |m, cmd| {
+            return match cmd {
+                FsCmd.StartSandbox => FsModel {
+                    ..m,
+                    sb_active: true,
+                    sb_detached: false,
+                    sb_base: m.real_files,
+                    sb_files: m.real_files,
+                },
+                FsCmd.WriteSandbox(p) => FsModel {
+                    ..m,
+                    sb_files: Map.set(m.sb_files, p.0, p.1),
+                },
+                FsCmd.DeleteSandbox(p) => FsModel {
+                    ..m,
+                    sb_files: Map.remove(m.sb_files, p),
+                },
+                FsCmd.LeaveSandbox => FsModel {
+                    ..m,
+                    sb_active: false,
+                    sb_detached: true,
+                },
+                FsCmd.ResumeSandbox => FsModel {
+                    ..m,
+                    sb_active: true,
+                    sb_detached: false,
+                },
+                FsCmd.ResetSandbox => FsModel {
+                    ..m,
+                    sb_files: m.sb_base,
+                },
+                FsCmd.ExternalEditReal(p) => FsModel {
+                    ..m,
+                    real_files: Map.set(m.real_files, p.0, p.1),
+                },
+                FsCmd.CommitSandbox(force) => {
+                    if !force && _model_has_conflict(m) {
+                        m
+                    } else {
+                        let (next_real, changed) = _model_apply_sb_to_real(m)
+                        let next_undo = if changed {
+                            push(m.undo_stack, m.real_files)
+                        } else {
+                            m.undo_stack
+                        }
+                        let empty_redo: [Map<str, str>] = []
+                        let next_redo = if changed {
+                            empty_redo
+                        } else {
+                            m.redo_stack
+                        }
+                        FsModel {
+                            real_files: next_real,
+                            sb_active: false,
+                            sb_detached: false,
+                            sb_base: Map.new(),
+                            sb_files: Map.new(),
+                            undo_stack: next_undo,
+                            redo_stack: next_redo,
+                        }
+                    }
+                },
+                FsCmd.DiscardSandbox => FsModel {
+                    ..m,
+                    sb_active: false,
+                    sb_detached: false,
+                    sb_base: Map.new(),
+                    sb_files: Map.new(),
+                },
+                FsCmd.Undo => {
+                    let prev_real = m.undo_stack[len(m.undo_stack) - 1]
+                    FsModel {
+                        ..m,
+                        real_files: prev_real,
+                        undo_stack: Array.take(m.undo_stack, len(m.undo_stack) - 1),
+                        redo_stack: push(m.redo_stack, m.real_files),
+                    }
+                },
+                FsCmd.Redo => {
+                    let nxt_real = m.redo_stack[len(m.redo_stack) - 1]
+                    FsModel {
+                        ..m,
+                        real_files: nxt_real,
+                        undo_stack: push(m.undo_stack, m.real_files),
+                        redo_stack: Array.take(m.redo_stack, len(m.redo_stack) - 1),
+                    }
+                },
+            }
+        },
+        step_sut: |s, cmd| => {
+            return match cmd {
+                FsCmd.StartSandbox => {
+                    match sandbox.create_sandbox!(s.conn, s.data_dir, s.root_path, s.root_path, "/nonexistent_home", "exp", sb_cfg) {
+                        Result.Ok(sb) => FsSut {
+                            ..s,
+                            sb_handle: Option.Some(sb),
+                            sb_name: sb.name,
+                            last_commit_blocked: false,
+                        },
+                        Result.Err(e) => {
+                            Prop.panic("create_sandbox failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FsCmd.WriteSandbox(p) => {
+                    match s.sb_handle {
+                        Option.Some(sb) => {
+                            let full = sb.sandbox_path + "/" + p.0
+                            let slash = Str.find(p.0, "/")
+                            if slash > 0 {
+                                let _ = Fs.mkdir_all!(sb.sandbox_path + "/" + Str.substr(p.0, 0, slash))
+                            }
+                            let _ = Fs.write_file!(full, p.1)
+                        },
+                        Option.None => {},
+                    }
+                    s
+                },
+                FsCmd.DeleteSandbox(p) => {
+                    match s.sb_handle {
+                        Option.Some(sb) => {
+                            let full = sb.sandbox_path + "/" + p
+                            if Fs.exists!(full) {
+                                let _ = Fs.remove!(full)
+                            }
+                        },
+                        Option.None => {},
+                    }
+                    s
+                },
+                FsCmd.LeaveSandbox => {
+                    match s.sb_handle {
+                        Option.Some(sb) => {
+                            let _ = sandbox.leave_sandbox!(s.conn, sb)
+                        },
+                        Option.None => {},
+                    }
+                    FsSut {
+                        ..s,
+                        sb_handle: Option.None,
+                    }
+                },
+                FsCmd.ResumeSandbox => {
+                    match sandbox.resume_sandbox!(s.conn, s.sb_name) {
+                        Result.Ok(sb) => FsSut {
+                            ..s,
+                            sb_handle: Option.Some(sb),
+                        },
+                        Result.Err(e) => {
+                            Prop.panic("resume_sandbox failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FsCmd.ResetSandbox => {
+                    match sandbox.reset_sandbox!(s.conn, s.data_dir, s.sb_name, sb_cfg) {
+                        Result.Ok(_) => s,
+                        Result.Err(e) => {
+                            Prop.panic("reset_sandbox failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FsCmd.ExternalEditReal(p) => {
+                    let full = s.root_path + "/" + p.0
+                    let slash = Str.find(p.0, "/")
+                    if slash > 0 {
+                        let _ = Fs.mkdir_all!(s.root_path + "/" + Str.substr(p.0, 0, slash))
+                    }
+                    let _ = Fs.write_file!(full, p.1)
+                    s
+                },
+                FsCmd.CommitSandbox(force) => {
+                    match sandbox.commit_sandbox!(s.conn, s.data_dir, s.sb_name, force, false, sb_cfg) {
+                        Result.Ok(_) => FsSut {
+                            ..s,
+                            sb_handle: Option.None,
+                            sb_name: "",
+                            last_commit_blocked: false,
+                        },
+                        Result.Err(_) => FsSut {
+                            ..s,
+                            last_commit_blocked: true,
+                        },
+                    }
+                },
+                FsCmd.DiscardSandbox => {
+                    match sandbox.discard_sandbox!(s.conn, s.sb_name) {
+                        Result.Ok(_) => FsSut {
+                            ..s,
+                            sb_handle: Option.None,
+                            sb_name: "",
+                            last_commit_blocked: false,
+                        },
+                        Result.Err(e) => {
+                            Prop.panic("discard_sandbox failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FsCmd.Undo => {
+                    match sandbox.apply_undo!(s.conn, s.data_dir, s.root_path, 0, sb_cfg) {
+                        Result.Ok(_) => s,
+                        Result.Err(e) => {
+                            Prop.panic("apply_undo failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FsCmd.Redo => {
+                    match sandbox.apply_redo!(s.conn, s.data_dir, s.root_path) {
+                        Result.Ok(_) => s,
+                        Result.Err(e) => {
+                            Prop.panic("apply_redo failed: ${e}")
+                            s
+                        },
+                    }
+                },
+            }
+        },
+        check: |m, s, _cmd| => {
+            let actual_real = _read_real_tree!(s.root_path, sb_cfg)
+            if actual_real != m.real_files {
+                return Prop.Verdict.Fail("real tree mismatch: actual=${inspect(actual_real)} model=${inspect(m.real_files)}")
+            }
+            if m.sb_active || m.sb_detached {
+                match sandbox.find_live_sandbox!(s.conn, s.sb_name) {
+                    Option.None => return Prop.Verdict.Fail("expected live sandbox '${s.sb_name}'"),
+                    Option.Some(row) => {
+                        let actual_sb = _read_real_tree!(row.sandbox_path, sb_cfg)
+                        if actual_sb != m.sb_files {
+                            return Prop.Verdict.Fail("sandbox tree mismatch: actual=${inspect(actual_sb)} model=${inspect(m.sb_files)}")
+                        }
+                    },
+                }
+            }
+            return Prop.Verdict.Pass
+        },
+    }
+    let cfg = Prop.Config {
+        ..Prop.config_from_env!(),
+        cases: 30,
+        max_steps: 25,
+    }
+    Prop.model_test_io!("sandbox sessions + 3-way conflicts + undo/redo real-FS MBT", cfg, spec)
+}
+
+// ============================================================================
+// 4. Integration Tests: Symlinked Deps, .git Isolation, :try, Auto-Undo & Checkpoint
+// ============================================================================
+fn test_sandbox_symlinks_git_try_and_autoundo!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-sb-integ-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let repo = tmp + "/proj"
+    let data_dir = tmp + "/data"
+    let _ = Fs.mkdir_all!(repo + "/node_modules/pkg")
+    let _ = Fs.mkdir_all!(repo + "/.git")
+    let _ = Fs.write_file!(repo + "/node_modules/pkg/index.js", "module.exports = 1;\n")
+    let _ = Fs.write_file!(repo + "/.git/HEAD", "ref: refs/heads/main\n")
+    let _ = Fs.write_file!(repo + "/app.txt", "hello\n")
+    let conn = _must_open_mem_db!()
+    let _ = sandbox.ensure_tables!(conn)
+    let sb_cfg = config.default_sandbox_config()
+    // 1. Sandbox symlinks node_modules and copies .git while excluding .git from diff/commit
+    let sb = match sandbox.create_sandbox!(conn, data_dir, repo, repo, "/nonexistent_home", "deps-test", sb_cfg) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("create_sandbox failed: ${e}")
+            return
+        },
+    }
+    // Verify node_modules is a symlink in sandbox!
+    match Os.exec!("test", ["-L", sb.sandbox_path + "/node_modules"]) {
+        Result.Ok(o) => Test.assert_eq!(o.status, 0, "node_modules is symlinked in sandbox"),
+        Result.Err(e) => Test.fail!("test -L failed: ${e}"),
+    }
+    // Verify .git is a real copied dir (not symlink) and modifying .git in sandbox does NOT show in diff!
+    match Os.exec!("test", ["-d", sb.sandbox_path + "/.git"]) {
+        Result.Ok(o) => Test.assert_eq!(o.status, 0, ".git exists in sandbox"),
+        Result.Err(e) => Test.fail!("test -d .git failed: ${e}"),
+    }
+    let _ = Fs.write_file!(sb.sandbox_path + "/.git/EXTRA", "sandbox-only-git-state")
+    let _ = Fs.write_file!(sb.sandbox_path + "/app.txt", "updated\n")
+    match sandbox.sandbox_status!(conn, data_dir, sb.name, false, sb_cfg) {
+        Result.Ok(rep) => {
+            Test.assert_eq!(len(rep.diff.changes), 1, "only app.txt in diff (.git excluded)")
+            Test.assert_eq!(rep.diff.changes[0].rel_path, "app.txt", "changed path is app.txt")
+        },
+        Result.Err(e) => Test.fail!("sandbox_status failed: ${e}"),
+    }
+    match sandbox.commit_sandbox!(conn, data_dir, sb.name, false, false, sb_cfg) {
+        Result.Ok(c) => {
+            Test.assert_true!(c.undo_id > 0, "commit recorded undo_id")
+            Test.assert_eq!(Fs.read_file!(repo + "/app.txt"), Result.Ok("updated\n"), "real app.txt updated")
+            Test.assert_true!(!Fs.exists!(repo + "/.git/EXTRA"), "real .git untouched by commit")
+        },
+        Result.Err(e) => Test.fail!("commit_sandbox failed: ${e}"),
+    }
+    // 2. :try speculative execution does NOT touch real tree unless committed!
+    match sandbox.run_try!(conn, data_dir, repo, repo, "/nonexistent_home", "printf 'speculative\\n' > app.txt && printf 'new\\n' > extra.txt", sb_cfg) {
+        Result.Ok(tr) => {
+            Test.assert_eq!(tr.run_res.exit_code, 0, ":try exit 0")
+            Test.assert_eq!(tr.diff.added, 1, ":try added 1 file")
+            Test.assert_eq!(tr.diff.modified, 1, ":try modified 1 file")
+            // Real tree still completely untouched!
+            Test.assert_eq!(Fs.read_file!(repo + "/app.txt"), Result.Ok("updated\n"), "real tree untouched after :try")
+            Test.assert_true!(!Fs.exists!(repo + "/extra.txt"), "real extra.txt does not exist after :try")
+            let _ = sandbox.discard_sandbox!(conn, tr.sandbox.name)
+        },
+        Result.Err(e) => Test.fail!("run_try failed: ${e}"),
+    }
+    // 3. Auto-undo around a mutating `rm` command + `:undo` / `:redo`
+    let pu_opt = sandbox.begin_auto_undo!(data_dir, repo, repo, "rm app.txt", sb_cfg)
+    match pu_opt {
+        Option.None => Test.fail!("expected Some(PendingUndo) for rm app.txt"),
+        Option.Some(pu) => {
+            let _ = Fs.remove!(repo + "/app.txt")
+            Test.assert_true!(!Fs.exists!(repo + "/app.txt"), "app.txt deleted")
+            let uid_opt = sandbox.finish_auto_undo!(conn, data_dir, pu)
+            Test.assert_true!(uid_opt != Option.None, "auto-undo persisted")
+            match sandbox.apply_undo!(conn, data_dir, repo, 0, sb_cfg) {
+                Result.Ok(_) => Test.assert_eq!(Fs.read_file!(repo + "/app.txt"), Result.Ok("updated\n"), ":undo restored deleted app.txt"),
+                Result.Err(e) => Test.fail!("apply_undo failed: ${e}"),
+            }
+            match sandbox.apply_redo!(conn, data_dir, repo) {
+                Result.Ok(_) => Test.assert_true!(!Fs.exists!(repo + "/app.txt"), ":redo re-deleted app.txt"),
+                Result.Err(e) => Test.fail!("apply_redo failed: ${e}"),
+            }
+        },
+    }
+    // 4. Explicit :checkpoint restore
+    let _ = Fs.write_file!(repo + "/app.txt", "before-cp\n")
+    let cp_id = match sandbox.create_checkpoint!(conn, data_dir, repo, "safe-point", sb_cfg) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            Test.fail!("create_checkpoint failed: ${e}")
+            return
+        },
+    }
+    let _ = Fs.write_file!(repo + "/app.txt", "broken-after-cp\n")
+    let _ = Fs.write_file!(repo + "/junk.txt", "junk\n")
+    match sandbox.apply_undo!(conn, data_dir, repo, cp_id, sb_cfg) {
+        Result.Ok(_) => {
+            Test.assert_eq!(Fs.read_file!(repo + "/app.txt"), Result.Ok("before-cp\n"), "checkpoint restored app.txt")
+            Test.assert_true!(!Fs.exists!(repo + "/junk.txt"), "checkpoint removed post-checkpoint junk.txt")
+        },
+        Result.Err(e) => Test.fail!("checkpoint undo failed: ${e}"),
+    }
+}

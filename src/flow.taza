@@ -52,7 +52,25 @@ fn _run_step_cmd!(label: str, cmd: str, step_cwd: str, vars: Map<str, str>, pos_
     let dur = ansi.format_duration(r.duration_ms)
     if r.exit_code == 0 {
         Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✓", ok_s)} ${cmd} ${Term.styled("(${dur})", dim)}")
-        return Result.Ok(Str.trim(r.plain_out))
+        let trimmed = Str.trim(r.plain_out)
+        if trimmed != "" {
+            let lines = Str.split(trimmed, "\n")
+            let show_n = if len(lines) > 15 {
+                15
+            } else {
+                len(lines)
+            }
+            var i = 0
+            while i < show_n {
+                Io.println!("    ${Term.styled(lines[i], dim)}")
+                i += 1
+            }
+            if len(lines) > 15 {
+                Io.println!("    ${Term.styled("... (+${len(lines) - 15} more lines)", dim)}")
+            }
+        }
+        Io.flush!()
+        return Result.Ok(trimmed)
     }
     Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✗ exit ${r.exit_code}", err_s)} ${cmd} ${Term.styled("(${dur})", dim)}")
     let err_detail = Str.trim(r.plain_out)

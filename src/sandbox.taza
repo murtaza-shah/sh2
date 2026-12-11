@@ -1,0 +1,1016 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Fs
+import std.Io
+import std.Map
+import std.Os
+import std.Str
+import std.Term
+import std.Time
+import ansi
+import config
+import pipe
+import runner
+import sandbox_core
+
+pub table SandboxSession {
+    id: i64 primary_key autoincrement,
+    name: str,
+    root_path: str,
+    sandbox_path: str,
+    origin_cwd: str,
+    state_name: str,
+    lifecycle_json: str,
+    base_manifest_json: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+pub table UndoEntry {
+    id: i64 primary_key autoincrement,
+    root_path: str,
+    label: str,
+    kind: str,
+    diff_json: str,
+    is_undone: bool,
+    created_at: i64,
+}
+
+pub struct ActiveSandbox {
+    id: i64,
+    name: str,
+    root_path: str,
+    sandbox_path: str,
+    origin_cwd: str,
+}
+
+pub struct PendingUndo {
+    root_path: str,
+    label: str,
+    is_broad: bool,
+    target_rels: [str],
+    before_manifest: Map<str, sandbox_core.FileEntry>,
+    sb_cfg: config.SandboxConfig,
+}
+
+pub struct SandboxStatusReport {
+    session: SandboxSession,
+    diff: sandbox_core.TreeDiff,
+    conflicts: [sandbox_core.Conflict],
+}
+
+pub struct CommitOutcome {
+    diff: sandbox_core.TreeDiff,
+    undo_id: i64,
+}
+
+pub fn default_data_dir!() -> str {
+    let override_dir = Os.env!("SH2_DATA_DIR")
+    if override_dir != "" {
+        return override_dir
+    }
+    match Os.home_dir!() {
+        Option.Some(home) => {
+            let d = home + "/.local/share/sh2"
+            let _ = Fs.mkdir_all!(d)
+            return d
+        },
+        Option.None => {
+            let _ = Fs.mkdir_all!("/tmp/sh2_data")
+            return "/tmp/sh2_data"
+        },
+    }
+}
+
+pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS SandboxSession (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, root_path TEXT NOT NULL, sandbox_path TEXT NOT NULL, origin_cwd TEXT NOT NULL, state_name TEXT NOT NULL, lifecycle_json TEXT NOT NULL, base_manifest_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_sandbox_state ON SandboxSession(state_name, updated_at DESC)")?
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS UndoEntry (id INTEGER PRIMARY KEY AUTOINCREMENT, root_path TEXT NOT NULL, label TEXT NOT NULL, kind TEXT NOT NULL, diff_json TEXT NOT NULL, is_undone INTEGER NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_undo_root ON UndoEntry(root_path, is_undone, id DESC)")?
+    return Result.Ok(0)
+}
+
+fn _blobs_dir(data_dir: str) -> str {
+    return data_dir + "/blobs"
+}
+
+fn _sandboxes_dir(data_dir: str) -> str {
+    return data_dir + "/sandboxes"
+}
+
+fn _blob_path(data_dir: str, hash: str) -> str {
+    return _blobs_dir(data_dir) + "/" + hash
+}
+
+fn _parent_of(path: str) -> str {
+    var i = len(path) - 1
+    while i >= 0 {
+        if Str.byte_at(path, i) == 47 {
+            if i == 0 {
+                return "/"
+            }
+            return Str.substr(path, 0, i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+fn _store_blob_file!(data_dir: str, src_path: str, hash: str) -> Result<bool, str> {
+    let bdir = _blobs_dir(data_dir)
+    let _ = Fs.mkdir_all!(bdir)?
+    let dst = _blob_path(data_dir, hash)
+    if Fs.is_file!(dst) {
+        return Result.Ok(true)
+    }
+    let _ = Fs.copy!(src_path, dst)?
+    return Result.Ok(true)
+}
+
+fn _hash_file!(full_path: str, rel_path: str) -> Result<sandbox_core.FileEntry, str> {
+    let data = Fs.read_file!(full_path)?
+    let sz = match Fs.size!(full_path) {
+        Result.Ok(s) => s,
+        Result.Err(_) => len(data),
+    }
+    return Result.Ok(sandbox_core.FileEntry {
+        rel_path: rel_path,
+        size: sz,
+        hash: sandbox_core.content_hash(data),
+    })
+}
+
+fn _walk_manifest_rec!(root: str, rel_dir: str, include_git: bool, sb_cfg: config.SandboxConfig, max_files: i64, max_bytes: i64, store_blobs: bool, data_dir: str, out_in: Map<str, sandbox_core.FileEntry>, total_bytes_in: i64) -> Result<(Map<str, sandbox_core.FileEntry>, i64), str> {
+    let dir_path = if rel_dir == "" {
+        root
+    } else {
+        root + "/" + rel_dir
+    }
+    let entries = match Fs.read_dir!(dir_path) {
+        Result.Ok(es) => Array.sort_str(es),
+        Result.Err(_) => return Result.Ok((out_in, total_bytes_in)),
+    }
+    var out = out_in
+    var total_bytes = total_bytes_in
+    for name in entries {
+        let rel = if rel_dir == "" {
+            name
+        } else {
+            rel_dir + "/" + name
+        }
+        if sandbox_core.should_ignore_rel(rel, include_git, sb_cfg.symlink_dirs, sb_cfg.ignore) {
+            continue
+        }
+        let full = root + "/" + rel
+        if Fs.is_dir!(full) {
+            let (next_out, next_bytes) = _walk_manifest_rec!(root, rel, include_git, sb_cfg, max_files, max_bytes, store_blobs, data_dir, out, total_bytes)?
+            out = next_out
+            total_bytes = next_bytes
+        } else if Fs.is_file!(full) {
+            if len(out) >= max_files {
+                return Result.Err("workspace exceeds file limit (${max_files} files); add heavy directories to [sandbox].ignore or symlink_dirs in sh2.toml")
+            }
+            let sz = match Fs.size!(full) {
+                Result.Ok(s) => s,
+                Result.Err(_) => 0,
+            }
+            if max_bytes > 0 && total_bytes + sz > max_bytes {
+                return Result.Err("workspace exceeds size limit (${sb_cfg.max_mb} MB); add heavy directories to [sandbox].ignore or symlink_dirs in sh2.toml")
+            }
+            match _hash_file!(full, rel) {
+                Result.Ok(fe) => {
+                    if store_blobs {
+                        let _ = _store_blob_file!(data_dir, full, fe.hash)?
+                    }
+                    out = Map.set(out, rel, fe)
+                    total_bytes += sz
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
+    return Result.Ok((out, total_bytes))
+}
+
+// Scan a directory tree into a pure Manifest (optionally storing content-addressed blobs).
+pub fn scan_manifest!(root: str, include_git: bool, sb_cfg: config.SandboxConfig, store_blobs: bool, data_dir: str) -> Result<Map<str, sandbox_core.FileEntry>, str> {
+    let empty: Map<str, sandbox_core.FileEntry> = Map.new()
+    let max_bytes = if sb_cfg.max_mb > 0 {
+        sb_cfg.max_mb * 1024 * 1024
+    } else {
+        256 * 1024 * 1024
+    }
+    let (m, _bytes) = _walk_manifest_rec!(root, "", include_git, sb_cfg, 10000, max_bytes, store_blobs, data_dir, empty, 0)?
+    return Result.Ok(m)
+}
+
+fn _clone_tree_rec!(src_root: str, dst_root: str, rel_dir: str, sb_cfg: config.SandboxConfig, max_bytes: i64, copied_bytes_in: i64) -> Result<i64, str> {
+    let src_dir = if rel_dir == "" {
+        src_root
+    } else {
+        src_root + "/" + rel_dir
+    }
+    let dst_dir = if rel_dir == "" {
+        dst_root
+    } else {
+        dst_root + "/" + rel_dir
+    }
+    let _ = Fs.mkdir_all!(dst_dir)?
+    let entries = match Fs.read_dir!(src_dir) {
+        Result.Ok(es) => Array.sort_str(es),
+        Result.Err(e) => return Result.Err(e),
+    }
+    var copied = copied_bytes_in
+    for name in entries {
+        if name == ".DS_Store" || name == ".sh2" {
+            continue
+        }
+        let rel = if rel_dir == "" {
+            name
+        } else {
+            rel_dir + "/" + name
+        }
+        let src_full = src_root + "/" + rel
+        let dst_full = dst_root + "/" + rel
+        // Symlink heavy dependency directories into the sandbox so cloning is instant and tools still resolve deps.
+        if Fs.is_dir!(src_full) && sandbox_core.should_symlink_dir(name, sb_cfg.symlink_dirs) {
+            let _ = Os.exec!("ln", ["-s", src_full, dst_full])
+            continue
+        }
+        // Copy .git via cp -a so git status/diff/log work inside the sandbox without affecting real .git.
+        if rel == ".git" && Fs.is_dir!(src_full) {
+            let _ = Os.exec!("cp", ["-a", src_full, dst_full])
+            continue
+        }
+        if sandbox_core.should_ignore_rel(rel, false, sb_cfg.symlink_dirs, sb_cfg.ignore) {
+            continue
+        }
+        if Fs.is_dir!(src_full) {
+            copied = _clone_tree_rec!(src_root, dst_root, rel, sb_cfg, max_bytes, copied)?
+        } else if Fs.is_file!(src_full) {
+            let sz = match Fs.size!(src_full) {
+                Result.Ok(s) => s,
+                Result.Err(_) => 0,
+            }
+            if max_bytes > 0 && copied + sz > max_bytes {
+                return Result.Err("sandbox clone exceeds ${sb_cfg.max_mb} MB limit (add heavy dirs to [sandbox].symlink_dirs or ignore)")
+            }
+            let _ = Fs.copy!(src_full, dst_full)?
+            copied += sz
+        }
+    }
+    return Result.Ok(copied)
+}
+
+fn _lifecycle_state_label(st: sandbox_core.SandboxLifecycleState) -> str {
+    return match st {
+        sandbox_core.SandboxLifecycleState.Active => "Active",
+        sandbox_core.SandboxLifecycleState.Detached => "Detached",
+        sandbox_core.SandboxLifecycleState.Committed(_) => "Committed",
+        sandbox_core.SandboxLifecycleState.Discarded => "Discarded",
+    }
+}
+
+fn _update_session_lifecycle!(conn: Db.Db, id: i64, m: sandbox_core.SandboxLifecycle) -> void {
+    let sname = _lifecycle_state_label(m.state)
+    let ljson = sandbox_core.SandboxLifecycle.save(m)
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE SandboxSession SET state_name = $sname, lifecycle_json = $ljson, updated_at = $now WHERE id = $id }
+}
+
+// Find a live (Active or Detached) sandbox by numeric id or name.
+pub fn find_live_sandbox!(conn: Db.Db, name_or_id: str) -> Option<SandboxSession> {
+    let _ = ensure_tables!(conn)
+    let st_active = "Active"
+    let st_detached = "Detached"
+    match Conv.parse_i64(name_or_id) {
+        Result.Ok(sid) => {
+            let rows = sql(conn) { SELECT * FROM SandboxSession WHERE id = $sid AND(state_name = $st_active OR state_name = $st_detached) LIMIT 1 }
+            if len(rows) > 0 {
+                return Option.Some(rows[0])
+            }
+        },
+        Result.Err(_) => {},
+    }
+    let clean = sandbox_core.sanitize_sandbox_name(name_or_id)
+    let rows = sql(conn) { SELECT * FROM SandboxSession WHERE(name = $name_or_id OR name = $clean) AND(state_name = $st_active OR state_name = $st_detached) ORDER BY id DESC LIMIT 1 }
+    if len(rows) > 0 {
+        return Option.Some(rows[0])
+    }
+    return Option.None
+}
+
+pub fn list_live_sandboxes!(conn: Db.Db) -> [SandboxSession] {
+    let _ = ensure_tables!(conn)
+    let st_active = "Active"
+    let st_detached = "Detached"
+    return sql(conn) { SELECT * FROM SandboxSession WHERE state_name = $st_active OR state_name = $st_detached ORDER BY id DESC LIMIT 50 }
+}
+
+// Create a new sandbox session from root_path, persist baseline manifest + blobs, and return the ActiveSandbox handle.
+pub fn create_sandbox!(conn: Db.Db, data_dir: str, root_path: str, origin_cwd: str, home: str, raw_name: str, sb_cfg: config.SandboxConfig) -> Result<ActiveSandbox, str> {
+    let _ = sandbox_core.validate_sandbox_root(root_path, home)?
+    let _ = ensure_tables!(conn)?
+    let name = if Str.trim(raw_name) != "" {
+        sandbox_core.sanitize_sandbox_name(raw_name)
+    } else {
+        "sb-${Time.now_ms!() % 100000}"
+    }
+    match find_live_sandbox!(conn, name) {
+        Option.Some(_) => return Result.Err("sandbox '${name}' already exists (use ':sandbox resume ${name}' or choose another name)"),
+        Option.None => {},
+    }
+    let sb_base = _sandboxes_dir(data_dir)
+    let _ = Fs.mkdir_all!(sb_base)?
+    let now = Time.now_ms!()
+    let sb_path = "${sb_base}/${name}-${now}"
+    let max_bytes = if sb_cfg.max_mb > 0 {
+        sb_cfg.max_mb * 1024 * 1024
+    } else {
+        256 * 1024 * 1024
+    }
+    // Scan baseline manifest & cache all baseline blobs first
+    let base_manifest = scan_manifest!(root_path, false, sb_cfg, true, data_dir)?
+    let clone_res = _clone_tree_rec!(root_path, sb_path, "", sb_cfg, max_bytes, 0)
+    match clone_res {
+        Result.Err(e) => {
+            let _ = Fs.remove_all!(sb_path)
+            return Result.Err(e)
+        },
+        Result.Ok(_) => {},
+    }
+    let ctx = sandbox_core.SandboxLifecycleCtx {
+        name: name,
+        root_path: root_path,
+        sandbox_path: sb_path,
+        resets: 0,
+    }
+    let m0 = sandbox_core.SandboxLifecycle.new(ctx)
+    let ljson = sandbox_core.SandboxLifecycle.save(m0)
+    let base_json = to_json(base_manifest)
+    let sname = "Active"
+    let _ = sql(conn) { INSERT INTO SandboxSession(name, root_path, sandbox_path, origin_cwd, state_name, lifecycle_json, base_manifest_json, created_at, updated_at) VALUES($name, $root_path, $sb_path, $origin_cwd, $sname, $ljson, $base_json, $now, $now) }
+    let rows = sql(conn) { SELECT * FROM SandboxSession ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        let _ = Fs.remove_all!(sb_path)
+        return Result.Err("failed to persist sandbox session")
+    }
+    return Result.Ok(ActiveSandbox {
+        id: rows[0].id,
+        name: name,
+        root_path: root_path,
+        sandbox_path: sb_path,
+        origin_cwd: origin_cwd,
+    })
+}
+
+// Detach from an active sandbox without discarding it (can be resumed later).
+pub fn leave_sandbox!(conn: Db.Db, sb: ActiveSandbox) -> Result<bool, str> {
+    let _ = ensure_tables!(conn)?
+    let sid = sb.id
+    let rows = sql(conn) { SELECT * FROM SandboxSession WHERE id = $sid LIMIT 1 }
+    if len(rows) == 0 {
+        return Result.Err("sandbox #${sid} not found")
+    }
+    let m0 = sandbox_core.SandboxLifecycle.load(rows[0].lifecycle_json)?
+    match m0 |> sandbox_core.SandboxLifecycle.send(sandbox_core.SandboxLifecycleEvent.Leave) {
+        Result.Ok(m1) => {
+            _update_session_lifecycle!(conn, sid, m1)
+            return Result.Ok(true)
+        },
+        Result.Err(_) => return Result.Ok(true),
+    }
+}
+
+// Resume a detached (or already active) sandbox session.
+pub fn resume_sandbox!(conn: Db.Db, name_or_id: str) -> Result<ActiveSandbox, str> {
+    let row = match find_live_sandbox!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("sandbox '${name_or_id}' not found (try ':sandbox list')"),
+    }
+    if !Fs.is_dir!(row.sandbox_path) {
+        return Result.Err("sandbox directory missing on disk: ${row.sandbox_path}")
+    }
+    let m0 = sandbox_core.SandboxLifecycle.load(row.lifecycle_json)?
+    if row.state_name == "Detached" {
+        match m0 |> sandbox_core.SandboxLifecycle.send(sandbox_core.SandboxLifecycleEvent.Resume) {
+            Result.Ok(m1) => _update_session_lifecycle!(conn, row.id, m1),
+            Result.Err(_) => return Result.Err("cannot resume sandbox '${row.name}' from state '${row.state_name}'"),
+        }
+    }
+    return Result.Ok(ActiveSandbox {
+        id: row.id,
+        name: row.name,
+        root_path: row.root_path,
+        sandbox_path: row.sandbox_path,
+        origin_cwd: row.origin_cwd,
+    })
+}
+
+// Compute current diff & 3-way conflicts for a sandbox session.
+pub fn sandbox_status!(conn: Db.Db, data_dir: str, name_or_id: str, include_git: bool, sb_cfg: config.SandboxConfig) -> Result<SandboxStatusReport, str> {
+    let row = match find_live_sandbox!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("sandbox '${name_or_id}' not found"),
+    }
+    let base: Map<str, sandbox_core.FileEntry> = from_json<Map<str, sandbox_core.FileEntry>>(row.base_manifest_json)?
+    let sb_cur = scan_manifest!(row.sandbox_path, include_git, sb_cfg, false, data_dir)?
+    let real_cur = scan_manifest!(row.root_path, include_git, sb_cfg, false, data_dir)?
+    let diff = sandbox_core.diff_manifests(base, sb_cur)
+    let conflicts = sandbox_core.detect_conflicts(base, sb_cur, real_cur)
+    return Result.Ok(SandboxStatusReport {
+        session: row,
+        diff: diff,
+        conflicts: conflicts,
+    })
+}
+
+fn _apply_diff_from_blobs!(target_root: str, diff: sandbox_core.TreeDiff, data_dir: str) -> Result<bool, str> {
+    for ch in diff.changes {
+        if !sandbox_core.is_safe_rel_path(ch.rel_path) {
+            return Result.Err("refusing unsafe relative path '${ch.rel_path}'")
+        }
+        let dst = target_root + "/" + ch.rel_path
+        match ch.kind {
+            sandbox_core.ChangeKind.Added => {
+                match ch.new_entry {
+                    Option.Some(ne) => {
+                        let parent = _parent_of(dst)
+                        if parent != "" {
+                            let _ = Fs.mkdir_all!(parent)?
+                        }
+                        let src_blob = _blob_path(data_dir, ne.hash)
+                        let _ = Fs.copy!(src_blob, dst)?
+                    },
+                    Option.None => {},
+                }
+            },
+            sandbox_core.ChangeKind.Modified => {
+                match ch.new_entry {
+                    Option.Some(ne) => {
+                        let parent = _parent_of(dst)
+                        if parent != "" {
+                            let _ = Fs.mkdir_all!(parent)?
+                        }
+                        let src_blob = _blob_path(data_dir, ne.hash)
+                        let _ = Fs.copy!(src_blob, dst)?
+                    },
+                    Option.None => {},
+                }
+            },
+            sandbox_core.ChangeKind.Deleted => {
+                if Fs.exists!(dst) {
+                    let _ = Fs.remove!(dst)?
+                }
+            },
+        }
+    }
+    return Result.Ok(true)
+}
+
+fn _record_undo_entry!(conn: Db.Db, root_path: str, label: str, kind: str, diff: sandbox_core.TreeDiff) -> Result<i64, str> {
+    let _ = ensure_tables!(conn)?
+    // Clear stale redo entries for this root when a new forward mutation is recorded.
+    let _ = sql(conn) { DELETE FROM UndoEntry WHERE root_path = $root_path AND is_undone = 1 }
+    let djson = to_json(diff)
+    let now = Time.now_ms!()
+    let undone = false
+    let _ = sql(conn) { INSERT INTO UndoEntry(root_path, label, kind, diff_json, is_undone, created_at) VALUES($root_path, $label, $kind, $djson, $undone, $now) }
+    let rows = sql(conn) { SELECT * FROM UndoEntry ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return Result.Err("failed to persist undo entry")
+    }
+    // Keep at most 50 entries per root to bound SQLite growth.
+    let all_rows = sql(conn) { SELECT * FROM UndoEntry WHERE root_path = $root_path ORDER BY id DESC LIMIT 100 }
+    if len(all_rows) > 50 {
+        let cutoff_id = all_rows[49].id
+        let _ = sql(conn) { DELETE FROM UndoEntry WHERE root_path = $root_path AND id < $cutoff_id }
+    }
+    return Result.Ok(rows[0].id)
+}
+
+// Reset a sandbox back to its baseline manifest (restoring from content-addressed blobs).
+pub fn reset_sandbox!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.SandboxConfig) -> Result<sandbox_core.TreeDiff, str> {
+    let row = match find_live_sandbox!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("sandbox '${name_or_id}' not found"),
+    }
+    let base: Map<str, sandbox_core.FileEntry> = from_json<Map<str, sandbox_core.FileEntry>>(row.base_manifest_json)?
+    let sb_cur = scan_manifest!(row.sandbox_path, false, sb_cfg, false, data_dir)?
+    let cur_diff = sandbox_core.diff_manifests(base, sb_cur)
+    let inv = sandbox_core.invert_diff(cur_diff)
+    let _ = _apply_diff_from_blobs!(row.sandbox_path, inv, data_dir)?
+    let m0 = sandbox_core.SandboxLifecycle.load(row.lifecycle_json)?
+    match m0 |> sandbox_core.SandboxLifecycle.send(sandbox_core.SandboxLifecycleEvent.Reset) {
+        Result.Ok(m1) => _update_session_lifecycle!(conn, row.id, m1),
+        Result.Err(_) => {},
+    }
+    return Result.Ok(cur_diff)
+}
+
+// Commit a sandbox's changes to the real working tree (with 3-way conflict check and automatic :undo snapshot).
+pub fn commit_sandbox!(conn: Db.Db, data_dir: str, name_or_id: str, force: bool, include_git: bool, sb_cfg: config.SandboxConfig) -> Result<CommitOutcome, str> {
+    let row = match find_live_sandbox!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("sandbox '${name_or_id}' not found"),
+    }
+    let base: Map<str, sandbox_core.FileEntry> = from_json<Map<str, sandbox_core.FileEntry>>(row.base_manifest_json)?
+    let sb_cur = scan_manifest!(row.sandbox_path, include_git, sb_cfg, true, data_dir)?
+    let real_cur = scan_manifest!(row.root_path, include_git, sb_cfg, true, data_dir)?
+    let conflicts = sandbox_core.detect_conflicts(base, sb_cur, real_cur)
+    if len(conflicts) > 0 && !force {
+        var msgs: [str] = []
+        for c in conflicts {
+            msgs = push(msgs, "${c.rel_path} (${sandbox_core.conflict_label(c.kind)})")
+        }
+        return Result.Err("conflict(s) detected on real tree: ${Str.join(msgs, "; ")} — use ':sandbox commit --force' to overwrite")
+    }
+    let sb_diff = sandbox_core.diff_manifests(base, sb_cur)
+    // Build exact real_before -> real_after diff for the :undo record so :undo restores exact pre-commit real state!
+    var undo_changes: [sandbox_core.FileChange] = []
+    var u_add = 0
+    var u_mod = 0
+    var u_del = 0
+    for ch in sb_diff.changes {
+        let p = ch.rel_path
+        let real_before = Map.get(real_cur, p)
+        match ch.kind {
+            sandbox_core.ChangeKind.Added => {
+                match real_before {
+                    Option.None => {
+                        undo_changes = push(undo_changes, sandbox_core.FileChange {
+                            rel_path: p,
+                            kind: sandbox_core.ChangeKind.Added,
+                            old_entry: Option.None,
+                            new_entry: ch.new_entry,
+                        })
+                        u_add += 1
+                    },
+                    Option.Some(rb) => {
+                        undo_changes = push(undo_changes, sandbox_core.FileChange {
+                            rel_path: p,
+                            kind: sandbox_core.ChangeKind.Modified,
+                            old_entry: Option.Some(rb),
+                            new_entry: ch.new_entry,
+                        })
+                        u_mod += 1
+                    },
+                }
+            },
+            sandbox_core.ChangeKind.Modified => {
+                match real_before {
+                    Option.None => {
+                        undo_changes = push(undo_changes, sandbox_core.FileChange {
+                            rel_path: p,
+                            kind: sandbox_core.ChangeKind.Added,
+                            old_entry: Option.None,
+                            new_entry: ch.new_entry,
+                        })
+                        u_add += 1
+                    },
+                    Option.Some(rb) => {
+                        undo_changes = push(undo_changes, sandbox_core.FileChange {
+                            rel_path: p,
+                            kind: sandbox_core.ChangeKind.Modified,
+                            old_entry: Option.Some(rb),
+                            new_entry: ch.new_entry,
+                        })
+                        u_mod += 1
+                    },
+                }
+            },
+            sandbox_core.ChangeKind.Deleted => {
+                match real_before {
+                    Option.Some(rb) => {
+                        undo_changes = push(undo_changes, sandbox_core.FileChange {
+                            rel_path: p,
+                            kind: sandbox_core.ChangeKind.Deleted,
+                            old_entry: Option.Some(rb),
+                            new_entry: Option.None,
+                        })
+                        u_del += 1
+                    },
+                    Option.None => {},
+                }
+            },
+        }
+    }
+    let real_diff = sandbox_core.TreeDiff {
+        changes: undo_changes,
+        added: u_add,
+        modified: u_mod,
+        deleted: u_del,
+    }
+    let _ = _apply_diff_from_blobs!(row.root_path, real_diff, data_dir)?
+    let undo_id = if len(real_diff.changes) > 0 {
+        _record_undo_entry!(conn, row.root_path, ":sandbox commit ${row.name}", "sandbox_commit", real_diff)?
+    } else {
+        0
+    }
+    let m0 = sandbox_core.SandboxLifecycle.load(row.lifecycle_json)?
+    match m0 |> sandbox_core.SandboxLifecycle.send(sandbox_core.SandboxLifecycleEvent.Commit(undo_id)) {
+        Result.Ok(m1) => _update_session_lifecycle!(conn, row.id, m1),
+        Result.Err(_) => {},
+    }
+    let _ = Fs.remove_all!(row.sandbox_path)
+    return Result.Ok(CommitOutcome {
+        diff: real_diff,
+        undo_id: undo_id,
+    })
+}
+
+// Discard a sandbox completely without touching the real working tree.
+pub fn discard_sandbox!(conn: Db.Db, name_or_id: str) -> Result<SandboxSession, str> {
+    let row = match find_live_sandbox!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("sandbox '${name_or_id}' not found"),
+    }
+    let m0 = sandbox_core.SandboxLifecycle.load(row.lifecycle_json)?
+    match m0 |> sandbox_core.SandboxLifecycle.send(sandbox_core.SandboxLifecycleEvent.Discard) {
+        Result.Ok(m1) => _update_session_lifecycle!(conn, row.id, m1),
+        Result.Err(_) => {},
+    }
+    let _ = Fs.remove_all!(row.sandbox_path)
+    return Result.Ok(row)
+}
+
+fn _has_nul_byte(s: str) -> bool {
+    let lim = if len(s) > 4096 {
+        4096
+    } else {
+        len(s)
+    }
+    for i in lim {
+        if Str.byte_at(s, i) == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Render a human-readable colored diff for a sandbox's TreeDiff against its stored baseline blobs.
+pub fn render_sandbox_diff!(data_dir: str, sandbox_path: str, diff: sandbox_core.TreeDiff, filter_path: str) -> str {
+    if len(diff.changes) == 0 {
+        return "(no changes in sandbox)"
+    }
+    let add_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let mod_s = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+    let del_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let grn = Term.style() |> Term.fg(Term.Color.Green)
+    let red = Term.style() |> Term.fg(Term.Color.Red)
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    var lines: [str] = []
+    for ch in diff.changes {
+        if filter_path != "" && ch.rel_path != filter_path && !Str.starts_with(ch.rel_path, filter_path) {
+            continue
+        }
+        match ch.kind {
+            sandbox_core.ChangeKind.Added => {
+                lines = push(lines, Term.styled("+++ ${ch.rel_path} (added)", add_s))
+                match Fs.read_file!(sandbox_path + "/" + ch.rel_path) {
+                    Result.Ok(txt) => {
+                        if _has_nul_byte(txt) {
+                            lines = push(lines, Term.styled("  (binary file, ${len(txt)} bytes)", dim))
+                        } else {
+                            let ls = pipe.to_lines(txt)
+                            let lim = if len(ls) > 40 {
+                                40
+                            } else {
+                                len(ls)
+                            }
+                            var i = 0
+                            while i < lim {
+                                lines = push(lines, Term.styled("+ " + ls[i], grn))
+                                i += 1
+                            }
+                            if len(ls) > 40 {
+                                lines = push(lines, Term.styled("  ... (+${len(ls) - 40} more lines)", dim))
+                            }
+                        }
+                    },
+                    Result.Err(_) => {},
+                }
+            },
+            sandbox_core.ChangeKind.Deleted => {
+                lines = push(lines, Term.styled("--- ${ch.rel_path} (deleted)", del_s))
+                match ch.old_entry {
+                    Option.Some(oe) => {
+                        match Fs.read_file!(_blob_path(data_dir, oe.hash)) {
+                            Result.Ok(txt) => {
+                                if _has_nul_byte(txt) {
+                                    lines = push(lines, Term.styled("  (binary file, ${oe.size} bytes)", dim))
+                                } else {
+                                    let ls = pipe.to_lines(txt)
+                                    let lim = if len(ls) > 40 {
+                                        40
+                                    } else {
+                                        len(ls)
+                                    }
+                                    var i = 0
+                                    while i < lim {
+                                        lines = push(lines, Term.styled("- " + ls[i], red))
+                                        i += 1
+                                    }
+                                    if len(ls) > 40 {
+                                        lines = push(lines, Term.styled("  ... (+${len(ls) - 40} more lines)", dim))
+                                    }
+                                }
+                            },
+                            Result.Err(_) => {},
+                        }
+                    },
+                    Option.None => {},
+                }
+            },
+            sandbox_core.ChangeKind.Modified => {
+                lines = push(lines, Term.styled("~~~ ${ch.rel_path} (modified)", mod_s))
+                let old_txt = match ch.old_entry {
+                    Option.Some(oe) => match Fs.read_file!(_blob_path(data_dir, oe.hash)) {
+                        Result.Ok(t) => t,
+                        Result.Err(_) => "",
+                    },
+                    Option.None => "",
+                }
+                let new_txt = match Fs.read_file!(sandbox_path + "/" + ch.rel_path) {
+                    Result.Ok(t) => t,
+                    Result.Err(_) => "",
+                }
+                if _has_nul_byte(old_txt) || _has_nul_byte(new_txt) {
+                    lines = push(lines, Term.styled("  (binary file changed: ${len(old_txt)} -> ${len(new_txt)} bytes)", dim))
+                } else {
+                    let d = pipe.diff_lines(old_txt, new_txt)
+                    let dls = pipe.to_lines(d)
+                    let lim = if len(dls) > 60 {
+                        60
+                    } else {
+                        len(dls)
+                    }
+                    var i = 0
+                    while i < lim {
+                        let dl = dls[i]
+                        if Str.starts_with(dl, "+ ") {
+                            lines = push(lines, Term.styled(dl, grn))
+                        } else if Str.starts_with(dl, "- ") {
+                            lines = push(lines, Term.styled(dl, red))
+                        } else {
+                            lines = push(lines, dl)
+                        }
+                        i += 1
+                    }
+                    if len(dls) > 60 {
+                        lines = push(lines, Term.styled("  ... (+${len(dls) - 60} more diff lines)", dim))
+                    }
+                }
+            },
+        }
+    }
+    if len(lines) == 0 {
+        return "(no matching changes)"
+    }
+    return Str.join(lines, "\n")
+}
+
+// ============================================================================
+// :undo / :redo / :checkpoint / auto-undo around mutating commands
+// ============================================================================
+fn _resolve_rel_to_root(root_path: str, cwd: str, raw_target: str) -> Option<str> {
+    var full = raw_target
+    if !Str.starts_with(full, "/") {
+        full = cwd + "/" + raw_target
+    }
+    let prefix = root_path + "/"
+    if !Str.starts_with(full, prefix) {
+        return Option.None
+    }
+    let rel = Str.substr(full, len(prefix), len(full) - len(prefix))
+    if !sandbox_core.is_safe_rel_path(rel) {
+        return Option.None
+    }
+    return Option.Some(rel)
+}
+
+fn _snapshot_paths!(root_path: str, rels: [str], data_dir: str) -> Map<str, sandbox_core.FileEntry> {
+    var m: Map<str, sandbox_core.FileEntry> = Map.new()
+    for rel in rels {
+        if !sandbox_core.is_safe_rel_path(rel) {
+            continue
+        }
+        let full = root_path + "/" + rel
+        if Fs.is_file!(full) {
+            match _hash_file!(full, rel) {
+                Result.Ok(fe) => {
+                    let _ = _store_blob_file!(data_dir, full, fe.hash)
+                    m = Map.set(m, rel, fe)
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
+    return m
+}
+
+// Capture a fast pre-command snapshot before running a mutating command on the real tree.
+pub fn begin_auto_undo!(data_dir: str, root_path: str, cwd: str, cmd: str, sb_cfg: config.SandboxConfig) -> Option<PendingUndo> {
+    if !sb_cfg.auto_undo || root_path == "" {
+        return Option.None
+    }
+    if sandbox_core.is_broad_mutating_cmd(cmd) {
+        let small_cfg = config.SandboxConfig {
+            ..sb_cfg,
+            max_mb: if sb_cfg.max_mb > 32 {
+                32
+            } else {
+                sb_cfg.max_mb
+            },
+        }
+        return match scan_manifest!(root_path, false, small_cfg, true, data_dir) {
+            Result.Ok(m) => Option.Some(PendingUndo {
+                root_path: root_path,
+                label: cmd,
+                is_broad: true,
+                target_rels: [],
+                before_manifest: m,
+                sb_cfg: small_cfg,
+            }),
+            Result.Err(_) => Option.None,
+        }
+    }
+    if !ansi.is_mutating_cmd(cmd) {
+        return Option.None
+    }
+    let raw_targets = sandbox_core.extract_target_paths(cmd)
+    if len(raw_targets) == 0 {
+        return Option.None
+    }
+    var rels: [str] = []
+    for t in raw_targets {
+        match _resolve_rel_to_root(root_path, cwd, t) {
+            Option.Some(r) => {
+                rels = push(rels, r)
+            },
+            Option.None => {},
+        }
+    }
+    if len(rels) == 0 {
+        return Option.None
+    }
+    let before = _snapshot_paths!(root_path, rels, data_dir)
+    return Option.Some(PendingUndo {
+        root_path: root_path,
+        label: cmd,
+        is_broad: false,
+        target_rels: rels,
+        before_manifest: before,
+        sb_cfg: sb_cfg,
+    })
+}
+
+// Finalize an auto-undo snapshot after command execution; only persists if files actually changed.
+pub fn finish_auto_undo!(conn: Db.Db, data_dir: str, pending: PendingUndo) -> Option<i64> {
+    let after = if pending.is_broad {
+        match scan_manifest!(pending.root_path, false, pending.sb_cfg, true, data_dir) {
+            Result.Ok(m) => m,
+            Result.Err(_) => return Option.None,
+        }
+    } else {
+        _snapshot_paths!(pending.root_path, pending.target_rels, data_dir)
+    }
+    let diff = sandbox_core.diff_manifests(pending.before_manifest, after)
+    if len(diff.changes) == 0 {
+        return Option.None
+    }
+    return match _record_undo_entry!(conn, pending.root_path, pending.label, "auto", diff) {
+        Result.Ok(uid) => Option.Some(uid),
+        Result.Err(_) => Option.None,
+    }
+}
+
+// Create an explicit checkpoint snapshot of root_path (stored as a SandboxSession in Detached state? No — stored as an UndoEntry checkpoint so :undo can restore back to it!).
+// Specifically, we store the full baseline manifest in UndoEntry with kind="checkpoint" so `:undo` diffs current tree back to the checkpoint!
+pub fn create_checkpoint!(conn: Db.Db, data_dir: str, root_path: str, label: str, sb_cfg: config.SandboxConfig) -> Result<i64, str> {
+    let _ = ensure_tables!(conn)?
+    let cur = scan_manifest!(root_path, false, sb_cfg, true, data_dir)?
+    let lbl = if Str.trim(label) != "" {
+        Str.trim(label)
+    } else {
+        "checkpoint"
+    }
+    // Store full manifest as a TreeDiff where every file is Recorded as Modified(cur -> cur) inside diff_json?
+    // Even cleaner: store the checkpoint manifest JSON directly in diff_json with kind = "checkpoint"!
+    let mjson = to_json(cur)
+    let now = Time.now_ms!()
+    let undone = false
+    let kind_cp = "checkpoint"
+    let _ = sql(conn) { DELETE FROM UndoEntry WHERE root_path = $root_path AND is_undone = 1 }
+    let _ = sql(conn) { INSERT INTO UndoEntry(root_path, label, kind, diff_json, is_undone, created_at) VALUES($root_path, $lbl, $kind_cp, $mjson, $undone, $now) }
+    let rows = sql(conn) { SELECT * FROM UndoEntry ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return Result.Err("failed to persist checkpoint")
+    }
+    return Result.Ok(rows[0].id)
+}
+
+pub fn list_undos!(conn: Db.Db, root_path: str, limit: i64) -> [UndoEntry] {
+    let _ = ensure_tables!(conn)
+    if root_path == "" {
+        return sql(conn) { SELECT * FROM UndoEntry ORDER BY id DESC LIMIT $limit }
+    }
+    return sql(conn) { SELECT * FROM UndoEntry WHERE root_path = $root_path ORDER BY id DESC LIMIT $limit }
+}
+
+// Undo the most recent (or specified id) UndoEntry for root_path, pushing it onto the :redo stack.
+pub fn apply_undo!(conn: Db.Db, data_dir: str, root_path: str, target_id: i64, sb_cfg: config.SandboxConfig) -> Result<(UndoEntry, sandbox_core.TreeDiff), str> {
+    let _ = ensure_tables!(conn)?
+    let rows = if target_id > 0 {
+        sql(conn) { SELECT * FROM UndoEntry WHERE id = $target_id AND is_undone = 0 LIMIT 1 }
+    } else {
+        sql(conn) { SELECT * FROM UndoEntry WHERE root_path = $root_path AND is_undone = 0 ORDER BY id DESC LIMIT 1 }
+    }
+    if len(rows) == 0 {
+        return Result.Err("nothing to undo")
+    }
+    let entry = rows[0]
+    let eid = entry.id
+    if entry.kind == "checkpoint" {
+        let snap: Map<str, sandbox_core.FileEntry> = from_json<Map<str, sandbox_core.FileEntry>>(entry.diff_json)?
+        let cur = scan_manifest!(entry.root_path, false, sb_cfg, true, data_dir)?
+        let restore_diff = sandbox_core.diff_manifests(cur, snap)
+        let _ = _apply_diff_from_blobs!(entry.root_path, restore_diff, data_dir)?
+        // Store the forward diff (snap -> cur) so :redo can jump back forward!
+        let fwd_json = to_json(sandbox_core.invert_diff(restore_diff))
+        let kind_cpr = "checkpoint_restored"
+        let _ = sql(conn) { UPDATE UndoEntry SET kind = $kind_cpr, diff_json = $fwd_json, is_undone = 1 WHERE id = $eid }
+        return Result.Ok((entry, restore_diff))
+    }
+    let diff: sandbox_core.TreeDiff = from_json<sandbox_core.TreeDiff>(entry.diff_json)?
+    let inv = sandbox_core.invert_diff(diff)
+    let _ = _apply_diff_from_blobs!(entry.root_path, inv, data_dir)?
+    let _ = sql(conn) { UPDATE UndoEntry SET is_undone = 1 WHERE id = $eid }
+    return Result.Ok((entry, inv))
+}
+
+// Redo the most recently undone entry for root_path.
+pub fn apply_redo!(conn: Db.Db, data_dir: str, root_path: str) -> Result<(UndoEntry, sandbox_core.TreeDiff), str> {
+    let _ = ensure_tables!(conn)?
+    let rows = sql(conn) { SELECT * FROM UndoEntry WHERE root_path = $root_path AND is_undone = 1 ORDER BY id ASC LIMIT 1 }
+    if len(rows) == 0 {
+        return Result.Err("nothing to redo")
+    }
+    let entry = rows[0]
+    let eid = entry.id
+    let diff: sandbox_core.TreeDiff = from_json<sandbox_core.TreeDiff>(entry.diff_json)?
+    let _ = _apply_diff_from_blobs!(entry.root_path, diff, data_dir)?
+    let _ = sql(conn) { UPDATE UndoEntry SET is_undone = 0 WHERE id = $eid }
+    return Result.Ok((entry, diff))
+}
+
+// ============================================================================
+// :try <cmd> — Speculative sandbox execution
+// ============================================================================
+pub struct TryOutcome {
+    sandbox: ActiveSandbox,
+    run_res: runner.RunResult,
+    diff: sandbox_core.TreeDiff,
+    diff_rendered: str,
+}
+
+// Execute cmd speculatively inside an ephemeral sandbox without touching the real working tree.
+pub fn run_try!(conn: Db.Db, data_dir: str, root_path: str, origin_cwd: str, home: str, cmd: str, sb_cfg: config.SandboxConfig) -> Result<TryOutcome, str> {
+    let try_name = "try-${Time.now_ms!() % 1000000}"
+    let sb = create_sandbox!(conn, data_dir, root_path, origin_cwd, home, try_name, sb_cfg)?
+    // Preserve relative subdir if origin_cwd is a subdir of root_path
+    let run_cwd = if origin_cwd != root_path && Str.starts_with(origin_cwd, root_path + "/") {
+        let rel_sub = Str.substr(origin_cwd, len(root_path) + 1, len(origin_cwd) - len(root_path) - 1)
+        let cand = sb.sandbox_path + "/" + rel_sub
+        if Fs.is_dir!(cand) {
+            cand
+        } else {
+            sb.sandbox_path
+        }
+    } else {
+        sb.sandbox_path
+    }
+    let empty_env: Map<str, str> = Map.new()
+    let run_res = match runner.run_pty_with_opts!(cmd, run_cwd, empty_env, []) {
+        Result.Ok(r) => r,
+        Result.Err(e) => {
+            let _ = discard_sandbox!(conn, sb.name)
+            return Result.Err(e)
+        },
+    }
+    let report = match sandbox_status!(conn, data_dir, sb.name, false, sb_cfg) {
+        Result.Ok(rep) => rep,
+        Result.Err(e) => {
+            let _ = discard_sandbox!(conn, sb.name)
+            return Result.Err(e)
+        },
+    }
+    let rendered = render_sandbox_diff!(data_dir, sb.sandbox_path, report.diff, "")
+    return Result.Ok(TryOutcome {
+        sandbox: sb,
+        run_res: run_res,
+        diff: report.diff,
+        diff_rendered: rendered,
+    })
+}

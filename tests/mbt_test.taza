@@ -1,0 +1,986 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Fs
+import std.Map
+import std.Prop
+import std.Set
+import std.Str
+import std.Test
+import ansi
+import complete
+import config
+import db
+import flow
+import pipe
+import runner
+import tape
+
+// ============================================================================
+// MBT 1: SQLite Data Plane (db.taza) — ModelIO against real :memory: SQLite
+// ============================================================================
+struct ModelRun {
+    author: str,
+    cwd: str,
+    cmd: str,
+    exit_code: i64,
+    plain_out: str,
+}
+
+struct DbModel {
+    runs: [ModelRun],
+    prompts: [str],
+    dir_visits: Map<str, i64>,
+    dir_last_seq: Map<str, i64>,
+    seq: i64,
+}
+
+struct DbSut {
+    conn: Db.Db,
+    last_err: str,
+}
+
+enum DbCmd {
+    RecordRun(ModelRun),
+    CheckNth(i64),
+    CheckRecent(i64),
+    CheckByAuthor((str, i64)),
+    RecordPrompt((str, str)),
+    CheckPrompts(i64),
+    RecordDir(str),
+    CheckBestDir(str),
+    CheckSuggest((str, str)),
+    CheckSearch((str, str, i64)),
+}
+
+fn _db_gen_cmd(_m: DbModel) -> Prop.Gen<DbCmd> {
+    let author_g = Prop.one_of_vals(["human", "agent", "script"])
+    let cwd_g = Prop.one_of_vals(["/repo/api", "/repo/web", "/tmp/work"])
+    // Include mixed-case commands to stress SQLite LIKE case-sensitivity in suggest_command!
+    let cmd_g = Prop.one_of_vals(["git status", "GIT STATUS", "git diff --stat", "git log -n 5", "ls -la", "taza test", "echo hello", "cargo build", "a_b_cmd", "axb_other"])
+    let out_g = Prop.one_of_vals(["ok\n", "line1\nline2\n", "", "err\n"])
+    let exit_g = Prop.one_of_vals([0, 0, 0, 1, 2])
+    let prefix_g = Prop.one_of_vals(["git", "GIT", "gi", "ls", "a_b", "taza", "zzz"])
+    let dir_g = Prop.one_of_vals(["/home/u/api", "/home/u/web", "/home/u/worker", "/var/log"])
+    let dir_q_g = Prop.one_of_vals(["api", "web", "home", "nope"])
+    return Prop.frequency([(4, Prop.zip3(author_g, cwd_g, Prop.zip3(cmd_g, exit_g, out_g)) |> Prop.map(|t| {
+        let (a, cwd, rest) = t
+        let (c, code, out) = rest
+        return DbCmd.RecordRun(ModelRun {
+            author: a,
+            cwd: cwd,
+            cmd: c,
+            exit_code: code,
+            plain_out: out,
+        })
+    })), (2, Prop.int_range(-1, 8) |> Prop.map(|n| DbCmd.CheckNth(n))), (1, Prop.int_range(1, 6) |> Prop.map(|n| DbCmd.CheckRecent(n))), (1, Prop.zip2(author_g, Prop.int_range(1, 5)) |> Prop.map(|p| DbCmd.CheckByAuthor(p))), (2, Prop.zip2(cwd_g, Prop.one_of_vals(["git status", "  ls -la  ", "", "# comment", ":tasks", "git status"]))
+        |> Prop.map(|p| DbCmd.RecordPrompt(p))), (1, Prop.int_range(1, 6) |> Prop.map(|n| DbCmd.CheckPrompts(n))), (2, dir_g |> Prop.map(|d| DbCmd.RecordDir(d))), (1, dir_q_g |> Prop.map(|q| DbCmd.CheckBestDir(q))), (3, Prop.zip2(prefix_g, cwd_g) |> Prop.map(|p| DbCmd.CheckSuggest(p))), (2, Prop.zip3(Prop.one_of_vals(["git", "ls", "nope"]), cwd_g, Prop.int_range(1, 5))
+        |> Prop.map(|t| DbCmd.CheckSearch(t)))])
+}
+
+fn _model_suggest(m: DbModel, prefix: str, cwd: str) -> Option<str> {
+    if prefix == "" || Str.contains(prefix, "\n") {
+        return Option.None
+    }
+    // 1. Most recent local successful run starting with exact prefix (and != prefix)
+    var i = len(m.runs) - 1
+    while i >= 0 {
+        let r = m.runs[i]
+        if r.cwd == cwd && r.exit_code == 0 && r.cmd != prefix && Str.starts_with(r.cmd, prefix) {
+            return Option.Some(Str.substr(r.cmd, len(prefix), len(r.cmd) - len(prefix)))
+        }
+        i -= 1
+    }
+    // 2. Most recent global successful run
+    i = len(m.runs) - 1
+    while i >= 0 {
+        let r = m.runs[i]
+        if r.exit_code == 0 && r.cmd != prefix && Str.starts_with(r.cmd, prefix) {
+            return Option.Some(Str.substr(r.cmd, len(prefix), len(r.cmd) - len(prefix)))
+        }
+        i -= 1
+    }
+    // 3. Any recent run
+    i = len(m.runs) - 1
+    while i >= 0 {
+        let r = m.runs[i]
+        if r.cmd != prefix && Str.starts_with(r.cmd, prefix) {
+            return Option.Some(Str.substr(r.cmd, len(prefix), len(r.cmd) - len(prefix)))
+        }
+        i -= 1
+    }
+    // 4. PromptHistory fallback
+    i = len(m.prompts) - 1
+    while i >= 0 {
+        let pl = m.prompts[i]
+        if pl != prefix && Str.starts_with(pl, prefix) {
+            return Option.Some(Str.substr(pl, len(prefix), len(pl) - len(prefix)))
+        }
+        i -= 1
+    }
+    return Option.None
+}
+
+fn _model_recent_prompts(m: DbModel, limit: i64) -> [str] {
+    var out: [str] = []
+    var prev = ""
+    if len(m.prompts) > 0 {
+        var i = len(m.prompts) - 1
+        var seen = 0
+        while i >= 0 && seen < limit {
+            let line = m.prompts[i]
+            if line != "" && line != prev {
+                out = push(out, line)
+                prev = line
+            }
+            seen += 1
+            i -= 1
+        }
+        return out
+    }
+    var i = len(m.runs) - 1
+    var seen = 0
+    while i >= 0 && seen < limit {
+        let c = m.runs[i].cmd
+        if c != "" && c != prev {
+            out = push(out, c)
+            prev = c
+        }
+        seen += 1
+        i -= 1
+    }
+    return out
+}
+
+fn _must_open_db!(path: str) -> Db.Db {
+    match db.open_db!(path) {
+        Result.Ok(c) => return c,
+        Result.Err(e) => {
+            Prop.panic("open_db failed: ${e}")
+            return _must_open_db!(path)
+        },
+    }
+}
+
+fn _must_open_raw_db!(path: str) -> Db.Db {
+    match Db.open!(path) {
+        Result.Ok(c) => return c,
+        Result.Err(e) => {
+            Prop.panic("Db.open failed: ${e}")
+            return _must_open_raw_db!(path)
+        },
+    }
+}
+
+fn test_mbt_db_sqlite!() -> void {
+    let spec: Prop.ModelIO<DbModel, DbSut, DbCmd> = Prop.ModelIO {
+        init: || => {
+            let conn = _must_open_db!(":memory:")
+            let empty_runs: [ModelRun] = []
+            let empty_prompts: [str] = []
+            let empty_visits: Map<str, i64> = Map.new()
+            let empty_seq: Map<str, i64> = Map.new()
+            let m0 = DbModel {
+                runs: empty_runs,
+                prompts: empty_prompts,
+                dir_visits: empty_visits,
+                dir_last_seq: empty_seq,
+                seq: 0,
+            }
+            let s0 = DbSut {
+                conn: conn,
+                last_err: "",
+            }
+            return (m0, s0)
+        },
+        gen_cmd: _db_gen_cmd,
+        precond: |_m, _cmd| true,
+        step_model: |m, cmd| {
+            return match cmd {
+                DbCmd.RecordRun(mr) => DbModel {
+                    ..m,
+                    runs: push(m.runs, mr),
+                },
+                DbCmd.RecordPrompt(p) => {
+                    let tr = Str.trim(p.1)
+                    if tr == "" || Str.starts_with(tr, "#") {
+                        m
+                    } else {
+                        DbModel {
+                            ..m,
+                            prompts: push(m.prompts, tr),
+                        }
+                    }
+                },
+                DbCmd.RecordDir(path) => {
+                    if path == "" {
+                        m
+                    } else {
+                        let prev = Map.get_or(m.dir_visits, path, 0)
+                        let next_seq = m.seq + 1
+                        DbModel {
+                            ..m,
+                            dir_visits: Map.set(m.dir_visits, path, prev + 1),
+                            dir_last_seq: Map.set(m.dir_last_seq, path, next_seq),
+                            seq: next_seq,
+                        }
+                    }
+                },
+                _ => m,
+            }
+        },
+        step_sut: |s, cmd| => {
+            match cmd {
+                DbCmd.RecordRun(mr) => {
+                    let _ = db.record_run!(s.conn, "s1", mr.author, mr.cwd, "main", mr.cmd, mr.exit_code, 10, ansi.is_mutating_cmd(mr.cmd), mr.plain_out, mr.plain_out)
+                },
+                DbCmd.RecordPrompt(p) => {
+                    db.record_prompt_line!(s.conn, p.0, p.1)
+                },
+                DbCmd.RecordDir(path) => {
+                    db.record_dir!(s.conn, path)
+                },
+                _ => {},
+            }
+            return s
+        },
+        check: |m, s, cmd| => {
+            return match cmd {
+                DbCmd.CheckNth(n) => {
+                    let got = db.get_nth_run!(s.conn, n)
+                    if n < 1 || n > len(m.runs) {
+                        if got == Option.None {
+                            Prop.Verdict.Pass
+                        } else {
+                            Prop.Verdict.Fail("expected None for @${n}")
+                        }
+                    } else {
+                        let want = m.runs[len(m.runs) - n]
+                        match got {
+                            Option.Some(r) => if r.cmd == want.cmd && r.exit_code == want.exit_code && r.plain_out == want.plain_out {
+                                Prop.Verdict.Pass
+                            } else {
+                                Prop.Verdict.Fail("get_nth_run(${n}) mismatch: got ${r.cmd}, want ${want.cmd}")
+                            },
+                            Option.None => Prop.Verdict.Fail("get_nth_run(${n}) returned None, want ${want.cmd}"),
+                        }
+                    }
+                },
+                DbCmd.CheckRecent(limit) => {
+                    let got = db.recent_runs!(s.conn, limit)
+                    let want_len = if len(m.runs) < limit {
+                        len(m.runs)
+                    } else {
+                        limit
+                    }
+                    if len(got) != want_len {
+                        Prop.Verdict.Fail("recent_runs(${limit}) len ${len(got)} != ${want_len}")
+                    } else {
+                        var ok = true
+                        for i in len(got) {
+                            let want = m.runs[len(m.runs) - 1 - i]
+                            if got[i].cmd != want.cmd || got[i].cwd != want.cwd {
+                                ok = false
+                            }
+                        }
+                        if ok {
+                            Prop.Verdict.Pass
+                        } else {
+                            Prop.Verdict.Fail("recent_runs ordering/content mismatch")
+                        }
+                    }
+                },
+                DbCmd.CheckByAuthor(p) => {
+                    let (author, limit) = p
+                    let got = db.runs_by_author!(s.conn, author, limit)
+                    var want_cmds: [str] = []
+                    var i = len(m.runs) - 1
+                    while i >= 0 && len(want_cmds) < limit {
+                        if m.runs[i].author == author {
+                            want_cmds = push(want_cmds, m.runs[i].cmd)
+                        }
+                        i -= 1
+                    }
+                    var got_cmds: [str] = []
+                    for r in got {
+                        got_cmds = push(got_cmds, r.cmd)
+                    }
+                    if got_cmds == want_cmds {
+                        Prop.Verdict.Pass
+                    } else {
+                        Prop.Verdict.Fail("runs_by_author mismatch")
+                    }
+                },
+                DbCmd.CheckPrompts(limit) => {
+                    let got = db.recent_prompt_lines!(s.conn, limit)
+                    let want = _model_recent_prompts(m, limit)
+                    if got == want {
+                        Prop.Verdict.Pass
+                    } else {
+                        Prop.Verdict.Fail("recent_prompt_lines mismatch: got ${inspect(got)} want ${inspect(want)}")
+                    }
+                },
+                DbCmd.CheckBestDir(q) => {
+                    let got = db.best_dir!(s.conn, q)
+                    // Check that if any visited dir contains q (case-insensitive), got is Some and has max visits among matches
+                    let low_q = Str.lower(q)
+                    var max_v = -1
+                    for kv in Map.entries(m.dir_visits) {
+                        if Str.contains(Str.lower(kv.0), low_q) {
+                            if kv.1 > max_v {
+                                max_v = kv.1
+                            }
+                        }
+                    }
+                    if max_v < 0 {
+                        if got == Option.None {
+                            Prop.Verdict.Pass
+                        } else {
+                            Prop.Verdict.Fail("expected None for best_dir(${q})")
+                        }
+                    } else {
+                        match got {
+                            Option.Some(p) => {
+                                let v = Map.get_or(m.dir_visits, p, 0)
+                                if Str.contains(Str.lower(p), low_q) && v == max_v {
+                                    Prop.Verdict.Pass
+                                } else {
+                                    Prop.Verdict.Fail("best_dir(${q}) returned ${p} with visits=${v}, max=${max_v}")
+                                }
+                            },
+                            Option.None => Prop.Verdict.Fail("best_dir(${q}) returned None when match exists"),
+                        }
+                    }
+                },
+                DbCmd.CheckSuggest(p) => {
+                    let (prefix, cwd) = p
+                    let got = db.suggest_command!(s.conn, prefix, cwd)
+                    let want = _model_suggest(m, prefix, cwd)
+                    if got == want {
+                        Prop.Verdict.Pass
+                    } else {
+                        Prop.Verdict.Fail("suggest_command('${prefix}', '${cwd}'): got ${inspect(got)}, want ${inspect(want)}")
+                    }
+                },
+                DbCmd.CheckSearch(t) => {
+                    let (q, cwd, limit) = t
+                    let got = db.search_runs!(s.conn, q, cwd, limit)
+                    let low_q = Str.lower(q)
+                    var saw_non_local = false
+                    var ok = len(got) <= limit
+                    for r in got {
+                        if !Str.contains(Str.lower(r.cmd), low_q) {
+                            ok = false
+                        }
+                        if r.cwd != cwd {
+                            saw_non_local = true
+                        } else if saw_non_local {
+                            // Local cwd runs must always precede non-local runs
+                            ok = false
+                        }
+                    }
+                    if ok {
+                        Prop.Verdict.Pass
+                    } else {
+                        Prop.Verdict.Fail("search_runs ranking/filter invariant violated")
+                    }
+                },
+                _ => Prop.Verdict.Pass,
+            }
+        },
+    }
+    Prop.model_for_all_io!("db.taza SQLite data plane MBT", spec)
+}
+
+// ============================================================================
+// MBT 2: FlowMachine + SQLite FlowRun Lifecycle + Snapshot Roundtrip (ModelIO)
+// ============================================================================
+struct ModelFlow {
+    id: i64,
+    kind: str,
+    state: str,
+    is_done: bool,
+}
+
+struct FlowModel {
+    flows: [ModelFlow],
+}
+
+struct FlowSut {
+    conn: Db.Db,
+    flow_ids: [i64],
+}
+
+enum FlowCmd {
+    StartGateOk,
+    StartGateThenFailWithRollback,
+    StartGateRejectToStep,
+    StartCycle,
+    SendApprove(i64),
+    SendReject(i64),
+    SendBadEvent(i64),
+    VerifySnapshotAndGraph(i64),
+}
+
+fn _make_flow_gate_ok() -> config.FlowDef {
+    let toml = "[flows.okflow]\nargs = [\"env\"]\n[[flows.okflow.step]]\nname = \"prep\"\ncmd = \"true\"\n[[flows.okflow.step]]\nname = \"gate1\"\nkind = \"gate\"\nprompt = \"Ship to $env?\"\n[[flows.okflow.step]]\nname = \"finish\"\ncmd = \"true\"\n"
+    let cfg = config.parse_config("/tmp", toml)
+    return cfg.flows[0]
+}
+
+fn _make_flow_gate_fail_rb() -> config.FlowDef {
+    let toml = "[flows.rbflow]\nrollback = \"true\"\n[[flows.rbflow.step]]\nname = \"gate1\"\nkind = \"gate\"\nprompt = \"Proceed?\"\n[[flows.rbflow.step]]\nname = \"boom\"\ncmd = \"false\"\n"
+    let cfg = config.parse_config("/tmp", toml)
+    return cfg.flows[0]
+}
+
+fn _make_flow_reject_branch() -> config.FlowDef {
+    let toml = "[flows.brflow]\n[[flows.brflow.step]]\nname = \"gate1\"\nkind = \"gate\"\nprompt = \"Ship?\"\non_approve = \"Done\"\non_reject = \"cleanup\"\n[[flows.brflow.step]]\nname = \"cleanup\"\ncmd = \"true\"\nnext = \"Done\"\n"
+    let cfg = config.parse_config("/tmp", toml)
+    return cfg.flows[0]
+}
+
+fn _make_flow_cycle() -> config.FlowDef {
+    let toml = "[flows.cyc]\n[[flows.cyc.step]]\nname = \"a\"\ncmd = \"\"\nnext = \"b\"\n[[flows.cyc.step]]\nname = \"b\"\ncmd = \"\"\nnext = \"a\"\n"
+    let cfg = config.parse_config("/tmp", toml)
+    return cfg.flows[0]
+}
+
+fn _flow_gen_cmd(m: FlowModel) -> Prop.Gen<FlowCmd> {
+    let n = len(m.flows)
+    if n == 0 {
+        return Prop.one_of_vals([FlowCmd.StartGateOk, FlowCmd.StartGateThenFailWithRollback, FlowCmd.StartGateRejectToStep, FlowCmd.StartCycle])
+    }
+    let idx_g = Prop.nat(n - 1)
+    return Prop.frequency([(2, Prop.one_of_vals([FlowCmd.StartGateOk, FlowCmd.StartGateThenFailWithRollback, FlowCmd.StartGateRejectToStep, FlowCmd.StartCycle])), (3, idx_g |> Prop.map(|i| FlowCmd.SendApprove(i))), (3, idx_g |> Prop.map(|i| FlowCmd.SendReject(i))), (1, idx_g |> Prop.map(|i| FlowCmd.SendBadEvent(i))), (3, idx_g |> Prop.map(|i| FlowCmd.VerifySnapshotAndGraph(i)))])
+}
+
+fn test_mbt_flow_machine!() -> void {
+    let empty_tasks: Map<str, str> = Map.new()
+    let spec: Prop.ModelIO<FlowModel, FlowSut, FlowCmd> = Prop.ModelIO {
+        init: || => {
+            let conn = _must_open_raw_db!(":memory:")
+            let _ = flow.ensure_flow_table!(conn)
+            let empty_mf: [ModelFlow] = []
+            let empty_ids: [i64] = []
+            return (FlowModel {
+                flows: empty_mf,
+            }, FlowSut {
+                conn: conn,
+                flow_ids: empty_ids,
+            })
+        },
+        gen_cmd: _flow_gen_cmd,
+        precond: |m, cmd| {
+            return match cmd {
+                FlowCmd.SendApprove(i) => i >= 0 && i < len(m.flows),
+                FlowCmd.SendReject(i) => i >= 0 && i < len(m.flows),
+                FlowCmd.SendBadEvent(i) => i >= 0 && i < len(m.flows),
+                FlowCmd.VerifySnapshotAndGraph(i) => i >= 0 && i < len(m.flows),
+                _ => true,
+            }
+        },
+        step_model: |m, cmd| {
+            return match cmd {
+                FlowCmd.StartGateOk => FlowModel {
+                    flows: push(m.flows, ModelFlow {
+                        id: len(m.flows) + 1,
+                        kind: "ok",
+                        state: "AwaitApproval",
+                        is_done: false,
+                    }),
+                },
+                FlowCmd.StartGateThenFailWithRollback => FlowModel {
+                    flows: push(m.flows, ModelFlow {
+                        id: len(m.flows) + 1,
+                        kind: "rb",
+                        state: "AwaitApproval",
+                        is_done: false,
+                    }),
+                },
+                FlowCmd.StartGateRejectToStep => FlowModel {
+                    flows: push(m.flows, ModelFlow {
+                        id: len(m.flows) + 1,
+                        kind: "br",
+                        state: "AwaitApproval",
+                        is_done: false,
+                    }),
+                },
+                FlowCmd.StartCycle => FlowModel {
+                    flows: push(m.flows, ModelFlow {
+                        id: len(m.flows) + 1,
+                        kind: "cyc",
+                        state: "Failed",
+                        is_done: true,
+                    }),
+                },
+                FlowCmd.SendApprove(i) => {
+                    let f = m.flows[i]
+                    if f.state != "AwaitApproval" {
+                        m
+                    } else {
+                        let next_st = if f.kind == "rb" {
+                            "RolledBack"
+                        } else {
+                            "Done"
+                        }
+                        FlowModel {
+                            flows: Array.set(m.flows, i, ModelFlow {
+                                ..f,
+                                state: next_st,
+                                is_done: true,
+                            }),
+                        }
+                    }
+                },
+                FlowCmd.SendReject(i) => {
+                    let f = m.flows[i]
+                    if f.state != "AwaitApproval" {
+                        m
+                    } else {
+                        let next_st = if f.kind == "br" {
+                            "Done"
+                        } else {
+                            "Cancelled"
+                        }
+                        FlowModel {
+                            flows: Array.set(m.flows, i, ModelFlow {
+                                ..f,
+                                state: next_st,
+                                is_done: true,
+                            }),
+                        }
+                    }
+                },
+                _ => m,
+            }
+        },
+        step_sut: |s, cmd| => {
+            return match cmd {
+                FlowCmd.StartGateOk => {
+                    match flow.start_flow!(s.conn, _make_flow_gate_ok(), empty_tasks, ["prod"]) {
+                        Result.Ok(fid) => FlowSut {
+                            ..s,
+                            flow_ids: push(s.flow_ids, fid),
+                        },
+                        Result.Err(e) => {
+                            Prop.panic("start_flow ok failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FlowCmd.StartGateThenFailWithRollback => {
+                    match flow.start_flow!(s.conn, _make_flow_gate_fail_rb(), empty_tasks, []) {
+                        Result.Ok(fid) => FlowSut {
+                            ..s,
+                            flow_ids: push(s.flow_ids, fid),
+                        },
+                        Result.Err(e) => {
+                            Prop.panic("start_flow rb failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FlowCmd.StartGateRejectToStep => {
+                    match flow.start_flow!(s.conn, _make_flow_reject_branch(), empty_tasks, []) {
+                        Result.Ok(fid) => FlowSut {
+                            ..s,
+                            flow_ids: push(s.flow_ids, fid),
+                        },
+                        Result.Err(e) => {
+                            Prop.panic("start_flow br failed: ${e}")
+                            s
+                        },
+                    }
+                },
+                FlowCmd.StartCycle => {
+                    // Cycle flow has cmd="" so it runs purely in-process until 100 transitions!
+                    let def = _make_flow_cycle()
+                    let ctx = flow.FlowMachineCtx {
+                        name: def.name,
+                        pos_args: [],
+                        vars: Map.new(),
+                        steps: def.steps,
+                        rollback_cmd: "",
+                        completed_names: [],
+                        transitions: 0,
+                    }
+                    var fm = flow.FlowMachine.new(ctx, flow.FlowMachineState.Running(0))
+                    while !flow.FlowMachine.is_done(fm) && !flow.FlowMachine.is_waiting(fm) {
+                        fm = flow.FlowMachine.step!(fm)
+                    }
+                    let sname = flow.state_label(fm.state)
+                    let snap = flow.FlowMachine.save(fm)
+                    let done = flow.FlowMachine.is_done(fm)
+                    let _ = Db.exec!(s.conn, "INSERT INTO FlowRun(name, target, state_name, snapshot_json, is_done, updated_at) VALUES('cyc', '', '${sname}', '${Str.replace(snap, "'", "''")}', ${if done {
+                        1
+                    } else {
+                        0
+                    }}, 0)")
+                    let rows = flow.recent_flows!(s.conn, 1)
+                    FlowSut {
+                        ..s,
+                        flow_ids: push(s.flow_ids, rows[0].id),
+                    }
+                },
+                FlowCmd.SendApprove(i) => {
+                    let _ = flow.send_flow_event!(s.conn, s.flow_ids[i], "Approve", "")
+                    s
+                },
+                FlowCmd.SendReject(i) => {
+                    let _ = flow.send_flow_event!(s.conn, s.flow_ids[i], "Reject", "hold")
+                    s
+                },
+                FlowCmd.SendBadEvent(i) => {
+                    let _ = flow.send_flow_event!(s.conn, s.flow_ids[i], "BogusEvent", "")
+                    s
+                },
+                FlowCmd.VerifySnapshotAndGraph(_) => s,
+            }
+        },
+        check: |m, s, cmd| => {
+            if len(m.flows) != len(s.flow_ids) {
+                return Prop.Verdict.Fail("flow count mismatch")
+            }
+            // Verify every persisted flow matches model AND passes snapshot save/load round-trip!
+            var idx = 0
+            while idx < len(m.flows) {
+                let mf = m.flows[idx]
+                let fid = s.flow_ids[idx]
+                match flow.load_flow_row!(s.conn, fid) {
+                    Option.None => return Prop.Verdict.Fail("flow #${fid} missing from DB"),
+                    Option.Some(row) => {
+                        if row.state_name != mf.state || row.is_done != mf.is_done {
+                            return Prop.Verdict.Fail("flow #${fid} (${mf.kind}) state=${row.state_name}/done=${row.is_done}, want ${mf.state}/done=${mf.is_done}")
+                        }
+                        // Snapshot round-trip check
+                        match flow.FlowMachine.load(row.snapshot_json) {
+                            Result.Err(e) => return Prop.Verdict.Fail("snapshot load failed: ${e}"),
+                            Result.Ok(fm) => {
+                                let resaved = flow.FlowMachine.save(fm)
+                                match flow.FlowMachine.load(resaved) {
+                                    Result.Err(e2) => return Prop.Verdict.Fail("snapshot re-load failed: ${e2}"),
+                                    Result.Ok(fm2) => {
+                                        if fm2 != fm {
+                                            return Prop.Verdict.Fail("FlowMachine snapshot round-trip mismatch")
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                        let g = flow.render_flow_graph(row.snapshot_json, row.state_name)
+                        if len(g) == 0 {
+                            return Prop.Verdict.Fail("empty flow graph")
+                        }
+                    },
+                }
+                idx += 1
+            }
+            let _ = cmd
+            return Prop.Verdict.Pass
+        },
+    }
+    let cfg = Prop.Config {
+        ..Prop.config_from_env!(),
+        cases: 12,
+        max_steps: 10,
+    }
+    Prop.model_test_io!("FlowMachine + SQLite lifecycle & snapshot roundtrip MBT", cfg, spec)
+}
+
+// ============================================================================
+// MBT 3: Session Tape Recording & Offline Replay (tape.taza) — ModelIO
+// ============================================================================
+struct TapeModel {
+    entries: Map<str, (i64, str, str)>,
+    order: [str],
+}
+
+struct TapeSut {
+    path: str,
+}
+
+enum TapeCmd {
+    Record((str, i64, str)),
+    ReplayKnown(i64),
+    ReplayMiss(str),
+    CheckStats,
+}
+
+fn test_mbt_tape_record_replay!() -> void {
+    let tmp_dir = match Fs.temp_dir!("sh2-mbt-tape-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp_dir)
+    }
+    let counter = cell_new!(0)
+    let spec: Prop.ModelIO<TapeModel, TapeSut, TapeCmd> = Prop.ModelIO {
+        init: || => {
+            let n = cell_get!(counter) + 1
+            cell_set!(counter, n)
+            let p = tmp_dir + "/t_${n}.tape"
+            let empty_map: Map<str, (i64, str, str)> = Map.new()
+            let empty_ord: [str] = []
+            return (TapeModel {
+                entries: empty_map,
+                order: empty_ord,
+            }, TapeSut {
+                path: p,
+            })
+        },
+        gen_cmd: |m| {
+            let cmd_g = Prop.one_of_vals(["curl -H 'Authorization: Bearer super_secret_tok_999' https://api", "echo token=my_private_value_123", "git status", "ls -la", "env api_key=sk-abcdefgh12345678"])
+            let out_g = Prop.one_of_vals(["ok\n", "Bearer leak_token_987654321\n", "password=hunter2secret\n", "plain output\n"])
+            if len(m.order) == 0 {
+                return Prop.zip3(cmd_g, Prop.one_of_vals([0, 1]), out_g) |> Prop.map(|t| TapeCmd.Record(t))
+            }
+            return Prop.frequency([(3, Prop.zip3(cmd_g, Prop.one_of_vals([0, 1]), out_g) |> Prop.map(|t| TapeCmd.Record(t))), (3, Prop.nat(len(m.order) - 1) |> Prop.map(|i| TapeCmd.ReplayKnown(i))), (1, Prop.one_of_vals(["never_recorded_cmd_xyz"]) |> Prop.map(|c| TapeCmd.ReplayMiss(c))), (2, Prop.just(TapeCmd.CheckStats))])
+        },
+        precond: |m, cmd| {
+            return match cmd {
+                TapeCmd.ReplayKnown(i) => i >= 0 && i < len(m.order),
+                _ => true,
+            }
+        },
+        step_model: |m, cmd| {
+            return match cmd {
+                TapeCmd.Record(rec) => {
+                    let (raw_cmd, code, out) = rec
+                    let sk = tape.scrub_secrets(raw_cmd)
+                    let so = tape.scrub_secrets(out)
+                    let next_order = if Map.has(m.entries, sk) {
+                        m.order
+                    } else {
+                        push(m.order, sk)
+                    }
+                    TapeModel {
+                        entries: Map.set(m.entries, sk, (code, so, so)),
+                        order: next_order,
+                    }
+                },
+                _ => m,
+            }
+        },
+        step_sut: |s, cmd| => {
+            match cmd {
+                TapeCmd.Record(rec) => {
+                    let (raw_cmd, code, out) = rec
+                    let rr = runner.RunResult {
+                        exit_code: code,
+                        duration_ms: 5,
+                        raw_out: out,
+                        plain_out: out,
+                        from_cache: false,
+                    }
+                    let _ = tape.record_entry!(s.path, raw_cmd, rr)
+                },
+                _ => {},
+            }
+            return s
+        },
+        check: |m, s, cmd| => {
+            return match cmd {
+                TapeCmd.ReplayKnown(i) => {
+                    let sk = m.order[i]
+                    let want = Map.get(m.entries, sk)
+                    match tape.replay_cmd!(s.path, sk, false) {
+                        Result.Err(e) => Prop.Verdict.Fail("replay miss for recorded '${sk}': ${e}"),
+                        Result.Ok(got) => {
+                            if !got.from_cache {
+                                return Prop.Verdict.Fail("replayed result had from_cache=false")
+                            }
+                            if Str.contains(got.raw_out, "leak_token_987654321") || Str.contains(got.raw_out, "hunter2secret") {
+                                return Prop.Verdict.Fail("secret leaked in tape output!")
+                            }
+                            match want {
+                                Option.Some(w) => if got.exit_code == w.0 && got.raw_out == w.1 && got.plain_out == w.2 {
+                                    Prop.Verdict.Pass
+                                } else {
+                                    Prop.Verdict.Fail("replay payload mismatch for '${sk}'")
+                                },
+                                Option.None => Prop.Verdict.Fail("internal model error"),
+                            }
+                        },
+                    }
+                },
+                TapeCmd.ReplayMiss(c) => {
+                    match tape.replay_cmd!(s.path, c, false) {
+                        Result.Err(_) => Prop.Verdict.Pass,
+                        Result.Ok(_) => Prop.Verdict.Fail("expected replay miss for '${c}'"),
+                    }
+                },
+                TapeCmd.CheckStats => {
+                    match tape.tape_stats!(s.path) {
+                        Result.Err(e) => Prop.Verdict.Fail("tape_stats failed: ${e}"),
+                        Result.Ok(st) => {
+                            if st.entries != len(m.order) {
+                                return Prop.Verdict.Fail("tape_stats entries=${st.entries}, want ${len(m.order)}")
+                            }
+                            match tape.list_tape_cmds!(s.path) {
+                                Result.Err(e2) => Prop.Verdict.Fail("list_tape_cmds failed: ${e2}"),
+                                Result.Ok(cmds) => {
+                                    if len(cmds) != len(m.order) {
+                                        return Prop.Verdict.Fail("list_tape_cmds len=${len(cmds)}, want ${len(m.order)}")
+                                    }
+                                    for c in cmds {
+                                        if Str.contains(c, "super_secret_tok_999") || Str.contains(c, "my_private_value_123") || Str.contains(c, "sk-abcdefgh12345678") {
+                                            return Prop.Verdict.Fail("secret leaked in tape command list: ${c}")
+                                        }
+                                    }
+                                    Prop.Verdict.Pass
+                                },
+                            }
+                        },
+                    }
+                },
+                _ => Prop.Verdict.Pass,
+            }
+        },
+    }
+    let cfg = Prop.Config {
+        ..Prop.config_from_env!(),
+        cases: 25,
+        max_steps: 15,
+    }
+    Prop.model_test_io!("tape.taza record/replay & secret redaction MBT", cfg, spec)
+}
+
+// ============================================================================
+// MBT 4: Pure Editor Buffer & Cursor Navigation State Machine (Prop.Model)
+// ============================================================================
+struct EditState {
+    buf: str,
+    cursor: i64,
+}
+
+enum EditCmd {
+    Insert(str),
+    Backspace,
+    Delete,
+    WordBackspace,
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+}
+
+fn _step_edit(st: EditState, cmd: EditCmd) -> EditState {
+    return match cmd {
+        EditCmd.Insert(txt) => {
+            let l = Str.substr(st.buf, 0, st.cursor)
+            let r = Str.substr(st.buf, st.cursor, len(st.buf) - st.cursor)
+            EditState {
+                buf: l + txt + r,
+                cursor: st.cursor + len(txt),
+            }
+        },
+        EditCmd.Backspace => {
+            if st.cursor <= 0 {
+                st
+            } else {
+                let l = Str.substr(st.buf, 0, st.cursor - 1)
+                let r = Str.substr(st.buf, st.cursor, len(st.buf) - st.cursor)
+                EditState {
+                    buf: l + r,
+                    cursor: st.cursor - 1,
+                }
+            }
+        },
+        EditCmd.Delete => {
+            if st.cursor >= len(st.buf) {
+                st
+            } else {
+                let l = Str.substr(st.buf, 0, st.cursor)
+                let r = Str.substr(st.buf, st.cursor + 1, len(st.buf) - st.cursor - 1)
+                EditState {
+                    buf: l + r,
+                    cursor: st.cursor,
+                }
+            }
+        },
+        EditCmd.WordBackspace => {
+            let prev_i = complete.prev_word_pos(st.buf, st.cursor)
+            let l = Str.substr(st.buf, 0, prev_i)
+            let r = Str.substr(st.buf, st.cursor, len(st.buf) - st.cursor)
+            EditState {
+                buf: l + r,
+                cursor: prev_i,
+            }
+        },
+        EditCmd.Left => EditState {
+            ..st,
+            cursor: if st.cursor > 0 {
+                st.cursor - 1
+            } else {
+                0
+            },
+        },
+        EditCmd.Right => EditState {
+            ..st,
+            cursor: if st.cursor < len(st.buf) {
+                st.cursor + 1
+            } else {
+                len(st.buf)
+            },
+        },
+        EditCmd.WordLeft => EditState {
+            ..st,
+            cursor: complete.prev_word_pos(st.buf, st.cursor),
+        },
+        EditCmd.WordRight => EditState {
+            ..st,
+            cursor: complete.next_word_pos(st.buf, st.cursor),
+        },
+        EditCmd.Home => EditState {
+            ..st,
+            cursor: 0,
+        },
+        EditCmd.End => EditState {
+            ..st,
+            cursor: len(st.buf),
+        },
+    }
+}
+
+fn test_mbt_editor_cursor_navigation!() -> void {
+    let spec: Prop.Model<EditState, EditState, EditCmd> = Prop.Model {
+        init: || (EditState {
+            buf: "",
+            cursor: 0,
+        }, EditState {
+            buf: "",
+            cursor: 0,
+        }),
+        gen_cmd: |_m| {
+            let chunk = Prop.one_of_vals(["git", " ", "commit", " |> ", "grep", "\"a b\"", "@last", "\n", "\\", "{"])
+            return Prop.frequency([(4, chunk |> Prop.map(|c| EditCmd.Insert(c))), (2, Prop.just(EditCmd.Backspace)), (1, Prop.just(EditCmd.Delete)), (2, Prop.just(EditCmd.WordBackspace)), (2, Prop.just(EditCmd.Left)), (2, Prop.just(EditCmd.Right)), (2, Prop.just(EditCmd.WordLeft)), (2, Prop.just(EditCmd.WordRight)), (1, Prop.just(EditCmd.Home)), (1, Prop.just(EditCmd.End))])
+        },
+        precond: |_m, _cmd| true,
+        step_model: _step_edit,
+        step_sut: _step_edit,
+        check: |_m, s, _cmd| {
+            if s.cursor < 0 || s.cursor > len(s.buf) {
+                return Prop.Verdict.Fail("cursor out of bounds: ${s.cursor} for len ${len(s.buf)}")
+            }
+            for line in Str.split(s.buf, "\n") {
+                if ansi.strip_ansi(complete.highlight_line(line)) != line {
+                    return Prop.Verdict.Fail("highlight_line corrupted text: ${inspect(line)}")
+                }
+            }
+            let _ = complete.needs_continuation(s.buf)
+            let collapsed = complete.collapse_multiline(s.buf)
+            if len(collapsed) > len(s.buf) {
+                return Prop.Verdict.Fail("collapse_multiline grew string")
+            }
+            return Prop.Verdict.Pass
+        },
+    }
+    Prop.model_for_all!("editor cursor/word-nav/highlight pure MBT", spec)
+}

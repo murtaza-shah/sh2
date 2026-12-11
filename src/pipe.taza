@@ -271,6 +271,9 @@ pub fn eval_pure_stage(input: str, stage: str) -> Result<str, str> {
         } else {
             10
         }
+        if n <= 0 {
+            return Result.Ok("")
+        }
         return Result.Ok(Str.join(Array.take(to_lines(input), n), "\n"))
     }
     if op == "tail" {
@@ -279,12 +282,14 @@ pub fn eval_pure_stage(input: str, stage: str) -> Result<str, str> {
         } else {
             10
         }
-        let ls = to_lines(input)
-        let drop_n = if len(ls) > n {
-            len(ls) - n
-        } else {
-            0
+        if n <= 0 {
+            return Result.Ok("")
         }
+        let ls = to_lines(input)
+        if n >= len(ls) {
+            return Result.Ok(Str.join(ls, "\n"))
+        }
+        let drop_n = len(ls) - n
         return Result.Ok(Str.join(Array.drop(ls, drop_n), "\n"))
     }
     if op == "sort" {

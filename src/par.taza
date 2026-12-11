@@ -27,13 +27,16 @@ pub fn parse_par(raw: str) -> Option<ParSpec> {
     if !Str.starts_with(s, "par ") {
         return Option.None
     }
-    let lb = Str.find(s, "[")
-    let rb = Str.find(s, "]")
-    if lb < 0 || rb <= lb {
+    let after_par = Str.trim(Str.substr(s, 4, len(s) - 4))
+    if !Str.starts_with(after_par, "[") {
         return Option.None
     }
-    let targets_raw = Str.substr(s, lb + 1, rb - lb - 1)
-    let after_rb = Str.trim(Str.substr(s, rb + 1, len(s) - rb - 1))
+    let rb = Str.find(after_par, "]")
+    if rb <= 1 {
+        return Option.None
+    }
+    let targets_raw = Str.substr(after_par, 1, rb - 1)
+    let after_rb = Str.trim(Str.substr(after_par, rb + 1, len(after_par) - rb - 1))
     if !Str.starts_with(after_rb, "{") || !Str.ends_with(after_rb, "}") {
         return Option.None
     }

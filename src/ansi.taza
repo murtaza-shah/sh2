@@ -121,13 +121,35 @@ pub fn shorten_path(cwd: str, home: str) -> str {
     return cwd
 }
 
+fn _split_ws_words(s: str) -> [str] {
+    var out: [str] = []
+    let n = len(s)
+    var i = 0
+    while i < n {
+        while i < n && (Str.byte_at(s, i) == 32 || Str.byte_at(s, i) == 9) {
+            i += 1
+        }
+        let start = i
+        while i < n && Str.byte_at(s, i) != 32 && Str.byte_at(s, i) != 9 {
+            i += 1
+        }
+        if i > start {
+            out = push(out, Str.substr(s, start, i - start))
+        }
+    }
+    return out
+}
+
 // Heuristic classifier for mutating/destructive commands (used for provenance tagging and review mode).
 pub fn is_mutating_cmd(raw: str) -> bool {
     let s = Str.trim(raw)
     if s == "" {
         return false
     }
-    let parts = Str.split(s, " ")
+    let parts = _split_ws_words(s)
+    if len(parts) == 0 {
+        return false
+    }
     let head = parts[0]
     if head == "rm" || head == "mv" || head == "cp" || head == "chmod" || head == "chown" || head == "mkdir" || head == "rmdir" || head == "touch" || head == "dd" || head == "kill" || head == "killall" || head == "pkill" || head == "sudo" || head == "tee" {
         return true
@@ -166,7 +188,10 @@ pub fn is_grid_ls_cmd(raw: str) -> bool {
     if Str.contains(s, "|") || Str.contains(s, ";") || Str.contains(s, "&&") || Str.contains(s, ">") {
         return false
     }
-    let parts = Str.split(s, " ")
+    let parts = _split_ws_words(s)
+    if len(parts) == 0 {
+        return false
+    }
     let head = parts[0]
     if head != "ls" && !Str.ends_with(head, "/ls") {
         return false

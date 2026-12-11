@@ -267,6 +267,8 @@ pub fn run_pty_with_opts!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args
     let started = Time.now_ms!()
     let sh = backing_shell!()
     var opts = Pty.default_options()
+        |> Pty.with_env("PAGER", "cat")
+        |> Pty.with_env("GIT_PAGER", "cat")
     if cwd != "" {
         opts = Pty.with_cwd(opts, cwd)
     }

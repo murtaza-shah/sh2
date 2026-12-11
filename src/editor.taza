@@ -307,7 +307,9 @@ fn _cursor_row_col(buf: str, cursor: i64) -> (i64, i64) {
 }
 
 fn _line_start_idx(buf: str, cursor: i64) -> i64 {
-    var i = if cursor > len(buf) {
+    var i = if cursor < 0 {
+        0
+    } else if cursor > len(buf) {
         len(buf)
     } else {
         cursor
@@ -320,7 +322,9 @@ fn _line_start_idx(buf: str, cursor: i64) -> i64 {
 
 fn _line_end_idx(buf: str, cursor: i64) -> i64 {
     let n = len(buf)
-    var i = if cursor > n {
+    var i = if cursor < 0 {
+        0
+    } else if cursor > n {
         n
     } else {
         cursor

@@ -37,6 +37,29 @@ pub struct WebServer {
     accept_task: Task<i64>,
 }
 
+fn _is_sql_ident_byte(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn _sql_word_tokens(up: str) -> [str] {
+    var out: [str] = []
+    let n = len(up)
+    var i = 0
+    while i < n {
+        while i < n && !_is_sql_ident_byte(Str.byte_at(up, i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && _is_sql_ident_byte(Str.byte_at(up, i)) {
+            i += 1
+        }
+        if i > start {
+            out = push(out, Str.substr(up, start, i - start))
+        }
+    }
+    return out
+}
+
 // Pure read-only SQL validator for the browser SQL workbench (allows SELECT/WITH/EXPLAIN only).
 pub fn is_readonly_sql(query_raw: str) -> bool {
     let q = Str.trim(query_raw)
@@ -47,21 +70,53 @@ pub fn is_readonly_sql(query_raw: str) -> bool {
     while Str.ends_with(trimmed, ";") {
         trimmed = Str.trim(Str.substr(trimmed, 0, len(trimmed) - 1))
     }
-    if Str.contains(trimmed, ";") {
+    if trimmed == "" || Str.contains(trimmed, ";") || Str.contains(trimmed, "--") || Str.contains(trimmed, "/*") {
         return false
     }
     let up = Str.upper(trimmed)
-    let ok_start = Str.starts_with(up, "SELECT ") || Str.starts_with(up, "WITH ") || Str.starts_with(up, "EXPLAIN ")
+    let words = _sql_word_tokens(up)
+    if len(words) == 0 {
+        return false
+    }
+    let first = words[0]
+    let ok_start = first == "SELECT" || first == "WITH" || first == "EXPLAIN"
     if !ok_start {
         return false
     }
-    let forbidden = ["INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "CREATE ", "REPLACE ", "ATTACH ", "DETACH ", "PRAGMA "]
-    for kw in forbidden {
-        if Str.contains(up, kw) {
+    let forbidden = ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE", "ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX"]
+    for w in words {
+        for kw in forbidden {
+            if w == kw {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn _is_digits_nonempty(s: str) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    for i in len(s) {
+        let b = Str.byte_at(s, i)
+        if b < 48 || b > 57 {
             return false
         }
     }
     return true
+}
+
+fn _matches_host_or_port(h: str, base: str) -> bool {
+    if h == base {
+        return true
+    }
+    let prefix = base + ":"
+    if Str.starts_with(h, prefix) {
+        let port_s = Str.substr(h, len(prefix), len(h) - len(prefix))
+        return _is_digits_nonempty(port_s)
+    }
+    return false
 }
 
 fn _is_local_host(host_hdr: str) -> bool {
@@ -69,7 +124,7 @@ fn _is_local_host(host_hdr: str) -> bool {
     if h == "" {
         return true
     }
-    return Str.starts_with(h, "127.0.0.1") || Str.starts_with(h, "localhost") || Str.starts_with(h, "[::1]")
+    return _matches_host_or_port(h, "127.0.0.1") || _matches_host_or_port(h, "localhost") || _matches_host_or_port(h, "[::1]")
 }
 
 fn _cookie_has_token(cookie_hdr: str, expected: str) -> bool {
@@ -86,6 +141,9 @@ fn _cookie_has_token(cookie_hdr: str, expected: str) -> bool {
 }
 
 pub fn is_authorized(req: Http.Request, expected_token: str) -> bool {
+    if expected_token == "" {
+        return false
+    }
     if !_is_local_host(Http.header(req, "host")) {
         return false
     }

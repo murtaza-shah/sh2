@@ -12,6 +12,7 @@ import ansi
 import config
 import db
 import pipe
+import sandbox
 
 pub struct CompletionResult {
     buf: str,
@@ -44,17 +45,25 @@ pub fn parse_duration_secs(raw: str) -> Result<i64, str> {
         let val = Conv.parse_i64(Str.substr(s, num_start, i - num_start))?
         let u = Str.byte_at(s, i)
         i += 1
-        if u == 115 {
-            total += val
+        let mult = if u == 115 {
+            1
         } else if u == 109 {
-            total += val * 60
+            60
         } else if u == 104 {
-            total += val * 3600
+            3600
         } else if u == 100 {
-            total += val * 86400
+            86400
         } else {
             return Result.Err("unknown duration unit in '${raw}' (use s, m, h, d)")
         }
+        if val < 0 || val > 9223372036854775807 / mult {
+            return Result.Err("duration overflow in '${raw}'")
+        }
+        let add = val * mult
+        if total > 9223372036854775807 - add {
+            return Result.Err("duration overflow in '${raw}'")
+        }
+        total += add
         saw_any = true
     }
     if !saw_any {
@@ -70,7 +79,9 @@ fn _is_word_byte(b: i64) -> bool {
 
 // Move cursor left by one word (Alt+Left / Ctrl+Left / Alt+B).
 pub fn prev_word_pos(buf: str, cur: i64) -> i64 {
-    var i = if cur > len(buf) {
+    var i = if cur < 0 {
+        0
+    } else if cur > len(buf) {
         len(buf)
     } else {
         cur
@@ -89,6 +100,8 @@ pub fn next_word_pos(buf: str, cur: i64) -> i64 {
     let n = len(buf)
     var i = if cur < 0 {
         0
+    } else if cur > n {
+        n
     } else {
         cur
     }
@@ -196,7 +209,7 @@ pub fn stage_completions(prefix: str) -> [str] {
 }
 
 pub fn builtin_completions(prefix: str, tasks: Map<str, str>, aliases: Map<str, str>) -> [str] {
-    let builtins = [":cache", ":dry", ":flow", ":guards", ":help", ":history", ":record", ":replay", ":sql", ":tasks", ":web", "alias", "cache", "cd", "diff", "exit", "export", "par", "source", "unalias", "unset", "z"]
+    let builtins = [":cache", ":checkpoint", ":dry", ":flow", ":guards", ":help", ":history", ":record", ":redo", ":replay", ":sandbox", ":sb", ":sql", ":tasks", ":try", ":undo", ":web", "alias", "cache", "cd", "diff", "exit", "export", "par", "source", "unalias", "unset", "z"]
     var seen: Set<str> = Set.new()
     var out: [str] = []
     for b in builtins {
@@ -562,7 +575,7 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
             cands = Array.sort_str(cands)
         }
     } else if before_trim == ":help" {
-        let topics = ["cache", "flow", "guards", "keys", "par", "pipe", "record", "replay", "source", "sql", "tasks", "web"]
+        let topics = ["cache", "flow", "guards", "keys", "par", "pipe", "record", "replay", "sandbox", "source", "sql", "tasks", "try", "undo", "web"]
         for t in topics {
             if Str.starts_with(t, token) {
                 cands = push(cands, t)
@@ -570,6 +583,24 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
         }
     } else if before_trim == ":cache" {
         for sub in ["clear", "list", "prune", "stats"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":sandbox" || before_trim == ":sb" {
+        for sub in ["commit", "detach", "diff", "discard", "help", "leave", "list", "reset", "resume", "start", "status"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":sandbox resume" || before_trim == ":sb resume" || before_trim == ":sandbox diff" || before_trim == ":sb diff" || before_trim == ":sandbox commit" || before_trim == ":sb commit" || before_trim == ":sandbox discard" || before_trim == ":sb discard" || before_trim == ":sandbox status" || before_trim == ":sb status" {
+        for sb in sandbox.list_live_sandboxes!(conn) {
+            if Str.starts_with(sb.name, token) {
+                cands = push(cands, sb.name)
+            }
+        }
+    } else if before_trim == ":undo" {
+        for sub in ["help", "list"] {
             if Str.starts_with(sub, token) {
                 cands = push(cands, sub)
             }

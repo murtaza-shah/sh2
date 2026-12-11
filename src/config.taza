@@ -36,12 +36,20 @@ pub struct FlowDef {
     steps: [FlowStep],
 }
 
+pub struct SandboxConfig {
+    symlink_dirs: [str],
+    ignore: [str],
+    max_mb: i64,
+    auto_undo: bool,
+}
+
 pub struct ProjectConfig {
     root: str,
     env: Map<str, str>,
     tasks: Map<str, str>,
     guards: [Guard],
     flows: [FlowDef],
+    sandbox: SandboxConfig,
 }
 
 pub enum GuardDecision {
@@ -49,6 +57,16 @@ pub enum GuardDecision {
     Warn((str, str)),
     Confirm((str, str)),
     Deny((str, str)),
+}
+
+pub fn default_sandbox_config() -> SandboxConfig {
+    let empty_ig: [str] = []
+    return SandboxConfig {
+        symlink_dirs: ["node_modules", "target", ".venv", "venv", ".taza", "dist", "__pycache__"],
+        ignore: empty_ig,
+        max_mb: 256,
+        auto_undo: true,
+    }
 }
 
 pub fn empty_config() -> ProjectConfig {
@@ -62,6 +80,7 @@ pub fn empty_config() -> ProjectConfig {
         tasks: empty_tasks,
         guards: empty_guards,
         flows: empty_flows,
+        sandbox: default_sandbox_config(),
     }
 }
 
@@ -219,13 +238,14 @@ fn _ensure_flow(flows_in: [FlowDef], index_in: Map<str, i64>, fname: str) -> ([F
     }
 }
 
-// Parse sh2.toml: [env], [tasks], [[guard]], [flows.<name>], [flows.<name>.defaults], [flows.<name>.env], [[flows.<name>.step]].
+// Parse sh2.toml: [env], [tasks], [sandbox], [[guard]], [flows.<name>], [flows.<name>.defaults], [flows.<name>.env], [[flows.<name>.step]].
 pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var env: Map<str, str> = Map.new()
     var tasks: Map<str, str> = Map.new()
     var guards: [Guard] = []
     var flows: [FlowDef] = []
     var flow_idx_map: Map<str, i64> = Map.new()
+    var sb_cfg = default_sandbox_config()
     var section = ""
     var active_flow_idx = -1
     var has_guard = false
@@ -280,6 +300,11 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                 active_flow_idx = -1
                 continue
             }
+            if line == "[sandbox]" {
+                section = "sandbox"
+                active_flow_idx = -1
+                continue
+            }
             if line == "[[guard]]" {
                 cur_guard = _empty_guard()
                 has_guard = true
@@ -288,7 +313,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                 continue
             }
             // [[flows.<name>.step]]
-            if Str.starts_with(line, "[[flows.") && Str.ends_with(line, ".step]]") {
+            if Str.starts_with(line, "[[flows.") && Str.ends_with(line, ".step]]") && len(line) > 15 {
                 let fname = Str.trim(Str.substr(line, 8, len(line) - 15))
                 if fname != "" {
                     let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
@@ -302,7 +327,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                 }
             }
             // [flows.<name>.defaults]
-            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".defaults]") {
+            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".defaults]") && len(line) > 17 {
                 let fname = Str.trim(Str.substr(line, 7, len(line) - 17))
                 if fname != "" {
                     let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
@@ -314,7 +339,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                 }
             }
             // [flows.<name>.env]
-            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".env]") {
+            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".env]") && len(line) > 12 {
                 let fname = Str.trim(Str.substr(line, 7, len(line) - 12))
                 if fname != "" {
                     let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
@@ -357,6 +382,33 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
             env = Map.set(env, key, val)
         } else if section == "tasks" {
             tasks = Map.set(tasks, key, val)
+        } else if section == "sandbox" {
+            if key == "symlink_dirs" {
+                sb_cfg = SandboxConfig {
+                    ..sb_cfg,
+                    symlink_dirs: _parse_toml_str_array(raw_val),
+                }
+            } else if key == "ignore" {
+                sb_cfg = SandboxConfig {
+                    ..sb_cfg,
+                    ignore: _parse_toml_str_array(raw_val),
+                }
+            } else if key == "max_mb" {
+                match Conv.parse_i64(val) {
+                    Result.Ok(n) if n > 0 => {
+                        sb_cfg = SandboxConfig {
+                            ..sb_cfg,
+                            max_mb: n,
+                        }
+                    },
+                    _ => {},
+                }
+            } else if key == "auto_undo" {
+                sb_cfg = SandboxConfig {
+                    ..sb_cfg,
+                    auto_undo: Str.lower(val) == "true",
+                }
+            }
         } else if section == "guard" && has_guard {
             if key == "name" {
                 cur_guard = Guard {
@@ -489,6 +541,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
         tasks: tasks,
         guards: guards,
         flows: flows,
+        sandbox: sb_cfg,
     }
 }
 

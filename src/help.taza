@@ -21,6 +21,9 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "  diff @2 @1            line-by-line colored diff between any two captured runs")
         lines = push(lines, "  :record / :replay     record secret-scrubbed session tapes & replay offline")
         lines = push(lines, "  :flow <subcmd>        crash-proof resumable machine! workflows from sh2.toml")
+        lines = push(lines, "  :sandbox / :sb        transactional sandbox sessions (start, leave, resume, diff, commit, discard)")
+        lines = push(lines, "  :try <cmd>            speculatively run cmd in an ephemeral sandbox, review fs diff, then apply/discard")
+        lines = push(lines, "  :undo / :redo / :checkpoint   reversible filesystem snapshots (auto-recorded on commits & mutating cmds)")
         lines = push(lines, "  :web [port|stop]      start/stop live local web companion (HTTP + SSE dashboard)")
         lines = push(lines, "  :history / :sql       query provenance-tagged SQLite history (sh2.db)")
         lines = push(lines, "  cd / z <q>            change directory / smart SQLite frecency jump")
@@ -29,7 +32,8 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "")
         lines = push(lines, Term.styled("Detailed help with examples:", b))
         lines = push(lines, "  :help cache   :help tasks   :help flow    :help par     :help pipe    :help record")
-        lines = push(lines, "  :help guards  :help sql     :help source  :help web     :help keys")
+        lines = push(lines, "  :help sandbox :help try     :help undo    :help guards  :help sql     :help source")
+        lines = push(lines, "  :help web     :help keys")
         return Str.join(lines, "\n")
     }
     if topic == "cache" || topic == ":cache" {
@@ -224,6 +228,43 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "  sh2 --web 7420               " + Term.styled("# run standalone (Ctrl+C to stop)", d))
         return Str.join(lines, "\n")
     }
+    if topic == "sandbox" || topic == ":sandbox" || topic == "sb" || topic == ":sb" || topic == "try" || topic == ":try" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled(":sandbox (:sb) & :try — Transactional sandbox sessions & speculative execution", h))
+        lines = push(lines, "  Clones your project into an isolated workspace (symlinking heavy deps like node_modules/target/.venv")
+        lines = push(lines, "  and keeping .git isolated from diff/commit by default). Commits perform a 3-way conflict check")
+        lines = push(lines, "  and automatically record an :undo snapshot before touching the real working tree.")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Sandbox Commands:", b))
+        lines = push(lines, "  :sandbox start [name]        " + Term.styled("# create & enter a new sandbox ([SANDBOX:<name>])", d))
+        lines = push(lines, "  :sandbox leave               " + Term.styled("# detach back to real tree (keeps sandbox alive!)", d))
+        lines = push(lines, "  :sandbox resume <name|id>    " + Term.styled("# re-enter a detached sandbox", d))
+        lines = push(lines, "  :sandbox list                " + Term.styled("# list active & detached sandboxes", d))
+        lines = push(lines, "  :sandbox status [name]       " + Term.styled("# show +added ~modified -deleted & conflicts", d))
+        lines = push(lines, "  :sandbox diff [name] [path]  " + Term.styled("# show colored line diff against baseline", d))
+        lines = push(lines, "  :sandbox reset [name]        " + Term.styled("# reset sandbox back to its baseline snapshot", d))
+        lines = push(lines, "  :sandbox commit [name] [--force] [--include-git]  " + Term.styled("# apply to real tree (creates :undo)", d))
+        lines = push(lines, "  :sandbox discard [name]      " + Term.styled("# delete sandbox without touching real tree", d))
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Speculative Execution & Headless Agent Mode:", b))
+        lines = push(lines, "  :try sed -i 's/foo/bar/g' src/*.taza    " + Term.styled("# run in temp sandbox, preview diff, [a]pply/[k]eep/[d]iscard", d))
+        lines = push(lines, "  sh2 --sandbox auth-fix -c \"taza test\"   " + Term.styled("# run agent command in named isolated sandbox", d))
+        return Str.join(lines, "\n")
+    }
+    if topic == "undo" || topic == ":undo" || topic == "redo" || topic == ":redo" || topic == "checkpoint" || topic == ":checkpoint" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled(":undo, :redo & :checkpoint — Reversible filesystem history", h))
+        lines = push(lines, "  Automatically records content-addressed pre-images on :sandbox commit, :try apply,")
+        lines = push(lines, "  and mutating commands (rm, mv, cp, >, git reset/checkout, taza fmt, etc.).")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Examples:", b))
+        lines = push(lines, "  :checkpoint before-refactor  " + Term.styled("# save an explicit full working-tree snapshot", d))
+        lines = push(lines, "  :undo list                   " + Term.styled("# list recent undo/redo points", d))
+        lines = push(lines, "  :undo                        " + Term.styled("# revert the most recent recorded mutation", d))
+        lines = push(lines, "  :undo 12                     " + Term.styled("# revert a specific undo entry by id", d))
+        lines = push(lines, "  :redo                        " + Term.styled("# re-apply the most recently undone change", d))
+        return Str.join(lines, "\n")
+    }
     if topic == "keys" {
         var lines: [str] = []
         lines = push(lines, Term.styled("sh2 Interactive Keybindings", h))
@@ -240,7 +281,7 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "  Ctrl+L / Ctrl+C / Ctrl+D   clear screen / cancel line / EOF exit")
         return Str.join(lines, "\n")
     }
-    return "Unknown help topic '${topic_raw}'. Try: :help cache | tasks | flow | par | pipe | record | guards | sql | source | web | keys"
+    return "Unknown help topic '${topic_raw}'. Try: :help cache | tasks | flow | par | pipe | record | sandbox | try | undo | guards | sql | source | web | keys"
 }
 
 expect Str.contains(render_help("cache"), "cache 5m")
