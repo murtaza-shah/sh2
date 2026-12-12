@@ -1,3 +1,4 @@
+import std.Db
 import std.Fs
 import std.Io
 import std.Os
@@ -6,6 +7,9 @@ import std.Str
 import std.Term
 import std.Time
 import ansi
+import db
+import entities
+import jobs_core
 import pipe
 import runner
 
@@ -21,32 +25,144 @@ pub struct ParItem {
     stdout: str,
 }
 
-// Parse `par [a, b, c] { cmd }` or `par [a b c] { cmd }`.
+// Find the closing ']' matching the opening '[' at index 0, respecting nested '[...]' and quotes.
+fn _find_matching_bracket(s: str) -> i64 {
+    let n = len(s)
+    if n == 0 || Str.byte_at(s, 0) != 91 {
+        return -1
+    }
+    var depth = 0
+    var in_sq = false
+    var in_dq = false
+    var esc = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(s, i)
+        if esc {
+            esc = false
+            i += 1
+            continue
+        }
+        if b == 92 && !in_sq {
+            esc = true
+            i += 1
+            continue
+        }
+        if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 34 && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq {
+            if b == 91 {
+                depth += 1
+            } else if b == 93 {
+                depth -= 1
+                if depth == 0 {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Quote-aware split of targets inside `par [...]`, treating unquoted commas and whitespace as separators.
+fn _split_par_targets(raw: str) -> [str] {
+    let n = len(raw)
+    var out: [str] = []
+    var cur: [str] = []
+    var has_tok = false
+    var in_sq = false
+    var in_dq = false
+    var esc = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(raw, i)
+        if esc {
+            cur = push(cur, Str.substr(raw, i, 1))
+            has_tok = true
+            esc = false
+            i += 1
+            continue
+        }
+        if b == 92 && !in_sq {
+            esc = true
+            i += 1
+            continue
+        }
+        if b == 39 && !in_dq {
+            in_sq = !in_sq
+            has_tok = true
+            i += 1
+            continue
+        }
+        if b == 34 && !in_sq {
+            in_dq = !in_dq
+            has_tok = true
+            i += 1
+            continue
+        }
+        if !in_sq && !in_dq && (b == 32 || b == 9 || b == 44) {
+            if has_tok {
+                out = push(out, Str.join(cur, ""))
+                cur = []
+                has_tok = false
+            }
+            i += 1
+            continue
+        }
+        cur = push(cur, Str.substr(raw, i, 1))
+        has_tok = true
+        i += 1
+    }
+    if has_tok {
+        out = push(out, Str.join(cur, ""))
+    }
+    return out
+}
+
+// Parse `par [a, b, c] { cmd }`, `par [@last.files] { cmd }`, `par [@last.files[0], b] { cmd }`, or `par @last.files { cmd }`.
 pub fn parse_par(raw: str) -> Option<ParSpec> {
     let s = Str.trim(raw)
     if !Str.starts_with(s, "par ") {
         return Option.None
     }
     let after_par = Str.trim(Str.substr(s, 4, len(s) - 4))
-    if !Str.starts_with(after_par, "[") {
+    var targets: [str] = []
+    var after_targets = ""
+    if Str.starts_with(after_par, "[") {
+        let rb = _find_matching_bracket(after_par)
+        if rb <= 1 {
+            return Option.None
+        }
+        let targets_raw = Str.substr(after_par, 1, rb - 1)
+        targets = _split_par_targets(targets_raw)
+        after_targets = Str.trim(Str.substr(after_par, rb + 1, len(after_par) - rb - 1))
+    } else if Str.starts_with(after_par, "@") {
+        // Shorthand: `par @last.files { cmd }` or `par @last { cmd }`
+        let lb = Str.find(after_par, "{")
+        if lb <= 1 {
+            return Option.None
+        }
+        let ref_tok = Str.trim(Str.substr(after_par, 0, lb))
+        let is_valid_ref = match entities.parse_entity_ref(ref_tok) {
+            Option.Some(_) => true,
+            Option.None => ref_tok == "@err" || jobs_core.parse_job_ref(ref_tok) != Option.None || pipe.parse_run_ref(ref_tok) != Option.None,
+        }
+        if !is_valid_ref {
+            return Option.None
+        }
+        targets = [ref_tok]
+        after_targets = Str.trim(Str.substr(after_par, lb, len(after_par) - lb))
+    } else {
         return Option.None
     }
-    let rb = Str.find(after_par, "]")
-    if rb <= 1 {
+    if !Str.starts_with(after_targets, "{") || !Str.ends_with(after_targets, "}") {
         return Option.None
     }
-    let targets_raw = Str.substr(after_par, 1, rb - 1)
-    let after_rb = Str.trim(Str.substr(after_par, rb + 1, len(after_par) - rb - 1))
-    if !Str.starts_with(after_rb, "{") || !Str.ends_with(after_rb, "}") {
-        return Option.None
-    }
-    let body = Str.trim(Str.substr(after_rb, 1, len(after_rb) - 2))
-    if body == "" {
-        return Option.None
-    }
-    let cleaned = Str.replace(targets_raw, ",", " ")
-    let targets = pipe.tokenize(cleaned)
-    if len(targets) == 0 {
+    let body = Str.trim(Str.substr(after_targets, 1, len(after_targets) - 2))
+    if body == "" || len(targets) == 0 {
         return Option.None
     }
     return Option.Some(ParSpec {
@@ -55,10 +171,81 @@ pub fn parse_par(raw: str) -> Option<ParSpec> {
     })
 }
 
-// Expand `{}` placeholders in a par command template for a given target.
+// Expand any `@last.*` / `@err.*` / `@N.*` / `@last` entity targets in a ParSpec against sh2.db.
+pub fn resolve_par_targets!(conn: Db.Db, cwd: str, spec: ParSpec) -> Result<ParSpec, str> {
+    var resolved: [str] = []
+    for t in spec.targets {
+        match entities.parse_entity_ref(t) {
+            Option.Some(eref) => {
+                let run = match db.resolve_run_target!(conn, eref.run) {
+                    Option.Some(r) => r,
+                    Option.None => return Result.Err("par: no captured run for '${t}'"),
+                }
+                let eff_cwd = if run.cwd != "" {
+                    run.cwd
+                } else {
+                    cwd
+                }
+                let es = db.extract_verified_entities!(run.plain_out, eff_cwd)
+                let vals = entities.resolve_entity_ref(eref, es, run.plain_out)?
+                if len(vals) == 0 {
+                    return Result.Err("par: no '${eref.bucket}' entities found for '${t}'")
+                }
+                for v in vals {
+                    resolved = push(resolved, v)
+                }
+            },
+            Option.None => {
+                let bare_rt = if t == "@err" {
+                    Option.Some(entities.RunTarget.LastErr)
+                } else {
+                    match jobs_core.parse_job_ref(t) {
+                        Option.Some(jid) => Option.Some(entities.RunTarget.Job(jid)),
+                        Option.None => match pipe.parse_run_ref(t) {
+                            Option.Some(n) => Option.Some(entities.RunTarget.Nth(n)),
+                            Option.None => Option.None,
+                        },
+                    }
+                }
+                match bare_rt {
+                    Option.Some(rt) => {
+                        let run = match db.resolve_run_target!(conn, rt) {
+                            Option.Some(r) => r,
+                            Option.None => return Result.Err("par: no captured run for '${t}'"),
+                        }
+                        var added = 0
+                        for line in pipe.to_lines(run.plain_out) {
+                            let tr = Str.trim(line)
+                            if tr != "" {
+                                resolved = push(resolved, tr)
+                                added += 1
+                            }
+                        }
+                        if added == 0 {
+                            return Result.Err("par: captured run '${t}' has no non-empty lines")
+                        }
+                    },
+                    Option.None => {
+                        resolved = push(resolved, t)
+                    },
+                }
+            },
+        }
+    }
+    if len(resolved) == 0 {
+        return Result.Err("par: target list resolved to 0 targets")
+    }
+    let expanded_tmpl = db.expand_line_entities!(conn, cwd, spec.cmd_template)?
+    return Result.Ok(ParSpec {
+        targets: resolved,
+        cmd_template: expanded_tmpl,
+    })
+}
+
+// Expand `{}` placeholders in a par command template for a given target (safely shell-quoting targets with spaces/metacharacters).
 pub fn expand_target_cmd(template: str, target: str) -> str {
     if Str.contains(template, "{}") {
-        return Str.replace(template, "{}", target)
+        return Str.replace(template, "{}", entities.shell_quote(target))
     }
     return template
 }

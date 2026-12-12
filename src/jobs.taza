@@ -1,0 +1,387 @@
+import std.Conv
+import std.Db
+import std.Io
+import std.Map
+import std.Os
+import std.Pty
+import std.Str
+import std.Term
+import std.Time
+import ansi
+import db
+import jobs_core
+import pipe
+import runner
+
+pub table BgJob {
+    id: i64 primary_key autoincrement,
+    cmd: str,
+    cwd: str,
+    state_name: str,
+    lifecycle_json: str,
+    pid: i64,
+    exit_code: i64,
+    duration_ms: i64,
+    raw_out: str,
+    plain_out: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS BgJob (id INTEGER PRIMARY KEY AUTOINCREMENT, cmd TEXT NOT NULL, cwd TEXT NOT NULL, state_name TEXT NOT NULL, lifecycle_json TEXT NOT NULL, pid INTEGER NOT NULL, exit_code INTEGER NOT NULL, duration_ms INTEGER NOT NULL, raw_out TEXT NOT NULL, plain_out TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_bgjob_state ON BgJob(state_name, id DESC)")?
+    return Result.Ok(0)
+}
+
+pub fn get_job!(conn: Db.Db, id: i64) -> Option<BgJob> {
+    let _ = ensure_tables!(conn)
+    if id < 1 {
+        return Option.None
+    }
+    let rows = sql(conn) { SELECT * FROM BgJob WHERE id = $id LIMIT 1 }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return Option.Some(rows[0])
+}
+
+pub fn list_jobs!(conn: Db.Db, limit: i64) -> [BgJob] {
+    let _ = ensure_tables!(conn)
+    return sql(conn) { SELECT * FROM BgJob ORDER BY id DESC LIMIT $limit }
+}
+
+pub fn running_job_count!(conn: Db.Db) -> i64 {
+    let _ = ensure_tables!(conn)
+    let st_run = "Running"
+    let rows = sql(conn) { SELECT * FROM BgJob WHERE state_name = $st_run LIMIT 100 }
+    return len(rows)
+}
+
+fn _finish_job_in_db!(db_path: str, job_id: i64, cmd: str, cwd: str, author_kind: str, code: i64, dur_ms: i64, raw_out: str, plain_out: str) -> void {
+    match db.open_db!(db_path) {
+        Result.Err(_) => return,
+        Result.Ok(bg_conn) => {
+            let _ = ensure_tables!(bg_conn)
+            let rows = sql(bg_conn) { SELECT * FROM BgJob WHERE id = $job_id LIMIT 1 }
+            if len(rows) > 0 {
+                let row = rows[0]
+                if row.state_name == "Running" {
+                    let next_m = match jobs_core.JobLifecycle.load(row.lifecycle_json) {
+                        Result.Ok(m0) => match m0
+                            |> jobs_core.JobLifecycle.send(jobs_core.JobLifecycleEvent.Finish((code, dur_ms))) {
+                            Result.Ok(m1) => Option.Some(m1),
+                            Result.Err(_) => Option.None,
+                        },
+                        Result.Err(_) => Option.None,
+                    }
+                    let sname = match next_m {
+                        Option.Some(m) => jobs_core.job_state_label(m.state),
+                        Option.None => "Done",
+                    }
+                    let ljson = match next_m {
+                        Option.Some(m) => jobs_core.JobLifecycle.save(m),
+                        Option.None => row.lifecycle_json,
+                    }
+                    let cap_raw = ansi.cap_bytes(raw_out, 262144)
+                    let cap_plain = ansi.cap_bytes(plain_out, 262144)
+                    let now = Time.now_ms!()
+                    let _ = sql(bg_conn) { UPDATE BgJob SET state_name = $sname, lifecycle_json = $ljson, exit_code = $code, duration_ms = $dur_ms, raw_out = $cap_raw, plain_out = $cap_plain, updated_at = $now WHERE id = $job_id }
+                }
+            }
+            let _ = db.record_run!(bg_conn, "job-${job_id}", author_kind, cwd, "", cmd, code, dur_ms, ansi.is_mutating_cmd(cmd), raw_out, plain_out)
+        },
+    }
+}
+
+// Spawn a command cleanly in a background PTY (zero prompt garbling), persisting output & PID in BgJob.
+pub fn spawn_bg_job!(conn: Db.Db, db_path: str, cmd: str, cwd: str, author_kind: str, wake_term: bool) -> Result<(BgJob, Task<i64>), str> {
+    let _ = ensure_tables!(conn)?
+    let ctx = jobs_core.JobLifecycleCtx {
+        cmd: cmd,
+        pid: 0,
+        duration_ms: 0,
+    }
+    let m0 = jobs_core.JobLifecycle.new(ctx)
+    let ljson = jobs_core.JobLifecycle.save(m0)
+    let sname = "Running"
+    let empty_s = ""
+    let now = Time.now_ms!()
+    let _ = sql(conn) { INSERT INTO BgJob(cmd, cwd, state_name, lifecycle_json, pid, exit_code, duration_ms, raw_out, plain_out, created_at, updated_at) VALUES($cmd, $cwd, $sname, $ljson, 0, 0, 0, $empty_s, $empty_s, $now, $now) }
+    let rows = sql(conn) { SELECT * FROM BgJob ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return Result.Err("failed to persist background job")
+    }
+    let job_row = rows[0]
+    let jid = job_row.id
+    let sh = runner.backing_shell!()
+    let bg_db = db_path
+    let bg_cmd = cmd
+    let bg_cwd = cwd
+    let bg_author = author_kind
+    let tk = spawn fn() => i64 {
+        let started = Time.now_ms!()
+        var opts = Pty.default_options()
+            |> Pty.with_env("PAGER", "cat")
+            |> Pty.with_env("GIT_PAGER", "cat")
+        if bg_cwd != "" {
+            opts = Pty.with_cwd(opts, bg_cwd)
+        }
+        match Pty.open_with!(sh, ["-c", bg_cmd], opts) {
+            Result.Err(err) => {
+                _finish_job_in_db!(bg_db, jid, bg_cmd, bg_cwd, bg_author, 127, Time.now_ms!() - started, err, err)
+                if wake_term {
+                    Term.wake!()
+                }
+                return 0
+            },
+            Result.Ok(p) => {
+                defer Pty.close!(p)
+                let child_pid = Pty.pid(p)
+                match db.open_db!(bg_db) {
+                    Result.Ok(pc) => {
+                        let _ = ensure_tables!(pc)
+                        let tnow = Time.now_ms!()
+                        let _ = sql(pc) { UPDATE BgJob SET pid = $child_pid, updated_at = $tnow WHERE id = $jid }
+                    },
+                    Result.Err(_) => {},
+                }
+                var chunks: [str] = []
+                var captured = 0
+                while true {
+                    match Pty.read!(p, 4096) {
+                        Result.Ok(opt) => {
+                            match opt {
+                                Option.Some(ch) => {
+                                    if captured < 262144 {
+                                        let take = ansi.cap_bytes(ch, 262144 - captured)
+                                        chunks = push(chunks, take)
+                                        captured += len(take)
+                                    }
+                                },
+                                Option.None => break,
+                            }
+                        },
+                        Result.Err(_) => break,
+                    }
+                }
+                let code = match Pty.wait_code!(p) {
+                    Result.Ok(c) => c,
+                    Result.Err(_) => 1,
+                }
+                let raw = Str.join(chunks, "")
+                let plain = ansi.strip_ansi(raw)
+                _finish_job_in_db!(bg_db, jid, bg_cmd, bg_cwd, bg_author, code, Time.now_ms!() - started, raw, plain)
+                if wake_term {
+                    Term.wake!()
+                }
+                return 0
+            },
+        }
+    }
+    return Result.Ok((job_row, tk))
+}
+
+// Terminate a running background job via SIGTERM.
+pub fn kill_job!(conn: Db.Db, id: i64) -> Result<BgJob, str> {
+    let row = match get_job!(conn, id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("job @job${id} not found"),
+    }
+    if row.state_name != "Running" {
+        return Result.Err("job @job${id} is not running (state: ${row.state_name})")
+    }
+    if row.pid > 0 {
+        let _ = Os.kill!(row.pid, Os.Signal.Term)
+    }
+    let m0 = jobs_core.JobLifecycle.load(row.lifecycle_json)?
+    let ljson = match m0 |> jobs_core.JobLifecycle.send(jobs_core.JobLifecycleEvent.Kill) {
+        Result.Ok(m1) => jobs_core.JobLifecycle.save(m1),
+        Result.Err(_) => row.lifecycle_json,
+    }
+    let sname = "Killed"
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE BgJob SET state_name = $sname, lifecycle_json = $ljson, updated_at = $now WHERE id = $id }
+    return match get_job!(conn, id) {
+        Option.Some(u) => Result.Ok(u),
+        Option.None => Result.Ok(row),
+    }
+}
+
+// Block until a background job finishes (or timeout_ms elapses).
+pub fn wait_job!(conn: Db.Db, id: i64, timeout_ms: i64) -> Result<BgJob, str> {
+    let deadline = if timeout_ms > 0 {
+        Time.now_ms!() + timeout_ms
+    } else {
+        0
+    }
+    while true {
+        match get_job!(conn, id) {
+            Option.None => return Result.Err("job @job${id} not found"),
+            Option.Some(r) => {
+                if r.state_name != "Running" {
+                    return Result.Ok(r)
+                }
+            },
+        }
+        if deadline > 0 && Time.now_ms!() >= deadline {
+            return Result.Err("timed out waiting for @job${id}")
+        }
+        Time.sleep_ms!(40)
+    }
+    return Result.Err("wait_job exited unexpectedly")
+}
+
+// Execute a single watch tick, returning RunResult.
+fn _watch_tick!(cmd: str, cwd: str) -> runner.RunResult {
+    let started = Time.now_ms!()
+    let empty_env: Map<str, str> = Map.new()
+    return match runner.run_pty_with_opts!(cmd, cwd, empty_env, []) {
+        Result.Ok(r) => r,
+        Result.Err(err) => runner.RunResult {
+            exit_code: 127,
+            duration_ms: Time.now_ms!() - started,
+            raw_out: err,
+            plain_out: err,
+            from_cache: false,
+        },
+    }
+}
+
+fn _watch_condition_met(cond: jobs_core.WatchCondition, exit_code: i64, tick: i64, changed: bool) -> bool {
+    return match cond {
+        jobs_core.WatchCondition.Forever => false,
+        jobs_core.WatchCondition.UntilOk => exit_code == 0,
+        jobs_core.WatchCondition.UntilFail => exit_code != 0,
+        jobs_core.WatchCondition.UntilChange => tick > 1 && changed,
+    }
+}
+
+// Run differential & condition-triggered `:watch` (foreground or background BgJob).
+pub fn run_watch!(conn: Db.Db, db_path: str, cwd: str, author_kind: str, spec: jobs_core.WatchSpec, wake_term: bool) -> Result<runner.RunResult, str> {
+    if spec.background {
+        let _ = ensure_tables!(conn)?
+        let label_cmd = ":watch ${spec.interval_secs}s ${spec.cmd}"
+        let ctx = jobs_core.JobLifecycleCtx {
+            cmd: label_cmd,
+            pid: 0,
+            duration_ms: 0,
+        }
+        let m0 = jobs_core.JobLifecycle.new(ctx)
+        let ljson = jobs_core.JobLifecycle.save(m0)
+        let sname = "Running"
+        let empty_s = ""
+        let now = Time.now_ms!()
+        let _ = sql(conn) { INSERT INTO BgJob(cmd, cwd, state_name, lifecycle_json, pid, exit_code, duration_ms, raw_out, plain_out, created_at, updated_at) VALUES($label_cmd, $cwd, $sname, $ljson, 0, 0, 0, $empty_s, $empty_s, $now, $now) }
+        let rows = sql(conn) { SELECT * FROM BgJob ORDER BY id DESC LIMIT 1 }
+        if len(rows) == 0 {
+            return Result.Err("failed to persist background watch job")
+        }
+        let jid = rows[0].id
+        let bg_db = db_path
+        let bg_cwd = cwd
+        let bg_author = author_kind
+        let bg_spec = spec
+        let _tk = spawn fn() => i64 {
+            let started = Time.now_ms!()
+            var prev_plain = ""
+            var tick = 0
+            var last_res = runner.RunResult {
+                exit_code: 0,
+                duration_ms: 0,
+                raw_out: "",
+                plain_out: "",
+                from_cache: false,
+            }
+            while true {
+                tick += 1
+                last_res = _watch_tick!(bg_spec.cmd, bg_cwd)
+                let (changed, _d) = jobs_core.diff_watch_tick(prev_plain, last_res.plain_out)
+                if _watch_condition_met(bg_spec.condition, last_res.exit_code, tick, changed) {
+                    break
+                }
+                if bg_spec.max_ticks > 0 && tick >= bg_spec.max_ticks {
+                    break
+                }
+                prev_plain = last_res.plain_out
+                Time.sleep_ms!(bg_spec.interval_secs * 1000)
+            }
+            _finish_job_in_db!(bg_db, jid, label_cmd, bg_cwd, bg_author, last_res.exit_code, Time.now_ms!() - started, last_res.raw_out, last_res.plain_out)
+            if wake_term {
+                Term.wake!()
+            }
+            return 0
+        }
+        Io.println!("Started background watcher @job${jid} (every ${spec.interval_secs}s): ${spec.cmd}")
+        return Result.Ok(runner.RunResult {
+            exit_code: 0,
+            duration_ms: 0,
+            raw_out: "",
+            plain_out: "",
+            from_cache: false,
+        })
+    }
+    // Foreground differential watch (interrupted cleanly via SIGINT or when condition/count finishes)
+    let hdr_s = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let err_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let grn = Term.style() |> Term.fg(Term.Color.Green)
+    let red = Term.style() |> Term.fg(Term.Color.Red)
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    var prev_plain = ""
+    var tick = 0
+    var last_res = runner.RunResult {
+        exit_code: 0,
+        duration_ms: 0,
+        raw_out: "",
+        plain_out: "",
+        from_cache: false,
+    }
+    while true {
+        tick += 1
+        last_res = _watch_tick!(spec.cmd, cwd)
+        let (changed, diff_txt) = jobs_core.diff_watch_tick(prev_plain, last_res.plain_out)
+        let st_badge = if last_res.exit_code == 0 {
+            Term.styled("exit 0", ok_s)
+        } else {
+            Term.styled("exit ${last_res.exit_code}", err_s)
+        }
+        let chg_badge = if tick == 1 {
+            "initial"
+        } else if changed {
+            Term.styled("changed", Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold)
+        } else {
+            Term.styled("unchanged", dim)
+        }
+        Io.println!(Term.styled("[watch #${tick} · ${spec.interval_secs}s]", hdr_s) + " ${st_badge} · ${chg_badge}  ${Term.styled(spec.cmd, dim)}")
+        if tick == 1 {
+            if last_res.plain_out != "" {
+                Io.print!(last_res.plain_out)
+                if !Str.ends_with(last_res.plain_out, "\n") {
+                    Io.println!("")
+                }
+            }
+        } else if changed {
+            for dl in pipe.to_lines(diff_txt) {
+                if Str.starts_with(dl, "+ ") {
+                    Io.println!(Term.styled(dl, grn))
+                } else if Str.starts_with(dl, "- ") {
+                    Io.println!(Term.styled(dl, red))
+                } else {
+                    Io.println!(dl)
+                }
+            }
+        }
+        Io.flush!()
+        if _watch_condition_met(spec.condition, last_res.exit_code, tick, changed) {
+            Io.println!(Term.styled("[watch condition met on tick #${tick}]", ok_s))
+            break
+        }
+        if spec.max_ticks > 0 && tick >= spec.max_ticks {
+            break
+        }
+        prev_plain = last_res.plain_out
+        Time.sleep_ms!(spec.interval_secs * 1000)
+    }
+    return Result.Ok(last_res)
+}

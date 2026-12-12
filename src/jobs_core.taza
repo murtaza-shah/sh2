@@ -1,0 +1,261 @@
+import std.Conv
+import std.Str
+import complete
+import pipe
+
+// Type-safe lifecycle protocol for a clean background job (`<cmd> &`).
+pub strict machine JobLifecycle {
+    context {
+        cmd: str,
+        pid: i64,
+        duration_ms: i64,
+    }
+
+    initial state Running
+    state Done(exit_code: i64)
+    state Killed
+
+    on Running, Finish(info: (i64, i64)) -> {
+        let (code, dur) = info
+        ctx.duration_ms = dur
+        Done(code)
+    }
+    on Running, Kill -> Killed
+}
+
+pub enum WatchCondition {
+    Forever,
+    UntilOk,
+    UntilFail,
+    UntilChange,
+}
+
+pub struct WatchSpec {
+    interval_secs: i64,
+    condition: WatchCondition,
+    max_ticks: i64,
+    background: bool,
+    cmd: str,
+}
+
+pub fn job_state_label(st: JobLifecycleState) -> str {
+    return match st {
+        JobLifecycleState.Running => "Running",
+        JobLifecycleState.Done(_) => "Done",
+        JobLifecycleState.Killed => "Killed",
+    }
+}
+
+// Detect a quote-aware trailing `&` (NOT `&&`, NOT `2>&1`, NOT inside quotes) and return the trimmed inner command.
+pub fn parse_bg_suffix(raw: str) -> Option<str> {
+    let s = Str.trim(raw)
+    let n = len(s)
+    if n < 2 || !Str.ends_with(s, "&") {
+        return Option.None
+    }
+    var in_sq = false
+    var in_dq = false
+    var esc = false
+    var i = 0
+    while i < n - 1 {
+        let b = Str.byte_at(s, i)
+        if esc {
+            esc = false
+            i += 1
+            continue
+        }
+        if b == 92 && !in_sq {
+            esc = true
+            i += 1
+            continue
+        }
+        if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 34 && !in_sq {
+            in_dq = !in_dq
+        }
+        i += 1
+    }
+    if in_sq || in_dq || esc {
+        return Option.None
+    }
+    // Reject `&&` and `>&` (fd redirects like `2>&1` wouldn't end in `&`, and `>&` at end is malformed)
+    let prev = Str.byte_at(s, n - 2)
+    if prev == 38 || prev == 62 {
+        return Option.None
+    }
+    let inner = Str.trim(Str.substr(s, 0, n - 1))
+    if inner == "" {
+        return Option.None
+    }
+    return Option.Some(inner)
+}
+
+// Parse `@job1`, `@job12`, `@j1` into Some(job_id).
+pub fn parse_job_ref(tok: str) -> Option<i64> {
+    let s = Str.trim(tok)
+    var num_s = ""
+    if Str.starts_with(s, "@job") && len(s) > 4 {
+        num_s = Str.substr(s, 4, len(s) - 4)
+    } else if Str.starts_with(s, "@j") && len(s) > 2 {
+        num_s = Str.substr(s, 2, len(s) - 2)
+    } else {
+        return Option.None
+    }
+    for i in len(num_s) {
+        let b = Str.byte_at(num_s, i)
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+    }
+    return match Conv.parse_i64(num_s) {
+        Result.Ok(v) if v >= 1 => Option.Some(v),
+        _ => Option.None,
+    }
+}
+
+// Parse `:watch [interval] [--until-ok|--until-fail|--until-change] [--count N] [--bg] <cmd>`.
+pub fn parse_watch_args(head_raw: str) -> Result<WatchSpec, str> {
+    let trimmed = Str.trim(head_raw)
+    if !Str.starts_with(trimmed, ":watch") {
+        return Result.Err("expected :watch")
+    }
+    var rest = Str.trim(Str.substr(trimmed, 6, len(trimmed) - 6))
+    if rest == "" {
+        return Result.Err("usage: :watch [interval] [--until-ok|--until-fail|--until-change] [--count N] [--bg] <cmd>")
+    }
+    var interval = 2
+    var cond = WatchCondition.Forever
+    var max_ticks = 0
+    var bg = false
+    // Check trailing `&` for background watch
+    match parse_bg_suffix(rest) {
+        Option.Some(inner) => {
+            bg = true
+            rest = inner
+        },
+        Option.None => {},
+    }
+    // Consume leading options / optional duration token
+    while true {
+        rest = Str.trim(rest)
+        if rest == "" {
+            return Result.Err("watch requires a command to run")
+        }
+        let sp = Str.find(rest, " ")
+        let tok = if sp > 0 {
+            Str.substr(rest, 0, sp)
+        } else {
+            rest
+        }
+        let after = if sp > 0 {
+            Str.trim(Str.substr(rest, sp + 1, len(rest) - sp - 1))
+        } else {
+            ""
+        }
+        if tok == "--until-ok" {
+            cond = WatchCondition.UntilOk
+            rest = after
+            continue
+        }
+        if tok == "--until-fail" {
+            cond = WatchCondition.UntilFail
+            rest = after
+            continue
+        }
+        if tok == "--until-change" {
+            cond = WatchCondition.UntilChange
+            rest = after
+            continue
+        }
+        if tok == "--bg" {
+            bg = true
+            rest = after
+            continue
+        }
+        if tok == "--count" || tok == "-n" {
+            let sp2 = Str.find(after, " ")
+            if sp2 <= 0 {
+                return Result.Err("--count requires a positive integer and a command")
+            }
+            let num_s = Str.substr(after, 0, sp2)
+            match Conv.parse_i64(num_s) {
+                Result.Ok(c) if c >= 1 => {
+                    max_ticks = c
+                    rest = Str.trim(Str.substr(after, sp2 + 1, len(after) - sp2 - 1))
+                    continue
+                },
+                _ => return Result.Err("invalid --count '${num_s}'"),
+            }
+        }
+        // Optional duration (only if followed by a command and ends with s/m/h/d or is pure digits)
+        if after != "" {
+            match complete.parse_duration_secs(tok) {
+                Result.Ok(secs) if secs >= 1 => {
+                    interval = secs
+                    rest = after
+                    continue
+                },
+                _ => {},
+            }
+        }
+        break
+    }
+    if rest == "" {
+        return Result.Err("watch requires a command to run")
+    }
+    return Result.Ok(WatchSpec {
+        interval_secs: interval,
+        condition: cond,
+        max_ticks: max_ticks,
+        background: bg,
+        cmd: rest,
+    })
+}
+
+// Compute whether a watch tick changed vs previous tick and return its diff lines.
+pub fn diff_watch_tick(prev_plain: str, cur_plain: str) -> (bool, str) {
+    if prev_plain == cur_plain {
+        return (false, "")
+    }
+    let d = pipe.diff_lines(prev_plain, cur_plain)
+    if d == "(no differences)" {
+        return (false, "")
+    }
+    return (true, d)
+}
+
+pub fn format_jobs_badge(running: i64) -> str {
+    if running <= 0 {
+        return ""
+    }
+    return "[jobs: ${running} running]"
+}
+
+expect parse_bg_suffix("sleep 5 &") == Option.Some("sleep 5")
+expect parse_bg_suffix("echo a && echo b") == Option.None
+expect parse_bg_suffix("echo 'hi &'") == Option.None
+expect parse_bg_suffix("cmd 2>&1") == Option.None
+expect parse_job_ref("@job1") == Option.Some(1)
+expect parse_job_ref("@j42") == Option.Some(42)
+expect parse_job_ref("@last") == Option.None
+expect match parse_watch_args(":watch 5s --until-ok --count 10 curl -fsS http://localhost:8080") {
+    Result.Ok(w) => w.interval_secs == 5 && w.condition == WatchCondition.UntilOk && w.max_ticks == 10 && !w.background && w.cmd == "curl -fsS http://localhost:8080",
+    Result.Err(_) => false,
+}
+expect match parse_watch_args(":watch 1s --until-change ls -la &") {
+    Result.Ok(w) => w.interval_secs == 1 && w.condition == WatchCondition.UntilChange && w.background && w.cmd == "ls -la",
+    Result.Err(_) => false,
+}
+
+expect {
+    let j0 = JobLifecycle.new(JobLifecycleCtx {
+        cmd: "sleep 1",
+        pid: 42,
+        duration_ms: 0,
+    })
+    match j0 |> JobLifecycle.send(JobLifecycleEvent.Finish((0, 100))) {
+        Result.Ok(j1) => j1.state == JobLifecycleState.Done(0) && JobLifecycle.is_done(j1),
+        Result.Err(_) => false,
+    }
+}

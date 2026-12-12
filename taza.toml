@@ -20,3 +20,33 @@ name = "sandbox-core-is-pure"
 files = "src/sandbox_core.taza"
 forbid_impure = true
 message = "src/sandbox_core.taza must remain pure"
+
+[[rule]]
+name = "entities-extractor-is-pure"
+files = "src/entities.taza"
+forbid_impure = true
+message = "src/entities.taza must remain pure"
+
+[[rule]]
+name = "cockpit-core-is-pure"
+files = "src/cockpit_core.taza"
+forbid_impure = true
+message = "src/cockpit_core.taza must remain pure"
+
+[[rule]]
+name = "actions-core-is-pure"
+files = "src/actions.taza"
+forbid_impure = true
+message = "src/actions.taza must remain pure"
+
+[[rule]]
+name = "lenses-core-is-pure"
+files = "src/lenses.taza"
+forbid_impure = true
+message = "src/lenses.taza must remain pure"
+
+[[rule]]
+name = "jobs-core-is-pure"
+files = "src/jobs_core.taza"
+forbid_impure = true
+message = "src/jobs_core.taza must remain pure"

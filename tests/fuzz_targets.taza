@@ -3,10 +3,15 @@ import std.Map
 import std.Prop
 import std.Str
 import std.Test
+import actions
 import ansi
+import cockpit_core
 import complete
 import config
+import entities
 import help
+import jobs_core
+import lenses
 import par
 import pipe
 import sandbox_core
@@ -286,6 +291,65 @@ pub fn fuzz_sandbox_core(raw: str) -> bool {
     return true
 }
 
+// 7. Raw-byte fuzzer for pure entity extraction, ref parsing, shell quoting, and picker flattening.
+pub fn fuzz_entities(raw: str) -> bool {
+    let es = entities.extract_entities(raw)
+    let _ = entities.available_buckets(es)
+    let _ = entities.flatten_for_picker(es, "all")
+    let _ = entities.format_entities_table(es)
+    let q = entities.shell_quote(raw)
+    if len(q) == 0 {
+        return false
+    }
+    match entities.parse_entity_ref(raw) {
+        Option.Some(eref) => {
+            let _ = entities.resolve_entity_ref(eref, es, raw)
+        },
+        Option.None => {},
+    }
+    let _ = entities.find_refs_in_line(raw)
+    return true
+}
+
+// 8. Raw-byte fuzzer for cockpit_core lane argument parsing, name sanitization, and badge formatting.
+pub fn fuzz_cockpit_core(raw: str) -> bool {
+    let _ = cockpit_core.parse_lane_new_args(raw)
+    let clean = cockpit_core.sanitize_lane_name(raw)
+    if clean == "" || len(clean) > 48 {
+        return false
+    }
+    let _ = cockpit_core.format_cockpit_badge(len(raw) % 5, len(raw) % 3, len(raw) % 4, len(raw) % 2)
+    return true
+}
+
+// 9. Raw-byte fuzzer for actions, lenses (JSON/Table/Log), and jobs_core (bg &, @jobN, :watch).
+pub fn fuzz_actions_lenses_jobs(raw: str) -> bool {
+    let es = entities.extract_entities(raw)
+    let acts = actions.suggest_actions(raw, 1, es, "nvim", 2)
+    let _ = actions.format_actions_list(acts)
+    let _ = lenses.detect_lens(raw)
+    let _ = lenses.build_json_tree(raw)
+    match lenses.parse_table(raw) {
+        Option.Some(tbl) => {
+            let s = lenses.sort_table_by_col(tbl, 0, false)
+            let _ = lenses.table_col_stats(s, 0)
+            let _ = lenses.format_table_lines(s, 0, false)
+        },
+        Option.None => {},
+    }
+    let logs = lenses.parse_logs(raw)
+    let e_logs = lenses.filter_logs(logs, "ERROR")
+    let w_logs = lenses.filter_logs(logs, "WARN")
+    if len(e_logs) > len(w_logs) || len(w_logs) > len(logs) {
+        return false
+    }
+    let _ = jobs_core.parse_bg_suffix(raw)
+    let _ = jobs_core.parse_job_ref(raw)
+    let _ = jobs_core.parse_watch_args(raw)
+    let _ = jobs_core.diff_watch_tick(raw, raw + "x")
+    return true
+}
+
 // Smoke test so `taza test` also validates all fuzz targets compile & pass on baseline seeds
 fn test_fuzz_targets_smoke!() -> void {
     let seeds = ["", "[flows.env]\nargs = [\"a\"]\n[[flows.env.step]]\nname = \"s1\"\ncmd = \"echo hi\"\n", "\x1b[31mred\x1b[0m\r\nhello", "split \nfoo,bar", "head -9223372036854775807\na\nb\n", "tail -9223372036854775807\na\nb\n", "par [a, b] { echo {} }", "GET / HTTP/1.1\r\nHost: localhost.evil.com\r\n\r\n", "WITH x AS (SELECT 1) DELETE\tFROM CommandRun", "999999999999999999d"]
@@ -295,6 +359,9 @@ fn test_fuzz_targets_smoke!() -> void {
         Test.assert_true!(fuzz_pipe(s), "fuzz_pipe smoke")
         Test.assert_true!(fuzz_par_duration_web(s), "fuzz_par_duration_web smoke")
         Test.assert_true!(fuzz_sandbox_core(s), "fuzz_sandbox_core smoke")
+        Test.assert_true!(fuzz_entities(s), "fuzz_entities smoke")
+        Test.assert_true!(fuzz_cockpit_core(s), "fuzz_cockpit_core smoke")
+        Test.assert_true!(fuzz_actions_lenses_jobs(s), "fuzz_actions_lenses_jobs smoke")
     }
     let v = fuzz_editor_mbt(Prop.tape_from_bytes("abcdefghijklmno1234567890"))
     Test.assert_true!(v == Prop.Verdict.Pass, "fuzz_editor_mbt smoke")

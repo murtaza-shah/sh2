@@ -374,8 +374,8 @@ fn test_prop_config_parser_and_guards!() -> void {
             Option.None => false,
         }
     })
-    // Guard precedence invariant: Deny > Confirm > Warn > Allow, independent of guard order!
-    let guard_gen = Prop.zip3(gen_ident(1, 6), Prop.one_of_vals(["warn", "confirm", "deny"]), Prop.one_of_vals(["", "human", "agent"])) |> Prop.map(|t| config.Guard {
+    // Guard precedence invariant: Deny > Queue > Confirm > Warn > Allow, independent of guard order!
+    let guard_gen = Prop.zip3(gen_ident(1, 6), Prop.one_of_vals(["warn", "confirm", "queue", "deny"]), Prop.one_of_vals(["", "human", "agent"])) |> Prop.map(|t| config.Guard {
         name: t.0,
         match_cmd: "rm",
         action: t.1,
@@ -383,7 +383,7 @@ fn test_prop_config_parser_and_guards!() -> void {
         only_mutating: false,
         message: "msg_" + t.0,
     })
-    Prop.for_all!("check_guards precedence is order-independent (Deny > Confirm > Warn > Allow)", Prop.zip2(Prop.array_of(guard_gen, 0, 8), Prop.one_of_vals(["human", "agent", "script"])), |p| {
+    Prop.for_all!("check_guards precedence is order-independent (Deny > Queue > Confirm > Warn > Allow)", Prop.zip2(Prop.array_of(guard_gen, 0, 8), Prop.one_of_vals(["human", "agent", "script"])), |p| {
         let (gs, author) = p
         let cfg1 = config.ProjectConfig {
             ..config.empty_config(),
@@ -399,13 +399,15 @@ fn test_prop_config_parser_and_guards!() -> void {
             config.GuardDecision.Allow => 0,
             config.GuardDecision.Warn(_) => 1,
             config.GuardDecision.Confirm(_) => 2,
-            config.GuardDecision.Deny(_) => 3,
+            config.GuardDecision.Queue(_) => 3,
+            config.GuardDecision.Deny(_) => 4,
         }
         let rank2 = match d2 {
             config.GuardDecision.Allow => 0,
             config.GuardDecision.Warn(_) => 1,
             config.GuardDecision.Confirm(_) => 2,
-            config.GuardDecision.Deny(_) => 3,
+            config.GuardDecision.Queue(_) => 3,
+            config.GuardDecision.Deny(_) => 4,
         }
         return rank1 == rank2
     })
@@ -604,7 +606,7 @@ fn test_prop_web_security!() -> void {
 }
 
 fn test_prop_help_topics!() -> void {
-    let topics = ["", "cache", "flow", "guards", "keys", "par", "pipe", "record", "replay", "source", "sql", "tasks", "web"]
+    let topics = ["", "actions", "cache", "entities", "flow", "guards", "jobs", "keys", "lane", "lens", "par", "pipe", "record", "replay", "sandbox", "source", "sql", "tasks", "try", "undo", "watch", "web"]
     Prop.for_all!("render_help handles every advertised topic case-insensitively with whitespace", Prop.one_of_vals(topics), |t| {
         let out = help.render_help("  " + Str.upper(t) + "  ")
         return len(out) > 20 && !Str.starts_with(out, "Unknown help topic")

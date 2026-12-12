@@ -6,6 +6,7 @@ import std.Os
 import std.Str
 import std.Time
 import ansi
+import entities
 import pipe
 
 extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
@@ -149,6 +150,152 @@ pub fn get_nth_run!(db: Db.Db, n: i64) -> Option<CommandRun> {
         return Option.None
     }
     return Option.Some(rows[n - 1])
+}
+
+// Fetch the most recent failed run (exit_code != 0) for `@err`.
+pub fn get_last_error_run!(db: Db.Db) -> Option<CommandRun> {
+    let rows = sql(db) { SELECT * FROM CommandRun WHERE exit_code != 0 ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return Option.Some(rows[0])
+}
+
+fn _get_bg_job_as_run!(db: Db.Db, jid: i64) -> Option<CommandRun> {
+    if jid < 1 {
+        return Option.None
+    }
+    let st = taza_db_prepare!(db, "SELECT id, cmd, cwd, exit_code, duration_ms, raw_out, plain_out, created_at FROM BgJob WHERE id = ?1 LIMIT 1")
+    if taza_db_last_error(db) != "" {
+        return Option.None
+    }
+    taza_db_bind_i64!(st, 1, jid)
+    if taza_db_step!(st) == 1 {
+        let cmd = taza_db_col_str(st, 1)
+        let cwd = taza_db_col_str(st, 2)
+        let code = match Conv.parse_i64(taza_db_col_str(st, 3)) {
+            Result.Ok(v) => v,
+            Result.Err(_) => 0,
+        }
+        let dur = match Conv.parse_i64(taza_db_col_str(st, 4)) {
+            Result.Ok(v) => v,
+            Result.Err(_) => 0,
+        }
+        let raw_out = taza_db_col_str(st, 5)
+        let plain_out = taza_db_col_str(st, 6)
+        let created = match Conv.parse_i64(taza_db_col_str(st, 7)) {
+            Result.Ok(v) => v,
+            Result.Err(_) => 0,
+        }
+        return Option.Some(CommandRun {
+            id: jid,
+            session_id: "job-${jid}",
+            author_kind: "human",
+            cwd: cwd,
+            git_branch: "",
+            cmd: cmd,
+            exit_code: code,
+            duration_ms: dur,
+            mutating: false,
+            raw_out: raw_out,
+            plain_out: plain_out,
+            created_at: created,
+        })
+    }
+    return Option.None
+}
+
+// Find the 1-based rank (@N) of the most recent successful (exit_code=0) run of `cmd` prior to @1.
+pub fn find_last_green_rank!(db: Db.Db, cmd: str) -> i64 {
+    let rows = sql(db) { SELECT * FROM CommandRun ORDER BY id DESC LIMIT 50 }
+    var rank = 1
+    for r in rows {
+        if rank > 1 && r.cmd == cmd && r.exit_code == 0 {
+            return rank
+        }
+        rank += 1
+    }
+    return 0
+}
+
+pub fn resolve_run_target!(db: Db.Db, target: entities.RunTarget) -> Option<CommandRun> {
+    return match target {
+        entities.RunTarget.Nth(n) => get_nth_run!(db, n),
+        entities.RunTarget.LastErr => get_last_error_run!(db),
+        entities.RunTarget.Job(jid) => _get_bg_job_as_run!(db, jid),
+    }
+}
+
+// Run pure entity extraction and promote bare/relative paths that actually exist on disk in cwd.
+pub fn extract_verified_entities!(plain_out: str, cwd: str) -> entities.EntitySet {
+    let base = entities.extract_entities(plain_out)
+    if cwd == "" {
+        return base
+    }
+    var verified: [str] = []
+    for f in base.files {
+        let full = if Str.starts_with(f, "/") {
+            f
+        } else {
+            cwd + "/" + f
+        }
+        if Fs.exists!(full) {
+            verified = push(verified, f)
+        }
+    }
+    for cand in base.bare_candidates {
+        if Fs.exists!(cwd + "/" + cand) {
+            verified = push(verified, cand)
+        }
+    }
+    return entities.merge_verified_files(base, verified)
+}
+
+// Expand inline `@last.<bucket>[idx]` / `@N.*` / `@err.*` references in a command line with safe shell quoting.
+pub fn expand_line_entities!(conn: Db.Db, cwd: str, line: str) -> Result<str, str> {
+    let spans = entities.find_refs_in_line(line)
+    if len(spans) == 0 {
+        return Result.Ok(line)
+    }
+    var parts: [str] = []
+    var prev = 0
+    for sp in spans {
+        let (start, end, eref) = sp
+        if start > prev {
+            parts = push(parts, Str.substr(line, prev, start - prev))
+        }
+        let run = match resolve_run_target!(conn, eref.run) {
+            Option.Some(r) => r,
+            Option.None => {
+                let lbl = match eref.run {
+                    entities.RunTarget.Nth(n) => "@${n}",
+                    entities.RunTarget.LastErr => "@err",
+                    entities.RunTarget.Job(jid) => "@job${jid}",
+                }
+                return Result.Err("no captured run for ${lbl}")
+            },
+        }
+        let eff_cwd = if run.cwd != "" {
+            run.cwd
+        } else {
+            cwd
+        }
+        let es = extract_verified_entities!(run.plain_out, eff_cwd)
+        let vals = entities.resolve_entity_ref(eref, es, run.plain_out)?
+        if len(vals) == 0 {
+            return Result.Err("no '${eref.bucket}' entities found in captured run")
+        }
+        var quoted: [str] = []
+        for v in vals {
+            quoted = push(quoted, entities.shell_quote(v))
+        }
+        parts = push(parts, Str.join(quoted, " "))
+        prev = end
+    }
+    if prev < len(line) {
+        parts = push(parts, Str.substr(line, prev, len(line) - prev))
+    }
+    return Result.Ok(Str.join(parts, ""))
 }
 
 // Search command history, ranking runs from the current directory above other directories.

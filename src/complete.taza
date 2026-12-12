@@ -9,8 +9,10 @@ import std.Set
 import std.Str
 import std.Term
 import ansi
+import cockpit
 import config
 import db
+import entities
 import pipe
 import sandbox
 
@@ -209,7 +211,7 @@ pub fn stage_completions(prefix: str) -> [str] {
 }
 
 pub fn builtin_completions(prefix: str, tasks: Map<str, str>, aliases: Map<str, str>) -> [str] {
-    let builtins = [":cache", ":checkpoint", ":dry", ":flow", ":guards", ":help", ":history", ":record", ":redo", ":replay", ":sandbox", ":sb", ":sql", ":tasks", ":try", ":undo", ":web", "alias", "cache", "cd", "diff", "exit", "export", "par", "source", "unalias", "unset", "z"]
+    let builtins = [":act", ":approvals", ":approve", ":cache", ":checkpoint", ":deny", ":dry", ":e", ":entities", ":flow", ":guards", ":help", ":history", ":job", ":jobs", ":lane", ":lanes", ":lens", ":record", ":redo", ":replay", ":sandbox", ":sb", ":sql", ":tasks", ":try", ":undo", ":watch", ":web", "alias", "cache", "cd", "diff", "exit", "export", "par", "source", "unalias", "unset", "z"]
     var seen: Set<str> = Set.new()
     var out: [str] = []
     for b in builtins {
@@ -505,12 +507,111 @@ fn _token_bounds(buf: str, cursor: i64) -> (i64, i64) {
         if b == 32 || b == 9 || b == 10 {
             break
         }
+        // Allow `par [@last.` and `par [a,@last.` Tab completion inside brackets/commas
+        if (b == 91 || b == 44) && start < cur && Str.byte_at(buf, start) == 64 {
+            break
+        }
         start -= 1
     }
     return (start, cur)
 }
 
-// Context-aware Tab completion: |> stages, @last |> json .keys, :builtins/:tasks, $PATH executables, and filesystem paths.
+fn _parse_run_target_str(s: str) -> Option<entities.RunTarget> {
+    if s == "@last" {
+        return Option.Some(entities.RunTarget.Nth(1))
+    }
+    if s == "@err" {
+        return Option.Some(entities.RunTarget.LastErr)
+    }
+    if Str.starts_with(s, "@job") && len(s) > 4 {
+        match Conv.parse_i64(Str.substr(s, 4, len(s) - 4)) {
+            Result.Ok(jid) if jid >= 1 => return Option.Some(entities.RunTarget.Job(jid)),
+            _ => return Option.None,
+        }
+    }
+    return match pipe.parse_run_ref(s) {
+        Option.Some(n) => Option.Some(entities.RunTarget.Nth(n)),
+        Option.None => Option.None,
+    }
+}
+
+fn _complete_entity_token!(conn: Db.Db, token: str) -> [str] {
+    if !Str.starts_with(token, "@") {
+        return []
+    }
+    let dot = Str.find(token, ".")
+    if dot < 0 {
+        var base: [str] = []
+        for s in ["@last", "@err", "@1", "@2"] {
+            if Str.starts_with(s, token) {
+                base = push(base, s)
+            }
+        }
+        return base
+    }
+    let run_prefix = Str.substr(token, 0, dot)
+    let rt = match _parse_run_target_str(run_prefix) {
+        Option.Some(r) => r,
+        Option.None => return [],
+    }
+    let run = match db.resolve_run_target!(conn, rt) {
+        Option.Some(r) => r,
+        Option.None => return [],
+    }
+    let es = db.extract_verified_entities!(run.plain_out, run.cwd)
+    let after_dot = Str.substr(token, dot + 1, len(token) - dot - 1)
+    // JSON sub-key completion: `@last.json.<path>`
+    if Str.starts_with(after_dot, "json.") {
+        let jpartial = Str.substr(after_dot, 4, len(after_dot) - 4)
+        var out: [str] = []
+        for jk in json_keys_for_path(run.plain_out, jpartial) {
+            out = push(out, run_prefix + ".json" + jk)
+        }
+        return out
+    }
+    // Index completion: `@last.files[` or `@last.errors[0`
+    let lb = Str.find(after_dot, "[")
+    if lb > 0 && !Str.contains(after_dot, "]") {
+        let bname = Str.substr(after_dot, 0, lb)
+        let idx_prefix = Str.substr(after_dot, lb + 1, len(after_dot) - lb - 1)
+        let eref = entities.EntityRef {
+            run: rt,
+            bucket: bname,
+            index: Option.None,
+            sub_field: "",
+        }
+        match entities.resolve_entity_ref(eref, es, run.plain_out) {
+            Result.Ok(items) => {
+                let lim = if len(items) > 12 {
+                    12
+                } else {
+                    len(items)
+                }
+                var out: [str] = []
+                var i = 0
+                while i < lim {
+                    let is = Conv.i64_to_str(i)
+                    if Str.starts_with(is, idx_prefix) {
+                        out = push(out, "${run_prefix}.${bname}[${is}]")
+                    }
+                    i += 1
+                }
+                return out
+            },
+            Result.Err(_) => return [],
+        }
+    }
+    // Bucket completion: `@last.` -> non-empty buckets only!
+    var out: [str] = []
+    for b in entities.available_buckets(es) {
+        if Str.starts_with(b, after_dot) {
+            out = push(out, "${run_prefix}.${b}")
+        }
+    }
+    return out
+}
+
+// Context-aware Tab completion: |> stages, @last.* typed entities, @last |> json .keys, :builtins/:tasks, $PATH executables, and filesystem paths.
 pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: config.ProjectConfig, aliases: Map<str, str>) -> CompletionResult {
     let (tok_start, tok_end) = _token_bounds(buf, cursor)
     let token = Str.substr(buf, tok_start, tok_end - tok_start)
@@ -519,8 +620,12 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
     let before_trim = Str.trim(before)
     var cands: [str] = []
     var append_space = true
-    // 1. Inside a |> structured pipeline
-    if Str.contains(before, "|>") {
+    // 0. Typed entity selector completion (`@last.`, `@err.files[`, `@2.json.`) anywhere in the line
+    if Str.starts_with(token, "@") && (Str.contains(token, ".") || before_trim == "") {
+        cands = _complete_entity_token!(conn, token)
+        append_space = false
+    } else if Str.contains(before, "|>") {
+        // 1. Inside a |> structured pipeline
         let parts = pipe.split_pipeline(Str.substr(buf, 0, tok_end))
         let last_part = if len(parts) > 0 {
             parts[len(parts) - 1]
@@ -575,10 +680,28 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
             cands = Array.sort_str(cands)
         }
     } else if before_trim == ":help" {
-        let topics = ["cache", "flow", "guards", "keys", "par", "pipe", "record", "replay", "sandbox", "source", "sql", "tasks", "try", "undo", "web"]
+        let topics = ["actions", "cache", "entities", "flow", "guards", "jobs", "keys", "lane", "lens", "par", "pipe", "record", "replay", "sandbox", "source", "sql", "tasks", "try", "undo", "watch", "web"]
         for t in topics {
             if Str.starts_with(t, token) {
                 cands = push(cands, t)
+            }
+        }
+    } else if before_trim == ":job" || before_trim == ":jobs" {
+        for sub in ["help", "kill", "list", "log", "wait"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":lane" || before_trim == ":lanes" {
+        for sub in ["apply", "diff", "drop", "enter", "help", "list", "log", "new"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":lane diff" || before_trim == ":lane log" || before_trim == ":lane enter" || before_trim == ":lane apply" || before_trim == ":lane drop" {
+        for l in cockpit.list_live_lanes!(conn) {
+            if Str.starts_with(l.name, token) {
+                cands = push(cands, l.name)
             }
         }
     } else if before_trim == ":cache" {

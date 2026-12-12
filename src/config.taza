@@ -56,6 +56,7 @@ pub enum GuardDecision {
     Allow,
     Warn((str, str)),
     Confirm((str, str)),
+    Queue((str, str)),
     Deny((str, str)),
 }
 
@@ -705,7 +706,7 @@ fn _guard_matches(g: Guard, cmd: str, author: str, mutating: bool) -> bool {
     return g.only_mutating || g.author != ""
 }
 
-// Evaluate all [[guard]] rules against a command; returns the strongest triggered action (Deny > Confirm > Warn > Allow).
+// Evaluate all [[guard]] rules against a command; returns the strongest triggered action (Deny > Queue > Confirm > Warn > Allow).
 pub fn check_guards(cfg: ProjectConfig, cmd: str, author: str, mutating: bool) -> GuardDecision {
     var best = GuardDecision.Allow
     var best_rank = 0
@@ -718,8 +719,11 @@ pub fn check_guards(cfg: ProjectConfig, cmd: str, author: str, mutating: bool) -
         } else {
             "Guard '${g.name}' triggered"
         }
-        if g.action == "deny" && best_rank < 3 {
+        if g.action == "deny" && best_rank < 4 {
             best = GuardDecision.Deny((g.name, msg))
+            best_rank = 4
+        } else if g.action == "queue" && best_rank < 3 {
+            best = GuardDecision.Queue((g.name, msg))
             best_rank = 3
         } else if g.action == "confirm" && best_rank < 2 {
             best = GuardDecision.Confirm((g.name, msg))

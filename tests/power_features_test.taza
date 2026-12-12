@@ -1,0 +1,287 @@
+import std.Conv
+import std.Db
+import std.Fs
+import std.Prop
+import std.Set
+import std.Str
+import std.Test
+import actions
+import db
+import entities
+import jobs
+import jobs_core
+import lenses
+import par
+import pipe
+
+fn _must_open_db!(path: str) -> Db.Db {
+    match db.open_db!(path) {
+        Result.Ok(c) => return c,
+        Result.Err(e) => {
+            Prop.panic("open_db failed: ${e}")
+            return _must_open_db!(path)
+        },
+    }
+}
+
+// ============================================================================
+// 1. Property Tests for Context-Aware Action Palette (actions.taza)
+// ============================================================================
+fn test_prop_actions_palette!() -> void {
+    let fname_g = Prop.str_lower(2, 8) |> Prop.map(|s| "src/" + s + ".taza")
+    let g = Prop.zip3(fname_g, Prop.int_range(1, 500), Prop.int_range(0, 5))
+    Prop.for_all!("suggest_actions produces deduplicated actions with editor jump & diff triage", g, |t| {
+        let (fp, ln, green_rank) = t
+        let out = "${fp}:${ln}:4: error: bad\n868cafc fix\npid=4321\nhttp://127.0.0.1:7420/health\n"
+        let es = entities.extract_entities(out)
+        let acts = actions.suggest_actions("taza check", 1, es, "nvim", green_rank)
+        // No duplicate commands
+        var seen: Set<str> = Set.new()
+        var has_diff = false
+        for a in acts {
+            if Set.has(seen, a.cmd) {
+                return false
+            }
+            seen = Set.add(seen, a.cmd)
+            if Str.starts_with(a.cmd, "diff @") {
+                has_diff = true
+            }
+        }
+        let first_is_edit = len(acts) > 0 && acts[0].cmd == "nvim +${ln} ${fp}"
+        let diff_ok = if green_rank > 1 {
+            has_diff
+        } else {
+            !has_diff
+        }
+        return first_is_edit && diff_ok
+    })
+}
+
+// ============================================================================
+// 2. Property Tests for Format-Aware Lenses (lenses.taza)
+// ============================================================================
+fn test_prop_lenses_json_table_and_logs!() -> void {
+    // 1. JSON tree selectors round-trip accurately with pipe.eval_pure_stage("json ...")!
+    let item_g = Prop.zip2(Prop.str_lower(2, 6), Prop.int_range(-100, 100))
+    Prop.for_all!("JSON tree lens leaf selectors resolve back to exact raw values", Prop.array_of(item_g, 1, 5), |items| {
+        var enc: [str] = []
+        for it in items {
+            enc = push(enc, "{\"name\":\"${it.0}\",\"val\":${it.1}}")
+        }
+        let raw_json = "{\"rows\":[" + Str.join(enc, ",") + "]}"
+        if lenses.detect_lens(raw_json) != lenses.LensKind.JsonTree {
+            return false
+        }
+        return match lenses.build_json_tree(raw_json) {
+            Result.Err(_) => false,
+            Result.Ok(jrows) => {
+                for jr in jrows {
+                    if !jr.is_container && jr.path != "" {
+                        match pipe.eval_pure_stage(raw_json, "json " + jr.path) {
+                            Result.Ok(got) => if got != jr.raw_value {
+                                return false
+                            },
+                            Result.Err(_) => return false,
+                        }
+                    }
+                }
+                true
+            },
+        }
+    })
+    // 2. Table lens numeric sorting & exact column stats!
+    let row_g = Prop.zip2(Prop.str_lower(2, 6), Prop.int_range(-200, 200))
+    Prop.for_all!("Table lens sorts numerically ascending/descending and computes exact sum", Prop.array_of(row_g, 2, 10), |pairs| {
+        var csv_lines: [str] = ["name,score"]
+        var sum = 0
+        for p in pairs {
+            csv_lines = push(csv_lines, "${p.0},${p.1}")
+            sum += p.1
+        }
+        let csv = Str.join(csv_lines, "\n") + "\n"
+        if lenses.detect_lens(csv) != lenses.LensKind.Table {
+            return false
+        }
+        return match lenses.parse_table(csv) {
+            Option.None => false,
+            Option.Some(tbl) => {
+                let asc = lenses.sort_table_by_col(tbl, 1, false)
+                let desc = lenses.sort_table_by_col(tbl, 1, true)
+                var i = 1
+                while i < len(asc.rows) {
+                    let a0 = match Conv.parse_i64(asc.rows[i - 1][1]) {
+                        Result.Ok(v) => v,
+                        Result.Err(_) => return false,
+                    }
+                    let a1 = match Conv.parse_i64(asc.rows[i][1]) {
+                        Result.Ok(v) => v,
+                        Result.Err(_) => return false,
+                    }
+                    let d0 = match Conv.parse_i64(desc.rows[i - 1][1]) {
+                        Result.Ok(v) => v,
+                        Result.Err(_) => return false,
+                    }
+                    let d1 = match Conv.parse_i64(desc.rows[i][1]) {
+                        Result.Ok(v) => v,
+                        Result.Err(_) => return false,
+                    }
+                    if a0 > a1 || d0 < d1 {
+                        return false
+                    }
+                    i += 1
+                }
+                let stats = lenses.table_col_stats(tbl, 1)
+                Str.contains(stats, "n=${len(pairs)}") && Str.contains(stats, "sum=${sum}")
+            },
+        }
+    })
+    // 3. Log severity filtering monotonicity: len(ERROR) <= len(WARN+) <= len(ALL)
+    let log_g = Prop.array_of(Prop.one_of_vals(["ERROR boom", "WARN slow", "INFO ready", "DEBUG trace", "plain"]), 2, 12)
+    Prop.for_all!("Log lens severity filtering is monotonic (ERROR <= WARN+ <= ALL)", log_g, |ls| {
+        let txt = Str.join(ls, "\n") + "\n"
+        let rows = lenses.parse_logs(txt)
+        let errs = lenses.filter_logs(rows, "ERROR")
+        let warns = lenses.filter_logs(rows, "WARN")
+        let all = lenses.filter_logs(rows, "ALL")
+        return len(errs) <= len(warns) && len(warns) <= len(all) && len(all) == len(rows)
+    })
+}
+
+// ============================================================================
+// 3. JobLifecycle Strict Machine Snapshot MBT + Watch/BG Parser Properties
+// ============================================================================
+fn test_mbt_job_lifecycle_and_parsers!() -> void {
+    let base: Prop.Model<str, jobs_core.JobLifecycle, i64> = Prop.Model {
+        init: || ("Running", jobs_core.JobLifecycle.new(jobs_core.JobLifecycleCtx {
+            cmd: "sleep 1",
+            pid: 100,
+            duration_ms: 0,
+        })),
+        gen_cmd: |_m| Prop.int_range(0, 2),
+        precond: |_m, _cmd| true,
+        step_model: |m, cmd| {
+            if m != "Running" {
+                return m
+            }
+            if cmd == 0 || cmd == 1 {
+                return "Done"
+            }
+            return "Killed"
+        },
+        step_sut: |s, cmd| {
+            let ev = if cmd == 0 {
+                jobs_core.JobLifecycleEvent.Finish((0, 50))
+            } else if cmd == 1 {
+                jobs_core.JobLifecycleEvent.Finish((1, 80))
+            } else {
+                jobs_core.JobLifecycleEvent.Kill
+            }
+            return match jobs_core.JobLifecycle.send(s, ev) {
+                Result.Ok(s1) => s1,
+                Result.Err(_) => s,
+            }
+        },
+        check: |m, s, _cmd| {
+            let lbl = jobs_core.job_state_label(s.state)
+            let done_ok = jobs_core.JobLifecycle.is_done(s) == (m != "Running")
+            if lbl == m && done_ok {
+                return Prop.Verdict.Pass
+            }
+            return Prop.Verdict.Fail("JobLifecycle mismatch: model=${m} sut=${lbl}")
+        },
+    }
+    let spec = Prop.with_snapshot(base, jobs_core.JobLifecycle.save, jobs_core.JobLifecycle.load)
+    Prop.model_for_all!("JobLifecycle strict machine + snapshot MBT", spec)
+    Prop.for_all!("parse_bg_suffix strips trailing & but never splits && or quoted &", Prop.str_lower(2, 10), |w| {
+        return jobs_core.parse_bg_suffix("${w} &") == Option.Some(w) && jobs_core.parse_bg_suffix("${w} && echo ok") == Option.None && jobs_core.parse_bg_suffix("echo '${w} &'") == Option.None
+    })
+    Prop.for_all!("parse_job_ref round-trips positive @jobN and @jN", Prop.int_range(1, 500), |n| {
+        return jobs_core.parse_job_ref("@job${n}") == Option.Some(n) && jobs_core.parse_job_ref("@j${n}") == Option.Some(n)
+    })
+}
+
+// ============================================================================
+// 4. End-to-End Background Jobs (`@jobN`), Kill, Entity Expansion & `:watch`
+// ============================================================================
+fn test_jobs_and_watch_integration!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-jobs-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let db_path = tmp + "/sh2.db"
+    let f1 = tmp + "/a.txt"
+    let f2 = tmp + "/b.txt"
+    let _ = Fs.write_file!(f1, "line1\nline2\n")
+    let _ = Fs.write_file!(f2, "only1\n")
+    let conn = _must_open_db!(db_path)
+    let _ = jobs.ensure_tables!(conn)
+    // 1. Spawn a background job, wait for it, and query via `@job1`, `@job1.files`, and `par [@job1.files]`!
+    let (j1, tk1) = match jobs.spawn_bg_job!(conn, db_path, "printf '${f1}\\n${f2}\\n'", tmp, "human", false) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.fail!("spawn_bg_job 1 failed: ${e}")
+            return
+        },
+    }
+    let _ = task_join!(tk1)
+    match jobs.wait_job!(conn, j1.id, 3000) {
+        Result.Ok(done) => {
+            Test.assert_eq!(done.state_name, "Done", "job1 Done")
+            Test.assert_eq!(done.exit_code, 0, "job1 exit 0")
+            Test.assert_true!(Str.contains(done.plain_out, "a.txt"), "job1 captured output")
+        },
+        Result.Err(e) => Test.fail!("wait_job 1 failed: ${e}"),
+    }
+    // Inline entity expansion from `@job1.files[0]`!
+    match db.expand_line_entities!(conn, tmp, "cat @job1.files[0]") {
+        Result.Ok(ex) => Test.assert_eq!(ex, "cat ${f1}", "@job1.files[0] expanded cleanly"),
+        Result.Err(e) => Test.fail!("@job1 entity expansion failed: ${e}"),
+    }
+    // `par [@job1.files] { wc -l {} }`!
+    match par.parse_par("par [@job1.files] { wc -l {} }") {
+        Option.Some(raw_sp) => match par.resolve_par_targets!(conn, tmp, raw_sp) {
+            Result.Ok(sp) => Test.assert_eq!(sp.targets, [f1, f2], "par resolved @job1.files"),
+            Result.Err(e) => Test.fail!("par resolve @job1.files failed: ${e}"),
+        },
+        Option.None => Test.fail!("parse_par @job1.files failed"),
+    }
+    // 2. Kill a running background job cleanly!
+    let (j2, tk2) = match jobs.spawn_bg_job!(conn, db_path, "sleep 15", tmp, "human", false) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.fail!("spawn_bg_job 2 failed: ${e}")
+            return
+        },
+    }
+    // Brief wait so child PID is recorded
+    var tries = 0
+    while tries < 20 {
+        match jobs.get_job!(conn, j2.id) {
+            Option.Some(r) if r.pid > 0 => break,
+            _ => {},
+        }
+        tries += 1
+    }
+    match jobs.kill_job!(conn, j2.id) {
+        Result.Ok(kj) => Test.assert_eq!(kj.state_name, "Killed", "job2 marked Killed"),
+        Result.Err(e) => Test.fail!("kill_job failed: ${e}"),
+    }
+    let _ = task_join!(tk2)
+    // 3. Foreground `:watch` with `--until-ok` stops immediately on tick 1 when command exits 0!
+    match jobs_core.parse_watch_args(":watch 1s --until-ok --count 3 printf 'ready\\n'") {
+        Result.Ok(wspec) => match jobs.run_watch!(conn, db_path, tmp, "human", wspec, false) {
+            Result.Ok(wr) => {
+                Test.assert_eq!(wr.exit_code, 0, "watch --until-ok exit 0")
+                Test.assert_true!(Str.contains(wr.plain_out, "ready"), "watch captured output")
+            },
+            Result.Err(e) => Test.fail!("run_watch failed: ${e}"),
+        },
+        Result.Err(e) => Test.fail!("parse_watch_args failed: ${e}"),
+    }
+}

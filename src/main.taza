@@ -8,13 +8,20 @@ import std.Os
 import std.Str
 import std.Term
 import std.Time
+import actions
 import ansi
+import cockpit
+import cockpit_core
 import complete
 import config
 import db
 import editor
+import entities
 import flow
 import help
+import jobs
+import jobs_core
+import lenses
 import par
 import pipe
 import runner
@@ -95,6 +102,46 @@ fn _check_safety!(st: ShellState, cmd: str, force_confirm: bool) -> bool {
                 return false
             }
             return true
+        },
+        config.GuardDecision.Queue(info) => {
+            if st.is_interactive {
+                Io.eprintln!(Term.styled("[guard:${info.0}] ${info.1}", warn_st))
+                if !_confirm!("Proceed with '${cmd}'?", true) {
+                    Io.eprintln!("cancelled.")
+                    return false
+                }
+                return true
+            }
+            match cockpit.enqueue_approval!(st.conn, info.0, st.author_kind, Os.cwd!(), cmd, info.1) {
+                Result.Err(e) => {
+                    Io.eprintln!("guard queue error: ${e}")
+                    return false
+                },
+                Result.Ok(aid) => {
+                    _notify_web!(st)
+                    Io.eprintln!(Term.styled("[guard:${info.0} QUEUED #${aid}] awaiting human approval (run ':approve ${aid}' / ':deny ${aid}' or approve in :web): ${cmd}", warn_st))
+                    let timeout_ms = match Conv.parse_i64(Os.env!("SH2_QUEUE_TIMEOUT_MS")) {
+                        Result.Ok(v) if v > 0 => v,
+                        _ => 120000,
+                    }
+                    match cockpit.wait_for_approval!(st.conn, aid, timeout_ms) {
+                        Result.Ok(dec) => {
+                            if dec.state_name == "Approved" {
+                                Io.eprintln!(Term.styled("[guard:${info.0} APPROVED #${aid}] proceeding.", Term.style()
+                                    |> Term.fg(Term.Color.Green)
+                                    |> Term.bold))
+                                return true
+                            }
+                            Io.eprintln!(Term.styled("[guard:${info.0} ${Str.upper(dec.state_name)} #${aid}] ${dec.decision_reason}", err_st))
+                            return false
+                        },
+                        Result.Err(e) => {
+                            Io.eprintln!("guard queue wait error: ${e}")
+                            return false
+                        },
+                    }
+                },
+            }
         },
         config.GuardDecision.Deny(info) => {
             Io.eprintln!(Term.styled("[guard:${info.0} DENIED] ${info.1}", err_st))
@@ -1342,6 +1389,752 @@ fn _handle_checkpoint_cmd!(st: ShellState, toks: [str]) -> ShellState {
     }
 }
 
+fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
+    if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+        _print_help!("lane")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    let sub = if len(toks) >= 2 {
+        toks[1]
+    } else {
+        "list"
+    }
+    if sub == "list" {
+        let lanes = cockpit.list_live_lanes!(st.conn)
+        if len(lanes) == 0 {
+            Io.println!("(no active lanes — launch one with ':lane new <name> \"<cmd>\"')")
+        } else {
+            let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+            let err_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+            let run_s = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+            let dim_s = Term.style() |> Term.fg(Term.Color.BrightBlack)
+            for l in lanes {
+                let badge = if l.state_name == "Running" {
+                    Term.styled("● running", run_s)
+                } else if l.state_name == "Ready" {
+                    Term.styled("✓ ready", ok_s)
+                } else {
+                    Term.styled("✗ exit ${l.exit_code}", err_s)
+                }
+                let dur = if l.state_name == "Running" {
+                    "..."
+                } else {
+                    ansi.format_duration(l.duration_ms)
+                }
+                Io.println!("  #${l.id}  ${l.name}  ${badge}  ${Term.styled(l.diff_summary, dim_s)}  ${Term.styled(dur, dim_s)}  ${l.cmd}")
+            }
+        }
+        let pending = cockpit.list_pending_approvals!(st.conn)
+        if len(pending) > 0 {
+            let warn_s = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+            Io.println!(Term.styled("Pending guard approvals (${len(pending)}):", warn_s))
+            for a in pending {
+                Io.println!("  #${a.id}  [${a.guard_name}/${a.author_kind}]  ${a.cmd}  (:approve ${a.id} | :deny ${a.id})")
+            }
+        }
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    if sub == "new" {
+        match cockpit_core.parse_lane_new_args(head_raw) {
+            Result.Err(e) => {
+                Io.eprintln!("${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+            Result.Ok(p) => {
+                let (lname, lcmd) = p
+                let origin_cwd = Os.cwd!()
+                let root_path = _effective_root!(st)
+                match cockpit.spawn_lane!(st.conn, st.db_path, st.data_dir, root_path, origin_cwd, st.home, lname, lcmd, st.cfg.sandbox, st.is_interactive) {
+                    Result.Ok(pair) => {
+                        let (lrow, _tk) = pair
+                        _notify_web!(st)
+                        Io.println!("Launched sandboxed lane #${lrow.id} '${lrow.name}' in background: ${lrow.cmd}")
+                        Io.println!("  :lanes | :lane diff ${lrow.name} | :lane log ${lrow.name} | :lane apply ${lrow.name} | :lane drop ${lrow.name}")
+                        return ShellState {
+                            ..st,
+                            last_status: 0,
+                            last_dur_ms: 0,
+                        }
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("lane new error: ${e}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if sub == "diff" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :lane diff <name|id>")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        match cockpit.lane_diff!(st.conn, st.data_dir, toks[2], st.cfg.sandbox) {
+            Result.Ok(d) => {
+                Io.println!(d)
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("lane diff error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "log" || sub == "out" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :lane log <name|id>")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        match cockpit.find_live_lane!(st.conn, toks[2]) {
+            Option.None => {
+                Io.eprintln!("lane '${toks[2]}' not found")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+            Option.Some(l) => {
+                Io.println!("Lane #${l.id} '${l.name}' [${l.state_name}, exit=${l.exit_code}, ${ansi.format_duration(l.duration_ms)}]:")
+                if l.stdout_preview == "" {
+                    Io.println!("(no output yet)")
+                } else {
+                    Io.println!(l.stdout_preview)
+                }
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+        }
+    }
+    if sub == "enter" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :lane enter <name|id>")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        match cockpit.find_live_lane!(st.conn, toks[2]) {
+            Option.None => {
+                Io.eprintln!("lane '${toks[2]}' not found")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+            Option.Some(l) => {
+                return _handle_sandbox_cmd!(st, [":sandbox", "resume", l.sandbox_name])
+            },
+        }
+    }
+    if sub == "apply" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :lane apply <name|id> [--force]")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        var force = false
+        var tgt = ""
+        var i = 2
+        while i < len(toks) {
+            if toks[i] == "--force" || toks[i] == "-f" {
+                force = true
+            } else if tgt == "" {
+                tgt = toks[i]
+            }
+            i += 1
+        }
+        match cockpit.apply_lane!(st.conn, st.data_dir, tgt, force, st.cfg.sandbox) {
+            Result.Ok(pair) => {
+                let (lrow, outcome) = pair
+                _notify_web!(st)
+                let undo_note = if outcome.undo_id > 0 {
+                    " (saved :undo #${outcome.undo_id})"
+                } else {
+                    ""
+                }
+                Io.println!("Applied lane '${lrow.name}': ${sandbox_core.format_diff_summary(outcome.diff)}${undo_note}")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("lane apply error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "drop" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :lane drop <name|id>")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        match cockpit.drop_lane!(st.conn, toks[2]) {
+            Result.Ok(lrow) => {
+                _notify_web!(st)
+                Io.println!("Dropped lane '${lrow.name}' — sandbox deleted, real working tree untouched.")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("lane drop error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    _print_help!("lane")
+    return ShellState {
+        ..st,
+        last_status: 1,
+    }
+}
+
+fn _handle_approvals_cmd!(st: ShellState) -> ShellState {
+    let rows = cockpit.list_recent_approvals!(st.conn, 20)
+    if len(rows) == 0 {
+        Io.println!("(no guard approval requests — configure [[guard]] with action = \"queue\" in sh2.toml)")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    for r in rows {
+        let hint = if r.state_name == "Pending" {
+            "  (:approve ${r.id} | :deny ${r.id})"
+        } else if r.decision_reason != "" {
+            "  (${r.decision_reason})"
+        } else {
+            ""
+        }
+        Io.println!("  #${r.id}  [${r.state_name}]  [${r.guard_name}/${r.author_kind}]  ${r.cmd}${hint}")
+    }
+    return ShellState {
+        ..st,
+        last_status: 0,
+        last_dur_ms: 0,
+    }
+}
+
+fn _handle_approval_decision!(st: ShellState, toks: [str], approve: bool) -> ShellState {
+    let verb = if approve {
+        ":approve"
+    } else {
+        ":deny"
+    }
+    if len(toks) < 2 {
+        Io.eprintln!("usage: ${verb} <id> [reason]")
+        return ShellState {
+            ..st,
+            last_status: 1,
+        }
+    }
+    let aid = match Conv.parse_i64(toks[1]) {
+        Result.Ok(v) if v > 0 => v,
+        _ => {
+            Io.eprintln!("invalid approval id: ${toks[1]}")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        },
+    }
+    let reason = if len(toks) > 2 {
+        Str.join(Array.drop(toks, 2), " ")
+    } else {
+        ""
+    }
+    match cockpit.decide_approval!(st.conn, aid, approve, reason) {
+        Result.Ok(r) => {
+            _notify_web!(st)
+            Io.println!("Approval #${r.id} -> ${r.state_name}: ${r.cmd}")
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        },
+        Result.Err(e) => {
+            Io.eprintln!("${verb} error: ${e}")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        },
+    }
+}
+
+fn _parse_any_run_target(tok: str) -> Option<entities.RunTarget> {
+    if tok == "@err" {
+        return Option.Some(entities.RunTarget.LastErr)
+    }
+    match jobs_core.parse_job_ref(tok) {
+        Option.Some(jid) => return Option.Some(entities.RunTarget.Job(jid)),
+        Option.None => {},
+    }
+    return match pipe.parse_run_ref(tok) {
+        Option.Some(n) => Option.Some(entities.RunTarget.Nth(n)),
+        Option.None => Option.None,
+    }
+}
+
+fn _handle_act_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+        _print_help!("actions")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    var rt = entities.RunTarget.Nth(1)
+    var pick_idx = 0
+    var i = 1
+    while i < len(toks) {
+        match _parse_any_run_target(toks[i]) {
+            Option.Some(t) => {
+                rt = t
+            },
+            Option.None => {
+                match Conv.parse_i64(toks[i]) {
+                    Result.Ok(n) if n >= 1 => {
+                        pick_idx = n
+                    },
+                    _ => {},
+                }
+            },
+        }
+        i += 1
+    }
+    match db.resolve_run_target!(st.conn, rt) {
+        Option.None => {
+            Io.eprintln!("act: no captured run matching selector")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        },
+        Option.Some(run) => {
+            let eff_cwd = if run.cwd != "" {
+                run.cwd
+            } else {
+                Os.cwd!()
+            }
+            let es = db.extract_verified_entities!(run.plain_out, eff_cwd)
+            let ed = Os.env_or!("EDITOR", "vi")
+            let green_rank = if run.exit_code != 0 {
+                db.find_last_green_rank!(st.conn, run.cmd)
+            } else {
+                0
+            }
+            let acts = actions.suggest_actions(run.cmd, run.exit_code, es, ed, green_rank)
+            if pick_idx > 0 {
+                if pick_idx > len(acts) {
+                    Io.eprintln!("act: action #${pick_idx} out of range (have ${len(acts)})")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                }
+                let chosen = acts[pick_idx - 1]
+                Io.println!("-> ${chosen.cmd}")
+                return _exec_line!(st, chosen.cmd)
+            }
+            Io.println!(actions.format_actions_list(acts))
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        },
+    }
+}
+
+fn _handle_lens_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+        _print_help!("lens")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    let rt = if len(toks) >= 2 {
+        match _parse_any_run_target(toks[1]) {
+            Option.Some(t) => t,
+            Option.None => {
+                Io.eprintln!("usage: :lens [@last | @N | @err | @jobN]")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    } else {
+        entities.RunTarget.Nth(1)
+    }
+    match db.resolve_run_target!(st.conn, rt) {
+        Option.None => {
+            Io.eprintln!("lens: no captured run matching selector")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        },
+        Option.Some(run) => {
+            if st.is_interactive {
+                match editor.inspect_output!(run.cmd, run.plain_out) {
+                    Result.Ok(picked_opt) => {
+                        match picked_opt {
+                            Option.Some(v) => Io.println!(v),
+                            Option.None => {},
+                        }
+                        return ShellState {
+                            ..st,
+                            last_status: 0,
+                            last_dur_ms: 0,
+                        }
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("lens error: ${e}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                }
+            }
+            // Non-interactive summary rendering of detected lens
+            let kind = lenses.detect_lens(run.plain_out)
+            Io.println!("[lens: ${lenses.lens_kind_label(kind)}] ${run.cmd}")
+            match kind {
+                lenses.LensKind.JsonTree => {
+                    match lenses.build_json_tree(run.plain_out) {
+                        Result.Ok(rs) => {
+                            for jr in rs {
+                                Io.println!("  ${lenses.format_json_row(jr)}   (${jr.selector})")
+                            }
+                        },
+                        Result.Err(_) => Io.println!(run.plain_out),
+                    }
+                },
+                lenses.LensKind.Table => {
+                    match lenses.parse_table(run.plain_out) {
+                        Option.Some(tbl) => {
+                            let (hdr, rows) = lenses.format_table_lines(tbl, -1, false)
+                            Io.println!(hdr)
+                            for rl in rows {
+                                Io.println!(rl)
+                            }
+                        },
+                        Option.None => Io.println!(run.plain_out),
+                    }
+                },
+                lenses.LensKind.LogView => {
+                    let logs = lenses.parse_logs(run.plain_out)
+                    let errs = lenses.filter_logs(logs, "ERROR")
+                    let warns = lenses.filter_logs(logs, "WARN")
+                    Io.println!("  total=${len(logs)} errors=${len(errs)} warn+=${len(warns)}")
+                    for r in logs {
+                        Io.println!("  [${r.severity}] ${r.line}")
+                    }
+                },
+                lenses.LensKind.PlainText => {
+                    Io.print!(run.plain_out)
+                },
+            }
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        },
+    }
+}
+
+fn _handle_jobs_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+        _print_help!("jobs")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    let sub = if len(toks) >= 2 {
+        toks[1]
+    } else {
+        "list"
+    }
+    if sub == "list" {
+        let rows = jobs.list_jobs!(st.conn, 20)
+        if len(rows) == 0 {
+            Io.println!("(no background jobs — start one with '<cmd> &' or ':watch 2s --bg <cmd>')")
+        } else {
+            let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+            let err_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+            let run_s = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+            let dim_s = Term.style() |> Term.fg(Term.Color.BrightBlack)
+            for j in rows {
+                let badge = if j.state_name == "Running" {
+                    Term.styled("● running", run_s)
+                } else if j.state_name == "Killed" {
+                    Term.styled("✗ killed", err_s)
+                } else if j.exit_code == 0 {
+                    Term.styled("✓ done", ok_s)
+                } else {
+                    Term.styled("✗ exit ${j.exit_code}", err_s)
+                }
+                let dur = if j.state_name == "Running" {
+                    "pid=${j.pid}"
+                } else {
+                    ansi.format_duration(j.duration_ms)
+                }
+                Io.println!("  @job${j.id}  ${badge}  ${Term.styled(dur, dim_s)}  ${j.cmd}")
+            }
+        }
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    if len(toks) < 3 {
+        Io.eprintln!("usage: :job list | log <id> | kill <id> | wait <id>")
+        return ShellState {
+            ..st,
+            last_status: 1,
+        }
+    }
+    let jid = match jobs_core.parse_job_ref(toks[2]) {
+        Option.Some(v) => v,
+        Option.None => match Conv.parse_i64(toks[2]) {
+            Result.Ok(v) if v >= 1 => v,
+            _ => {
+                Io.eprintln!("invalid job id: ${toks[2]}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        },
+    }
+    if sub == "log" || sub == "out" {
+        match jobs.get_job!(st.conn, jid) {
+            Option.None => {
+                Io.eprintln!("job @job${jid} not found")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+            Option.Some(j) => {
+                Io.println!("@job${j.id} [${j.state_name}, exit=${j.exit_code}, ${ansi.format_duration(j.duration_ms)}]: ${j.cmd}")
+                if j.plain_out == "" {
+                    Io.println!("(no captured output yet)")
+                } else {
+                    Io.print!(j.plain_out)
+                    if !Str.ends_with(j.plain_out, "\n") {
+                        Io.println!("")
+                    }
+                }
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+        }
+    }
+    if sub == "kill" {
+        match jobs.kill_job!(st.conn, jid) {
+            Result.Ok(j) => {
+                Io.println!("Killed @job${j.id} (${j.cmd})")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("job kill error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    if sub == "wait" {
+        match jobs.wait_job!(st.conn, jid, 0) {
+            Result.Ok(j) => {
+                Io.println!("@job${j.id} finished [${j.state_name}, exit=${j.exit_code}, ${ansi.format_duration(j.duration_ms)}]")
+                return ShellState {
+                    ..st,
+                    last_status: j.exit_code,
+                    last_dur_ms: j.duration_ms,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("job wait error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
+    _print_help!("jobs")
+    return ShellState {
+        ..st,
+        last_status: 1,
+    }
+}
+
+fn _handle_watch_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
+    if len(toks) < 2 || toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h" {
+        _print_help!("watch")
+        return ShellState {
+            ..st,
+            last_status: if len(toks) < 2 {
+                1
+            } else {
+                0
+            },
+            last_dur_ms: 0,
+        }
+    }
+    match jobs_core.parse_watch_args(head_raw) {
+        Result.Err(e) => {
+            Io.eprintln!("watch: ${e}")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        },
+        Result.Ok(spec) => {
+            if !_check_safety!(st, spec.cmd, false) {
+                return ShellState {
+                    ..st,
+                    last_status: 130,
+                    last_dur_ms: 0,
+                }
+            }
+            match jobs.run_watch!(st.conn, st.db_path, Os.cwd!(), st.author_kind, spec, st.is_interactive) {
+                Result.Ok(res) => return ShellState {
+                    ..st,
+                    last_status: res.exit_code,
+                    last_dur_ms: res.duration_ms,
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("watch error: ${e}")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn _handle_entities_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) >= 2 && (toks[1] == "help" || toks[1] == "--help" || toks[1] == "-h") {
+        _print_help!("entities")
+        return ShellState {
+            ..st,
+            last_status: 0,
+            last_dur_ms: 0,
+        }
+    }
+    let run_target = if len(toks) >= 2 {
+        if toks[1] == "@err" {
+            entities.RunTarget.LastErr
+        } else {
+            match pipe.parse_run_ref(toks[1]) {
+                Option.Some(n) => entities.RunTarget.Nth(n),
+                Option.None => {
+                    Io.eprintln!("usage: :entities [@last | @N | @err]")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+        }
+    } else {
+        entities.RunTarget.Nth(1)
+    }
+    match db.resolve_run_target!(st.conn, run_target) {
+        Option.None => {
+            Io.eprintln!("entities: no captured run matching selector")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        },
+        Option.Some(run) => {
+            let eff_cwd = if run.cwd != "" {
+                run.cwd
+            } else {
+                Os.cwd!()
+            }
+            let es = db.extract_verified_entities!(run.plain_out, eff_cwd)
+            Io.println!(entities.format_entities_table(es))
+            return ShellState {
+                ..st,
+                last_status: 0,
+                last_dur_ms: 0,
+            }
+        },
+    }
+}
+
 fn _notify_web!(st: ShellState) -> void {
     match st.web_srv {
         Option.Some(srv) => web.notify!(srv, "refresh"),
@@ -1678,6 +2471,33 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         }
         if cmd0 == ":checkpoint" {
             return _handle_checkpoint_cmd!(st, toks)
+        }
+        if cmd0 == ":entities" || cmd0 == ":e" {
+            return _handle_entities_cmd!(st, toks)
+        }
+        if cmd0 == ":lane" || cmd0 == ":lanes" {
+            return _handle_lane_cmd!(st, head_raw, toks)
+        }
+        if cmd0 == ":approvals" {
+            return _handle_approvals_cmd!(st)
+        }
+        if cmd0 == ":approve" {
+            return _handle_approval_decision!(st, toks, true)
+        }
+        if cmd0 == ":deny" {
+            return _handle_approval_decision!(st, toks, false)
+        }
+        if cmd0 == ":act" {
+            return _handle_act_cmd!(st, toks)
+        }
+        if cmd0 == ":lens" {
+            return _handle_lens_cmd!(st, toks)
+        }
+        if cmd0 == ":jobs" || cmd0 == ":job" {
+            return _handle_jobs_cmd!(st, toks)
+        }
+        if cmd0 == ":watch" {
+            return _handle_watch_cmd!(st, head_raw, toks)
         }
         if Str.starts_with(cmd0, ":") && len(cmd0) > 1 {
             let tname = Str.substr(cmd0, 1, len(cmd0) - 1)
@@ -2024,6 +2844,50 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
             }
         }
     }
+    // Clean captured background job (`<cmd> &`) when no `|>` stages follow and not a built-in `:watch`
+    if len(stages) == 0 && !Str.starts_with(cmd0, ":") {
+        match jobs_core.parse_bg_suffix(effective) {
+            Option.Some(bg_cmd) => {
+                if !_check_safety!(st, bg_cmd, force_confirm) {
+                    return ShellState {
+                        ..st,
+                        last_status: 130,
+                        last_dur_ms: 0,
+                    }
+                }
+                let expanded_bg = match db.expand_line_entities!(st.conn, Os.cwd!(), bg_cmd) {
+                    Result.Ok(ex) => ex,
+                    Result.Err(e) => {
+                        Io.eprintln!("sh2: ${e}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                }
+                match jobs.spawn_bg_job!(st.conn, st.db_path, expanded_bg, Os.cwd!(), st.author_kind, st.is_interactive) {
+                    Result.Ok(pair) => {
+                        let (jrow, _tk) = pair
+                        _notify_web!(st)
+                        Io.println!("[@job${jrow.id} started in background] ${jrow.cmd}")
+                        return ShellState {
+                            ..st,
+                            last_status: 0,
+                            last_dur_ms: 0,
+                        }
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("job error: ${e}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                }
+            },
+            Option.None => {},
+        }
+    }
     // Guardrails & review-mode safety check
     if !_check_safety!(st, effective, force_confirm) {
         return ShellState {
@@ -2033,9 +2897,10 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         }
     }
     // Determine source text / execution for head_raw:
-    // 1. `@last` / `@N` (alone or followed by POSIX `| ...`)
-    // 2. `cache <ttl_secs> <cmd>`
-    // 3. Regular shell command via real PTY
+    // 1. `@last.<bucket>[i]` / `@N.<bucket>[i]` / `@err.<bucket>[i]` (typed entity source, alone or with `|` / `|>`)
+    // 2. `@last` / `@N` / `@err` (full captured run, alone or followed by POSIX `| ...`)
+    // 3. `cache <ttl_secs> <cmd>`
+    // 4. `par [...] { ... }` or regular shell command (with inline `@last.*` entity expansion)
     let has_stages = len(stages) > 0
     var base_res = runner.RunResult {
         exit_code: 0,
@@ -2044,129 +2909,184 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         plain_out: "",
         from_cache: false,
     }
-    match pipe.parse_run_ref(cmd0) {
-        Option.Some(n) => {
-            match db.get_nth_run!(st.conn, n) {
+    var handled_source = false
+    match entities.parse_entity_ref(cmd0) {
+        Option.Some(eref) => {
+            handled_source = true
+            match db.resolve_run_target!(st.conn, eref.run) {
                 Option.None => {
-                    Io.eprintln!("sh2: no captured run @${n}")
+                    Io.eprintln!("sh2: no captured run for ${cmd0}")
                     return ShellState {
                         ..st,
                         last_status: 1,
                     }
                 },
                 Option.Some(run) => {
-                    let rest = Str.trim(Str.substr(head_raw, len(cmd0), len(head_raw) - len(cmd0)))
-                    if rest == "" {
-                        base_res = runner.RunResult {
-                            exit_code: 0,
-                            duration_ms: 0,
-                            raw_out: run.raw_out,
-                            plain_out: run.plain_out,
-                            from_cache: false,
-                        }
-                        if !has_stages {
-                            if run.raw_out != "" {
-                                Io.print!(run.raw_out)
-                                if !Str.ends_with(run.raw_out, "\n") {
-                                    Io.println!("")
-                                }
-                            }
+                    let eff_cwd = if run.cwd != "" {
+                        run.cwd
+                    } else {
+                        Os.cwd!()
+                    }
+                    let es = db.extract_verified_entities!(run.plain_out, eff_cwd)
+                    match entities.resolve_entity_ref(eref, es, run.plain_out) {
+                        Result.Err(e) => {
+                            Io.eprintln!("sh2: ${e}")
                             return ShellState {
                                 ..st,
-                                last_status: 0,
-                                last_dur_ms: 0,
+                                last_status: 1,
                             }
-                        }
-                    } else if Str.starts_with(rest, "|") {
-                        let posix_rest = Str.trim(Str.substr(rest, 1, len(rest) - 1))
-                        match _pipe_text_to_posix!(run.plain_out, posix_rest) {
-                            Result.Ok(r) => {
-                                base_res = r
-                                if !has_stages && r.raw_out != "" {
-                                    Io.print!(r.raw_out)
+                        },
+                        Result.Ok(vals) => {
+                            let joined = if len(vals) == 0 {
+                                ""
+                            } else {
+                                Str.join(vals, "\n") + "\n"
+                            }
+                            let rest = Str.trim(Str.substr(head_raw, len(cmd0), len(head_raw) - len(cmd0)))
+                            if rest == "" {
+                                base_res = runner.RunResult {
+                                    exit_code: 0,
+                                    duration_ms: 0,
+                                    raw_out: joined,
+                                    plain_out: joined,
+                                    from_cache: false,
                                 }
-                            },
-                            Result.Err(e) => {
-                                Io.eprintln!("sh2: ${e}")
+                                if !has_stages {
+                                    if joined != "" {
+                                        Io.print!(joined)
+                                    }
+                                    return ShellState {
+                                        ..st,
+                                        last_status: 0,
+                                        last_dur_ms: 0,
+                                    }
+                                }
+                            } else if Str.starts_with(rest, "|") {
+                                let posix_rest = Str.trim(Str.substr(rest, 1, len(rest) - 1))
+                                match _pipe_text_to_posix!(joined, posix_rest) {
+                                    Result.Ok(r) => {
+                                        base_res = r
+                                        if !has_stages && r.raw_out != "" {
+                                            Io.print!(r.raw_out)
+                                        }
+                                    },
+                                    Result.Err(e) => {
+                                        Io.eprintln!("sh2: ${e}")
+                                        return ShellState {
+                                            ..st,
+                                            last_status: 1,
+                                        }
+                                    },
+                                }
+                            } else {
+                                Io.eprintln!("sh2: expected '|' or '|>' after ${cmd0}")
                                 return ShellState {
                                     ..st,
                                     last_status: 1,
                                 }
-                            },
-                        }
-                    } else {
-                        Io.eprintln!("sh2: expected '|' or '|>' after ${cmd0}")
-                        return ShellState {
-                            ..st,
-                            last_status: 1,
-                        }
+                            }
+                        },
                     }
                 },
             }
         },
-        Option.None => {
-            if cmd0 == "cache" {
-                if len(toks) < 3 || toks[1] == "--help" || toks[1] == "-h" || toks[1] == "help" {
-                    _print_help!("cache")
-                    return ShellState {
-                        ..st,
-                        last_status: if len(toks) < 3 {
-                            1
+        Option.None => {},
+    }
+    let bare_run_opt = if handled_source {
+        Option.None
+    } else {
+        _parse_any_run_target(cmd0)
+    }
+    if !handled_source {
+        match bare_run_opt {
+            Option.Some(rt) => {
+                handled_source = true
+                match db.resolve_run_target!(st.conn, rt) {
+                    Option.None => {
+                        Io.eprintln!("sh2: no captured run ${cmd0}")
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                    Option.Some(run) => {
+                        let rest = Str.trim(Str.substr(head_raw, len(cmd0), len(head_raw) - len(cmd0)))
+                        if rest == "" {
+                            base_res = runner.RunResult {
+                                exit_code: 0,
+                                duration_ms: 0,
+                                raw_out: run.raw_out,
+                                plain_out: run.plain_out,
+                                from_cache: false,
+                            }
+                            if !has_stages {
+                                if run.raw_out != "" {
+                                    Io.print!(run.raw_out)
+                                    if !Str.ends_with(run.raw_out, "\n") {
+                                        Io.println!("")
+                                    }
+                                }
+                                return ShellState {
+                                    ..st,
+                                    last_status: 0,
+                                    last_dur_ms: 0,
+                                }
+                            }
+                        } else if Str.starts_with(rest, "|") {
+                            let posix_rest = Str.trim(Str.substr(rest, 1, len(rest) - 1))
+                            match _pipe_text_to_posix!(run.plain_out, posix_rest) {
+                                Result.Ok(r) => {
+                                    base_res = r
+                                    if !has_stages && r.raw_out != "" {
+                                        Io.print!(r.raw_out)
+                                    }
+                                },
+                                Result.Err(e) => {
+                                    Io.eprintln!("sh2: ${e}")
+                                    return ShellState {
+                                        ..st,
+                                        last_status: 1,
+                                    }
+                                },
+                            }
                         } else {
-                            0
-                        },
-                        last_dur_ms: 0,
-                    }
-                }
-                let ttl = match complete.parse_duration_secs(toks[1]) {
-                    Result.Ok(v) => v,
-                    Result.Err(err) => {
-                        Io.eprintln!("cache: ${err}")
-                        _print_help!("cache")
-                        return ShellState {
-                            ..st,
-                            last_status: 1,
-                            last_dur_ms: 0,
+                            Io.eprintln!("sh2: expected '|' or '|>' after ${cmd0}")
+                            return ShellState {
+                                ..st,
+                                last_status: 1,
+                            }
                         }
                     },
                 }
-                let after_cache = Str.trim(Str.substr(head_raw, 5, len(head_raw) - 5))
-                let sp = Str.find(after_cache, " ")
-                let inner_cmd = if sp > 0 {
-                    Str.trim(Str.substr(after_cache, sp + 1, len(after_cache) - sp - 1))
+            },
+            Option.None => {},
+        }
+    }
+    if !handled_source {
+        if cmd0 == "par" && (len(toks) < 2 || toks[1] == "--help" || toks[1] == "-h" || toks[1] == "help") {
+            _print_help!("par")
+            return ShellState {
+                ..st,
+                last_status: if len(toks) < 2 {
+                    1
                 } else {
-                    ""
-                }
-                match runner.run_cached!(st.tape_path, ttl, inner_cmd, !has_stages) {
-                    Result.Ok(r) => {
-                        base_res = r
-                        if r.from_cache && st.is_interactive {
-                            let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
-                            Io.eprintln!(Term.styled("[replay cache hit, ${ansi.format_duration(r.duration_ms)}]", dim))
-                        }
-                    },
+                    0
+                },
+                last_dur_ms: 0,
+            }
+        }
+        // Check `par [...] { ... }` / `par @last.files { ... }` BEFORE raw string expansion so targets with spaces/commas stay intact!
+        match par.parse_par(head_raw) {
+            Option.Some(raw_spec) => {
+                match par.resolve_par_targets!(st.conn, Os.cwd!(), raw_spec) {
                     Result.Err(e) => {
-                        Io.eprintln!("cache error: ${e}")
+                        Io.eprintln!("${e}")
                         return ShellState {
                             ..st,
                             last_status: 1,
                         }
                     },
-                }
-            } else if cmd0 == "par" && (len(toks) < 2 || toks[1] == "--help" || toks[1] == "-h" || toks[1] == "help") {
-                _print_help!("par")
-                return ShellState {
-                    ..st,
-                    last_status: if len(toks) < 2 {
-                        1
-                    } else {
-                        0
-                    },
-                    last_dur_ms: 0,
-                }
-            } else {
-                match par.parse_par(head_raw) {
-                    Option.Some(spec) => {
+                    Result.Ok(spec) => {
                         for t in spec.targets {
                             let expanded = par.expand_target_cmd(spec.cmd_template, t)
                             if !_check_safety!(st, expanded, false) {
@@ -2178,61 +3098,132 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                             }
                         }
                         base_res = par.run_par!(spec, !has_stages)
-                    },
-                    Option.None => {
-                        match st.tape_mode {
-                            tape.TapeMode.Replaying(rpath) => {
-                                match tape.replay_cmd!(rpath, head_raw, !has_stages) {
-                                    Result.Ok(r) => {
-                                        base_res = r
-                                        if st.is_interactive {
-                                            let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
-                                            Io.eprintln!(Term.styled("[offline replay]", dim))
-                                        }
-                                    },
-                                    Result.Err(e) => {
-                                        Io.eprintln!("replay miss: ${e}")
-                                        return ShellState {
-                                            ..st,
-                                            last_status: 1,
-                                        }
-                                    },
-                                }
-                            },
-                            _ => {
-                                let pending_undo = match st.active_sandbox {
-                                    Option.Some(_) => Option.None,
-                                    Option.None => sandbox.begin_auto_undo!(st.data_dir, _effective_root!(st), Os.cwd!(), head_raw, st.cfg.sandbox),
-                                }
-                                let run_res = if has_stages {
-                                    runner.run_captured!(head_raw)
-                                } else {
-                                    runner.run_pty!(head_raw, true)
-                                }
-                                match pending_undo {
-                                    Option.Some(pu) => {
-                                        let _ = sandbox.finish_auto_undo!(st.conn, st.data_dir, pu)
-                                    },
-                                    Option.None => {},
-                                }
-                                match run_res {
-                                    Result.Ok(r) => {
-                                        base_res = r
-                                    },
-                                    Result.Err(e) => {
-                                        Io.eprintln!("sh2: ${e}")
-                                        return ShellState {
-                                            ..st,
-                                            last_status: 127,
-                                        }
-                                    },
-                                }
-                            },
-                        }
+                        handled_source = true
                     },
                 }
+            },
+            Option.None => {},
+        }
+    }
+    if !handled_source {
+        // Expand inline `@last.<bucket>[i]` / `@N.*` / `@err.*` refs safely before running!
+        let expanded_head = match db.expand_line_entities!(st.conn, Os.cwd!(), head_raw) {
+            Result.Ok(ex) => ex,
+            Result.Err(e) => {
+                Io.eprintln!("sh2: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+        if expanded_head != head_raw && !_check_safety!(st, expanded_head, force_confirm) {
+            return ShellState {
+                ..st,
+                last_status: 130,
+                last_dur_ms: 0,
             }
-        },
+        }
+        let exec_head = expanded_head
+        if cmd0 == "cache" {
+            if len(toks) < 3 || toks[1] == "--help" || toks[1] == "-h" || toks[1] == "help" {
+                _print_help!("cache")
+                return ShellState {
+                    ..st,
+                    last_status: if len(toks) < 3 {
+                        1
+                    } else {
+                        0
+                    },
+                    last_dur_ms: 0,
+                }
+            }
+            let ttl = match complete.parse_duration_secs(toks[1]) {
+                Result.Ok(v) => v,
+                Result.Err(err) => {
+                    Io.eprintln!("cache: ${err}")
+                    _print_help!("cache")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                        last_dur_ms: 0,
+                    }
+                },
+            }
+            let after_cache = Str.trim(Str.substr(exec_head, 5, len(exec_head) - 5))
+            let sp = Str.find(after_cache, " ")
+            let inner_cmd = if sp > 0 {
+                Str.trim(Str.substr(after_cache, sp + 1, len(after_cache) - sp - 1))
+            } else {
+                ""
+            }
+            match runner.run_cached!(st.tape_path, ttl, inner_cmd, !has_stages) {
+                Result.Ok(r) => {
+                    base_res = r
+                    if r.from_cache && st.is_interactive {
+                        let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                        Io.eprintln!(Term.styled("[replay cache hit, ${ansi.format_duration(r.duration_ms)}]", dim))
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("cache error: ${e}")
+                    return ShellState {
+                        ..st,
+                        last_status: 1,
+                    }
+                },
+            }
+        } else {
+            match st.tape_mode {
+                tape.TapeMode.Replaying(rpath) => {
+                    match tape.replay_cmd!(rpath, exec_head, !has_stages) {
+                        Result.Ok(r) => {
+                            base_res = r
+                            if st.is_interactive {
+                                let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                                Io.eprintln!(Term.styled("[offline replay]", dim))
+                            }
+                        },
+                        Result.Err(e) => {
+                            Io.eprintln!("replay miss: ${e}")
+                            return ShellState {
+                                ..st,
+                                last_status: 1,
+                            }
+                        },
+                    }
+                },
+                _ => {
+                    let pending_undo = match st.active_sandbox {
+                        Option.Some(_) => Option.None,
+                        Option.None => sandbox.begin_auto_undo!(st.data_dir, _effective_root!(st), Os.cwd!(), exec_head, st.cfg.sandbox),
+                    }
+                    let run_res = if has_stages {
+                        runner.run_captured!(exec_head)
+                    } else {
+                        runner.run_pty!(exec_head, true)
+                    }
+                    match pending_undo {
+                        Option.Some(pu) => {
+                            let _ = sandbox.finish_auto_undo!(st.conn, st.data_dir, pu)
+                        },
+                        Option.None => {},
+                    }
+                    match run_res {
+                        Result.Ok(r) => {
+                            base_res = r
+                        },
+                        Result.Err(e) => {
+                            Io.eprintln!("sh2: ${e}")
+                            return ShellState {
+                                ..st,
+                                last_status: 127,
+                            }
+                        },
+                    }
+                },
+            }
+        }
     }
     if has_stages {
         match _eval_pipeline_stages!(base_res.plain_out, stages) {
@@ -2436,7 +3427,7 @@ fn main!() -> i64 {
     // REPL loop: inline raw-mode editor when attached to a TTY, clean line-mode fallback when piped.
     while !st.should_exit {
         if interactive {
-            let badge = match st.active_sandbox {
+            let mode_badge = match st.active_sandbox {
                 Option.Some(sb) => "[SANDBOX:${sb.name}]",
                 Option.None => match st.tape_mode {
                     tape.TapeMode.Recording(_) => "[REC]",
@@ -2451,6 +3442,20 @@ fn main!() -> i64 {
                     },
                 },
             }
+            let (c_run, c_app, c_rdy, c_fail) = cockpit.ambient_counts!(st.conn)
+            let cockpit_badge = cockpit_core.format_cockpit_badge(c_run, c_app, c_rdy, c_fail)
+            let jobs_badge = jobs_core.format_jobs_badge(jobs.running_job_count!(st.conn))
+            var badge_parts: [str] = []
+            if mode_badge != "" {
+                badge_parts = push(badge_parts, mode_badge)
+            }
+            if jobs_badge != "" {
+                badge_parts = push(badge_parts, jobs_badge)
+            }
+            if cockpit_badge != "" {
+                badge_parts = push(badge_parts, cockpit_badge)
+            }
+            let badge = Str.join(badge_parts, " ")
             match editor.read_line_interactive!(st.conn, Os.cwd!(), st.home, st.last_status, st.last_dur_ms, st.cfg, st.aliases, badge) {
                 Result.Ok(out) => {
                     match out {

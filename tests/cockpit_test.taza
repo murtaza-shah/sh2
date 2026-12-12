@@ -1,0 +1,314 @@
+import std.Db
+import std.Fs
+import std.Http
+import std.Os
+import std.Prop
+import std.Str
+import std.Test
+import std.Time
+import cockpit
+import cockpit_core
+import config
+import db
+import sandbox
+import web
+
+fn _must_open_db!(path: str) -> Db.Db {
+    match db.open_db!(path) {
+        Result.Ok(c) => return c,
+        Result.Err(e) => {
+            Prop.panic("open_db failed: ${e}")
+            return _must_open_db!(path)
+        },
+    }
+}
+
+// ============================================================================
+// 1. Pure Property Tests & Strict Machine Snapshot MBT for LaneLifecycle & ApprovalLifecycle
+// ============================================================================
+struct LaneModel {
+    state: str,
+    exit_code: i64,
+    undo_id: i64,
+    duration_ms: i64,
+}
+
+enum LaneCmd {
+    Finish((i64, i64)),
+    Apply(i64),
+    Drop,
+}
+
+fn test_mbt_lane_and_approval_lifecycles!() -> void {
+    // 1. LaneLifecycle strict machine + snapshot roundtrip at every step!
+    let lane_base: Prop.Model<LaneModel, cockpit_core.LaneLifecycle, LaneCmd> = Prop.Model {
+        init: || (LaneModel {
+            state: "Running",
+            exit_code: 0,
+            undo_id: 0,
+            duration_ms: 0,
+        }, cockpit_core.LaneLifecycle.new(cockpit_core.LaneLifecycleCtx {
+            name: "auth",
+            sandbox_name: "lane-auth",
+            cmd: "taza test",
+            duration_ms: 0,
+        })),
+        gen_cmd: |_m| Prop.one_of([Prop.zip2(Prop.one_of_vals([0, 1, 2]), Prop.int_range(1, 500))
+            |> Prop.map(|p| LaneCmd.Finish(p)), Prop.int_range(1, 20) |> Prop.map(|u| LaneCmd.Apply(u)), Prop.just(LaneCmd.Drop)]),
+        precond: |_m, _cmd| true,
+        step_model: |m, cmd| {
+            return match cmd {
+                LaneCmd.Finish(p) => if m.state == "Running" {
+                    let (code, dur) = p
+                    LaneModel {
+                        ..m,
+                        state: if code == 0 {
+                            "Ready"
+                        } else {
+                            "Failed"
+                        },
+                        exit_code: code,
+                        duration_ms: dur,
+                    }
+                } else {
+                    m
+                },
+                LaneCmd.Apply(u) => if m.state == "Ready" || m.state == "Failed" {
+                    LaneModel {
+                        ..m,
+                        state: "Applied",
+                        undo_id: u,
+                    }
+                } else {
+                    m
+                },
+                LaneCmd.Drop => if m.state == "Running" || m.state == "Ready" || m.state == "Failed" {
+                    LaneModel {
+                        ..m,
+                        state: "Dropped",
+                    }
+                } else {
+                    m
+                },
+            }
+        },
+        step_sut: |s, cmd| {
+            let ev = match cmd {
+                LaneCmd.Finish(p) => cockpit_core.LaneLifecycleEvent.Finish(p),
+                LaneCmd.Apply(u) => cockpit_core.LaneLifecycleEvent.Apply(u),
+                LaneCmd.Drop => cockpit_core.LaneLifecycleEvent.Drop,
+            }
+            return match cockpit_core.LaneLifecycle.send(s, ev) {
+                Result.Ok(s1) => s1,
+                Result.Err(_) => s,
+            }
+        },
+        check: |m, s, _cmd| {
+            let lbl = cockpit_core.lane_state_label(s.state)
+            let done_ok = cockpit_core.LaneLifecycle.is_done(s) == (m.state == "Applied" || m.state == "Dropped")
+            if lbl == m.state && done_ok && s.ctx.duration_ms == m.duration_ms {
+                return Prop.Verdict.Pass
+            }
+            return Prop.Verdict.Fail("LaneLifecycle mismatch: model=${inspect(m)} sut=${lbl}")
+        },
+    }
+    let lane_spec = Prop.with_snapshot(lane_base, cockpit_core.LaneLifecycle.save, cockpit_core.LaneLifecycle.load)
+    Prop.model_for_all!("LaneLifecycle strict machine + snapshot MBT", lane_spec)
+    // 2. ApprovalLifecycle strict machine + snapshot roundtrip at every step!
+    let app_base: Prop.Model<str, cockpit_core.ApprovalLifecycle, i64> = Prop.Model {
+        init: || ("Pending", cockpit_core.ApprovalLifecycle.new(cockpit_core.ApprovalLifecycleCtx {
+            guard_name: "prod",
+            author: "agent",
+            cwd: "/repo",
+            cmd: "git push",
+            message: "approve push",
+        })),
+        gen_cmd: |_m| Prop.int_range(0, 2),
+        precond: |_m, _cmd| true,
+        step_model: |m, cmd| {
+            if m != "Pending" {
+                return m
+            }
+            if cmd == 0 {
+                return "Approved"
+            }
+            if cmd == 1 {
+                return "Denied"
+            }
+            return "TimedOut"
+        },
+        step_sut: |s, cmd| {
+            let ev = if cmd == 0 {
+                cockpit_core.ApprovalLifecycleEvent.Approve
+            } else if cmd == 1 {
+                cockpit_core.ApprovalLifecycleEvent.Deny("nope")
+            } else {
+                cockpit_core.ApprovalLifecycleEvent.Timeout
+            }
+            return match cockpit_core.ApprovalLifecycle.send(s, ev) {
+                Result.Ok(s1) => s1,
+                Result.Err(_) => s,
+            }
+        },
+        check: |m, s, _cmd| {
+            let lbl = cockpit_core.approval_state_label(s.state)
+            let done_ok = cockpit_core.ApprovalLifecycle.is_done(s) == (m != "Pending")
+            if lbl == m && done_ok {
+                return Prop.Verdict.Pass
+            }
+            return Prop.Verdict.Fail("ApprovalLifecycle mismatch: model=${m} sut=${lbl}")
+        },
+    }
+    let app_spec = Prop.with_snapshot(app_base, cockpit_core.ApprovalLifecycle.save, cockpit_core.ApprovalLifecycle.load)
+    Prop.model_for_all!("ApprovalLifecycle strict machine + snapshot MBT", app_spec)
+    // 3. Ambient badge formatting property
+    Prop.for_all!("format_cockpit_badge empty iff all counts 0", Prop.zip3(Prop.int_range(0, 4), Prop.int_range(0, 4), Prop.int_range(0, 4)), |t| {
+        let (r, a, rd) = t
+        let b = cockpit_core.format_cockpit_badge(r, a, rd, 0)
+        if r == 0 && a == 0 && rd == 0 {
+            return b == ""
+        }
+        return Str.starts_with(b, "[lanes: ") && Str.ends_with(b, "]")
+    })
+}
+
+// ============================================================================
+// 2. End-to-End Background Lanes, Human-in-the-Loop Approval Queue, & :web Cockpit APIs
+// ============================================================================
+fn test_cockpit_lanes_approvals_and_web_api!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-cockpit-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let repo = tmp + "/repo"
+    let data_dir = tmp + "/data"
+    let db_path = data_dir + "/sh2.db"
+    let cache_path = data_dir + "/cache.db"
+    let _ = Fs.mkdir_all!(repo)
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.write_file!(repo + "/app.txt", "original\n")
+    // Point default_data_dir! to temp data_dir so :web's /api/lane/* uses our temp sandbox blobs!
+    let prev_data_dir = Os.env!("SH2_DATA_DIR")
+    let _ = Os.set_env!("SH2_DATA_DIR", data_dir)
+    defer {
+        if prev_data_dir == "" {
+            let _ = Os.unset_env!("SH2_DATA_DIR")
+        } else {
+            let _ = Os.set_env!("SH2_DATA_DIR", prev_data_dir)
+        }
+    }
+    let conn = _must_open_db!(db_path)
+    let _ = sandbox.ensure_tables!(conn)
+    let _ = cockpit.ensure_tables!(conn)
+    let sb_cfg = config.default_sandbox_config()
+    // 1. Launch two parallel background lanes on Taza's thread pool!
+    let (lane1, tk1) = match cockpit.spawn_lane!(conn, db_path, data_dir, repo, repo, "/nonexistent_home", "auth-fix", "printf 'fixed_by_lane1\\n' > app.txt && printf 'new_file\\n' > added.txt", sb_cfg, false) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.fail!("spawn_lane 1 failed: ${e}")
+            return
+        },
+    }
+    let (lane2, tk2) = match cockpit.spawn_lane!(conn, db_path, data_dir, repo, repo, "/nonexistent_home", "broken-exp", "printf 'bad\\n' > app.txt && exit 1", sb_cfg, false) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.fail!("spawn_lane 2 failed: ${e}")
+            return
+        },
+    }
+    let _ = task_join!(tk1)
+    let _ = task_join!(tk2)
+    // Real working tree must STILL be untouched!
+    Test.assert_eq!(Fs.read_file!(repo + "/app.txt"), Result.Ok("original\n"), "real tree untouched while lanes ran")
+    let (c_run, c_app, c_rdy, c_fail) = cockpit.ambient_counts!(conn)
+    Test.assert_eq!(c_run, 0, "0 running lanes after join")
+    Test.assert_eq!(c_app, 0, "0 pending approvals")
+    Test.assert_eq!(c_rdy, 1, "1 ready lane")
+    Test.assert_eq!(c_fail, 1, "1 failed lane")
+    // 2. Test human-in-the-loop approval queue: background thread waits, :web POST /api/approvals/decide unblocks it!
+    let aid = match cockpit.enqueue_approval!(conn, "prod-push", "agent", repo, "git push origin main", "confirm prod push") {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            Test.fail!("enqueue_approval failed: ${e}")
+            return
+        },
+    }
+    let port = 17431
+    let srv = match web.start_background!(port, db_path, cache_path) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("web.start_background failed: ${e}")
+            return
+        },
+    }
+    defer web.stop!(srv)
+    let full_url = web.url(srv)
+    let tok_pos = Str.find(full_url, "token=")
+    let tok = Str.substr(full_url, tok_pos + 6, len(full_url) - tok_pos - 6)
+    let base = "http://127.0.0.1:${port}"
+    let wait_db = db_path
+    let waiter = spawn fn() => str {
+        match db.open_db!(wait_db) {
+            Result.Ok(wc) => match cockpit.wait_for_approval!(wc, aid, 5000) {
+                Result.Ok(r) => return r.state_name,
+                Result.Err(e) => return "ERR:" + e,
+            },
+            Result.Err(e) => return "DBERR:" + e,
+        }
+    }
+    // Approve via :web HTTP POST!
+    let dec_req = Http.request_new("POST", "${base}/api/approvals/decide?id=${aid}&decision=approve")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(dec_req) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 200, "/api/approvals/decide 200"),
+        Result.Err(e) => Test.fail!("decide request failed: ${e}"),
+    }
+    let waiter_state = task_join!(waiter)
+    Test.assert_eq!(waiter_state, "Approved", "waiting agent command unblocked with Approved")
+    // 3. Inspect /api/lanes, /api/lane/diff, apply lane1 & drop lane2 via :web HTTP API!
+    let lanes_req = Http.request_new("GET", "${base}/api/lanes") |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(lanes_req) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.status, 200, "/api/lanes 200")
+            Test.assert_true!(Str.contains(r.body, "auth-fix") && Str.contains(r.body, "broken-exp"), "/api/lanes lists both lanes")
+        },
+        Result.Err(e) => Test.fail!("/api/lanes failed: ${e}"),
+    }
+    let diff_req = Http.request_new("GET", "${base}/api/lane/diff?id=${lane1.id}")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(diff_req) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.status, 200, "/api/lane/diff 200")
+            Test.assert_true!(Str.contains(r.body, "fixed_by_lane1") && Str.contains(r.body, "added.txt"), "/api/lane/diff shows lane1 diff")
+        },
+        Result.Err(e) => Test.fail!("/api/lane/diff failed: ${e}"),
+    }
+    let apply_req = Http.request_new("POST", "${base}/api/lane/apply?id=${lane1.id}")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(apply_req) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 200, "/api/lane/apply 200"),
+        Result.Err(e) => Test.fail!("/api/lane/apply failed: ${e}"),
+    }
+    Test.assert_eq!(Fs.read_file!(repo + "/app.txt"), Result.Ok("fixed_by_lane1\n"), "lane1 applied to real tree")
+    Test.assert_eq!(Fs.read_file!(repo + "/added.txt"), Result.Ok("new_file\n"), "lane1 added file applied to real tree")
+    let drop_req = Http.request_new("POST", "${base}/api/lane/drop?id=${lane2.id}")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(drop_req) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 200, "/api/lane/drop 200"),
+        Result.Err(e) => Test.fail!("/api/lane/drop failed: ${e}"),
+    }
+    // 4. Verify applying lane1 created an :undo point that cleanly reverts the real tree!
+    match sandbox.apply_undo!(conn, data_dir, repo, 0, sb_cfg) {
+        Result.Ok(_) => {
+            Test.assert_eq!(Fs.read_file!(repo + "/app.txt"), Result.Ok("original\n"), ":undo reverted applied lane1")
+            Test.assert_true!(!Fs.exists!(repo + "/added.txt"), ":undo removed lane1 added.txt")
+        },
+        Result.Err(e) => Test.fail!("undo after lane apply failed: ${e}"),
+    }
+}

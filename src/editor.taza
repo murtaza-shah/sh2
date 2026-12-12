@@ -5,10 +5,15 @@ import std.Map
 import std.Os
 import std.Str
 import std.Term
+import actions
 import ansi
 import complete
 import config
 import db
+import entities
+import jobs_core
+import lenses
+import par
 import pipe
 import runner
 
@@ -47,60 +52,135 @@ fn _sanitize_paste(raw: str) -> str {
     return Str.replace(s2, "\r", " ")
 }
 
-fn _compute_live_preview!(conn: Db.Db, buf: str) -> [str] {
-    if !Str.contains(buf, "|>") {
-        return []
+fn _preview_lines_capped(ls: [str]) -> [str] {
+    if len(ls) == 0 {
+        return ["(empty result)"]
     }
+    var out: [str] = []
+    let show = if len(ls) > 4 {
+        4
+    } else {
+        len(ls)
+    }
+    var i = 0
+    while i < show {
+        out = push(out, ls[i])
+        i += 1
+    }
+    if len(ls) > 4 {
+        out = push(out, "... (+${len(ls) - 4} more lines)")
+    }
+    return out
+}
+
+fn _compute_live_preview!(conn: Db.Db, buf: str, cwd: str) -> (str, [str]) {
     let parts = pipe.split_pipeline(buf)
-    if len(parts) < 2 {
-        return []
-    }
-    let ref_opt = pipe.parse_run_ref(parts[0])
-    let n = match ref_opt {
-        Option.Some(v) => v,
-        Option.None => return [],
-    }
-    let run_opt = db.get_nth_run!(conn, n)
-    let run = match run_opt {
-        Option.Some(r) => r,
-        Option.None => return ["(no captured run @${n})"],
-    }
-    let stages = Array.drop(parts, 1)
-    for st in stages {
-        if !pipe.is_pure_stage(st) {
-            return ["(live preview paused: effectful stage '${st}')"]
+    if len(parts) >= 2 {
+        let head = Str.trim(parts[0])
+        let stages = Array.drop(parts, 1)
+        for st in stages {
+            if !pipe.is_pure_stage(st) {
+                return ("live preview (pure |>)", ["(live preview paused: effectful stage '${st}')"])
+            }
+        }
+        // Source 1: `@last.<bucket>` / `@err.<bucket>` |> ...
+        match entities.parse_entity_ref(head) {
+            Option.Some(eref) => {
+                match db.resolve_run_target!(conn, eref.run) {
+                    Option.None => return ("live preview (${head})", ["(no captured run for ${head})"]),
+                    Option.Some(run) => {
+                        let eff_cwd = if run.cwd != "" {
+                            run.cwd
+                        } else {
+                            cwd
+                        }
+                        let es = db.extract_verified_entities!(run.plain_out, eff_cwd)
+                        match entities.resolve_entity_ref(eref, es, run.plain_out) {
+                            Result.Err(err) => return ("live preview (${head})", ["preview: " + err]),
+                            Result.Ok(vals) => {
+                                let src_txt = if len(vals) == 0 {
+                                    ""
+                                } else {
+                                    Str.join(vals, "\n") + "\n"
+                                }
+                                return match pipe.eval_pure_stages(src_txt, stages) {
+                                    Result.Ok(res) => ("live preview (pure |>)", _preview_lines_capped(pipe.to_lines(res))),
+                                    Result.Err(err) => ("live preview (pure |>)", ["preview: " + err]),
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            Option.None => {},
+        }
+        // Source 2: `@last` / `@N` / `@err` / `@jobN` |> ...
+        let rt_opt = if head == "@err" {
+            Option.Some(entities.RunTarget.LastErr)
+        } else {
+            match jobs_core.parse_job_ref(head) {
+                Option.Some(jid) => Option.Some(entities.RunTarget.Job(jid)),
+                Option.None => match pipe.parse_run_ref(head) {
+                    Option.Some(v) => Option.Some(entities.RunTarget.Nth(v)),
+                    Option.None => Option.None,
+                },
+            }
+        }
+        match rt_opt {
+            Option.None => return ("", []),
+            Option.Some(rt) => {
+                match db.resolve_run_target!(conn, rt) {
+                    Option.None => return ("live preview (pure |>)", ["(no captured run ${head})"]),
+                    Option.Some(run) => {
+                        return match pipe.eval_pure_stages(run.plain_out, stages) {
+                            Result.Ok(res) => ("live preview (pure |>)", _preview_lines_capped(pipe.to_lines(res))),
+                            Result.Err(err) => ("live preview (pure |>)", ["preview: " + err]),
+                        }
+                    },
+                }
+            },
         }
     }
-    return match pipe.eval_pure_stages(run.plain_out, stages) {
-        Result.Ok(res) => {
-            let ls = pipe.to_lines(res)
-            if len(ls) == 0 {
-                return ["(empty result)"]
+    // No `|>`: preview `par [@last.*] { ... }` target expansion OR inline `@last.<bucket>[i]` entity expansions live!
+    match par.parse_par(buf) {
+        Option.Some(raw_spec) => {
+            var has_ref = false
+            for t in raw_spec.targets {
+                if Str.starts_with(t, "@") {
+                    has_ref = true
+                    break
+                }
             }
-            var out: [str] = []
-            let show = if len(ls) > 4 {
-                4
-            } else {
-                len(ls)
+            if has_ref {
+                return match par.resolve_par_targets!(conn, cwd, raw_spec) {
+                    Result.Ok(spec) => ("live par targets (${len(spec.targets)})", _preview_lines_capped(spec.targets)),
+                    Result.Err(err) => ("live par targets", ["preview: " + err]),
+                }
             }
-            var i = 0
-            while i < show {
-                out = push(out, ls[i])
-                i += 1
-            }
-            if len(ls) > 4 {
-                out = push(out, "... (+${len(ls) - 4} more lines)")
-            }
-            out
         },
-        Result.Err(err) => ["preview: " + err],
+        Option.None => {},
+    }
+    let spans = entities.find_refs_in_line(buf)
+    if len(spans) == 0 {
+        return ("", [])
+    }
+    match db.expand_line_entities!(conn, cwd, buf) {
+        Result.Ok(expanded) => return ("live entity expansion", ["=> " + expanded]),
+        Result.Err(err) => return ("live entity expansion", ["preview: " + err]),
     }
 }
 
-// Alt-screen interactive explorer for captured run output (Ctrl+O).
-// Scroll with Up/Down/PgUp/PgDn, press '/' to filter, Enter to yank the selected line into the prompt, Esc/q to close.
+// Alt-screen format-aware interactive lens explorer for captured run output (Ctrl+O / :lens).
+// Auto-detects JSON Tree, Sortable Table (with numeric stats), Structured Logs (with severity filter), or Plain Text.
 pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
     let all_lines = pipe.to_lines(plain_out)
+    let detected = lenses.detect_lens(plain_out)
+    let json_rows = match lenses.build_json_tree(plain_out) {
+        Result.Ok(rs) => rs,
+        Result.Err(_) => [],
+    }
+    let table_opt = lenses.parse_table(plain_out)
+    let log_rows = lenses.parse_logs(plain_out)
     let opts = Term.default_options()
         |> Term.with_alt_screen(true)
         |> Term.with_hide_cursor(true)
@@ -114,40 +194,120 @@ pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
             },
         }
         var prev = Term.frame(0, 0)
+        var mode = detected
         var filter = ""
         var filtering = false
         var selected = 0
         var scroll = 0
+        var sort_col = -1
+        var sort_desc = false
+        var show_stats = false
+        var log_min_sev = "ALL"
         let hdr_style = Term.style()
             |> Term.fg(Term.Color.Black)
             |> Term.bg(Term.Color.Cyan)
             |> Term.bold
+        let subhdr_style = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
         let sel_style = Term.style()
             |> Term.fg(Term.Color.Black)
             |> Term.bg(Term.Color.BrightWhite)
             |> Term.bold
         let dim_style = Term.style() |> Term.fg(Term.Color.BrightBlack)
+        let err_style = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+        let warn_style = Term.style() |> Term.fg(Term.Color.Yellow)
+        let ok_style = Term.style() |> Term.fg(Term.Color.Green)
         let body_style = Term.style()
         while true {
-            var shown: [str] = []
-            if filter == "" {
-                shown = all_lines
-            } else {
-                let low_f = Str.lower(filter)
-                for l in all_lines {
-                    if Str.contains(Str.lower(l), low_f) {
-                        shown = push(shown, l)
+            var shown_display: [str] = []
+            var shown_yank: [str] = []
+            var shown_alt_yank: [str] = []
+            var shown_sev: [str] = []
+            var table_hdr = ""
+            var stats_banner = ""
+            let low_f = Str.lower(filter)
+            match mode {
+                lenses.LensKind.JsonTree => {
+                    for jr in json_rows {
+                        let disp = lenses.format_json_row(jr)
+                        if filter == "" || Str.contains(Str.lower(disp), low_f) || Str.contains(Str.lower(jr.path), low_f) {
+                            shown_display = push(shown_display, disp)
+                            shown_yank = push(shown_yank, jr.selector)
+                            shown_alt_yank = push(shown_alt_yank, jr.raw_value)
+                            shown_sev = push(shown_sev, "")
+                        }
                     }
-                }
+                },
+                lenses.LensKind.Table => {
+                    match table_opt {
+                        Option.Some(raw_tbl) => {
+                            let tbl = if sort_col >= 0 {
+                                lenses.sort_table_by_col(raw_tbl, sort_col, sort_desc)
+                            } else {
+                                raw_tbl
+                            }
+                            let (thdr, tlines) = lenses.format_table_lines(tbl, sort_col, sort_desc)
+                            table_hdr = thdr
+                            if show_stats {
+                                let sc = if sort_col >= 0 {
+                                    sort_col
+                                } else {
+                                    0
+                                }
+                                stats_banner = lenses.table_col_stats(tbl, sc)
+                            }
+                            for ti in len(tlines) {
+                                let dl = tlines[ti]
+                                if filter == "" || Str.contains(Str.lower(dl), low_f) {
+                                    shown_display = push(shown_display, dl)
+                                    shown_yank = push(shown_yank, Str.join(tbl.rows[ti], "\t"))
+                                    shown_alt_yank = push(shown_alt_yank, if sort_col >= 0 && sort_col < len(tbl.rows[ti]) {
+                                        tbl.rows[ti][sort_col]
+                                    } else {
+                                        dl
+                                    })
+                                    shown_sev = push(shown_sev, "")
+                                }
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                lenses.LensKind.LogView => {
+                    let sev_filtered = lenses.filter_logs(log_rows, log_min_sev)
+                    for lr in sev_filtered {
+                        if filter == "" || Str.contains(Str.lower(lr.line), low_f) {
+                            shown_display = push(shown_display, lr.line)
+                            shown_yank = push(shown_yank, lr.line)
+                            shown_alt_yank = push(shown_alt_yank, lr.line)
+                            shown_sev = push(shown_sev, lr.severity)
+                        }
+                    }
+                },
+                lenses.LensKind.PlainText => {
+                    for l in all_lines {
+                        if filter == "" || Str.contains(Str.lower(l), low_f) {
+                            shown_display = push(shown_display, l)
+                            shown_yank = push(shown_yank, l)
+                            shown_alt_yank = push(shown_alt_yank, l)
+                            shown_sev = push(shown_sev, "")
+                        }
+                    }
+                },
             }
-            let view_h = if sz.rows > 3 {
-                sz.rows - 2
+            let has_subhdr = table_hdr != ""
+            let top_offset = if has_subhdr {
+                2
             } else {
                 1
             }
-            if selected >= len(shown) {
-                selected = if len(shown) > 0 {
-                    len(shown) - 1
+            let view_h = if sz.rows > top_offset + 2 {
+                sz.rows - top_offset - 1
+            } else {
+                1
+            }
+            if selected >= len(shown_display) {
+                selected = if len(shown_display) > 0 {
+                    len(shown_display) - 1
                 } else {
                     0
                 }
@@ -160,27 +320,53 @@ pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
             }
             var ops: [Term.DrawOp] = []
             ops = push(ops, Term.op_fill(0, 0, sz.cols, 1, " ", hdr_style))
-            ops = push(ops, Term.op_text(1, 0, _truncate_vis("sh2 inspector: ${title} (${len(shown)}/${len(all_lines)} lines)", sz.cols - 2), hdr_style))
+            let mode_lbl = lenses.lens_kind_label(mode)
+            let extra_tag = match mode {
+                lenses.LensKind.LogView => " [sev:${log_min_sev}]",
+                lenses.LensKind.Table => if sort_col >= 0 {
+                    " [sort:c${sort_col + 1}]"
+                } else {
+                    ""
+                },
+                _ => "",
+            }
+            ops = push(ops, Term.op_text(1, 0, _truncate_vis("sh2 lens [${mode_lbl}${extra_tag}]: ${title} (${len(shown_display)} rows)", sz.cols - 2), hdr_style))
+            if has_subhdr {
+                ops = push(ops, Term.op_text(1, 1, _truncate_vis(table_hdr, sz.cols - 2), subhdr_style))
+            }
             var r = 0
             while r < view_h {
                 let idx = scroll + r
-                if idx < len(shown) {
+                if idx < len(shown_display) {
                     let st = if idx == selected {
                         sel_style
+                    } else if shown_sev[idx] == "ERROR" {
+                        err_style
+                    } else if shown_sev[idx] == "WARN" {
+                        warn_style
+                    } else if shown_sev[idx] == "INFO" {
+                        ok_style
                     } else {
                         body_style
                     }
                     if idx == selected {
-                        ops = push(ops, Term.op_fill(0, r + 1, sz.cols, 1, " ", sel_style))
+                        ops = push(ops, Term.op_fill(0, r + top_offset, sz.cols, 1, " ", sel_style))
                     }
-                    ops = push(ops, Term.op_text(1, r + 1, _truncate_vis(shown[idx], sz.cols - 2), st))
+                    ops = push(ops, Term.op_text(1, r + top_offset, _truncate_vis(shown_display[idx], sz.cols - 2), st))
                 }
                 r += 1
             }
             let footer = if filtering {
                 "filter: /${filter}_  (Enter: done, Esc: clear)"
+            } else if stats_banner != "" {
+                "stats: ${stats_banner}  (1-9: sort, s: hide stats, Enter: yank row, v: yank cell, Tab: raw, q: close)"
             } else {
-                "Up/Down: move  /: filter  Enter: insert line into prompt  q/Esc: close"
+                match mode {
+                    lenses.LensKind.JsonTree => "Up/Down: move  /: filter  Enter: yank @last.json path  v: yank raw value  Tab: raw  q/Esc: close",
+                    lenses.LensKind.Table => "1-9: sort col  s: col stats  /: filter  Enter: yank row  v: yank col cell  Tab: raw  q/Esc: close",
+                    lenses.LensKind.LogView => "e: ERROR  w: WARN+  a: ALL  /: filter  Enter: yank line  Tab: raw  q/Esc: close",
+                    lenses.LensKind.PlainText => "Up/Down: move  /: filter  Enter: yank line  Tab: detected lens  q/Esc: close",
+                }
             }
             ops = push(ops, Term.op_text(1, sz.rows - 1, _truncate_vis(footer, sz.cols - 2), dim_style))
             let next = Term.build_frame(sz.cols, sz.rows, ops, Term.Cursor {
@@ -223,6 +409,15 @@ pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
                             } else {
                                 match ke.key {
                                     Term.Key.Esc => return Result.Ok(Option.None),
+                                    Term.Key.Tab => {
+                                        mode = if mode == lenses.LensKind.PlainText {
+                                            detected
+                                        } else {
+                                            lenses.LensKind.PlainText
+                                        }
+                                        selected = 0
+                                        scroll = 0
+                                    },
                                     Term.Key.Char(ch) => {
                                         if ch == "q" || (ch == "c" && ke.mods.ctrl) {
                                             return Result.Ok(Option.None)
@@ -233,9 +428,37 @@ pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
                                                 selected -= 1
                                             }
                                         } else if ch == "j" {
-                                            if selected + 1 < len(shown) {
+                                            if selected + 1 < len(shown_display) {
                                                 selected += 1
                                             }
+                                        } else if ch == "v" {
+                                            if len(shown_alt_yank) > 0 && selected < len(shown_alt_yank) {
+                                                return Result.Ok(Option.Some(shown_alt_yank[selected]))
+                                            }
+                                        } else if mode == lenses.LensKind.Table && ch == "s" {
+                                            show_stats = !show_stats
+                                        } else if mode == lenses.LensKind.Table && len(ch) == 1 && Str.byte_at(ch, 0) >= 49 && Str.byte_at(ch, 0) <= 57 {
+                                            let ci = Str.byte_at(ch, 0) - 49
+                                            if sort_col == ci {
+                                                sort_desc = !sort_desc
+                                            } else {
+                                                sort_col = ci
+                                                sort_desc = false
+                                            }
+                                            selected = 0
+                                            scroll = 0
+                                        } else if mode == lenses.LensKind.LogView && ch == "e" {
+                                            log_min_sev = "ERROR"
+                                            selected = 0
+                                            scroll = 0
+                                        } else if mode == lenses.LensKind.LogView && ch == "w" {
+                                            log_min_sev = "WARN"
+                                            selected = 0
+                                            scroll = 0
+                                        } else if mode == lenses.LensKind.LogView && ch == "a" {
+                                            log_min_sev = "ALL"
+                                            selected = 0
+                                            scroll = 0
                                         }
                                     },
                                     Term.Key.Up => {
@@ -244,7 +467,7 @@ pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
                                         }
                                     },
                                     Term.Key.Down => {
-                                        if selected + 1 < len(shown) {
+                                        if selected + 1 < len(shown_display) {
                                             selected += 1
                                         }
                                     },
@@ -257,17 +480,17 @@ pub fn inspect_output!(title: str, plain_out: str) -> Result<Option<str>, str> {
                                     },
                                     Term.Key.PageDown => {
                                         let nxt = selected + view_h
-                                        selected = if nxt < len(shown) {
+                                        selected = if nxt < len(shown_display) {
                                             nxt
-                                        } else if len(shown) > 0 {
-                                            len(shown) - 1
+                                        } else if len(shown_display) > 0 {
+                                            len(shown_display) - 1
                                         } else {
                                             0
                                         }
                                     },
                                     Term.Key.Enter => {
-                                        if len(shown) > 0 && selected < len(shown) {
-                                            return Result.Ok(Option.Some(shown[selected]))
+                                        if len(shown_yank) > 0 && selected < len(shown_yank) {
+                                            return Result.Ok(Option.Some(shown_yank[selected]))
                                         }
                                         return Result.Ok(Option.None)
                                     },
@@ -482,6 +705,15 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
     var search_query = ""
     var search_sel = 0
     var search_hits: [db.CommandRun] = []
+    var yanking = false
+    var yank_filter_idx = 0
+    var yank_sel = 0
+    var yank_items: [entities.EntityItem] = []
+    var acting = false
+    var act_sel = 0
+    var act_items: [actions.ActionItem] = []
+    let yank_filters = ["all", "errors", "files", "urls", "shas", "ports", "pids", "lines"]
+    let jump_keys = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
     var tab_cands: [str] = []
     let short_cwd = ansi.shorten_path(cwd, home)
     let arrow_style = if last_status == 0 {
@@ -529,7 +761,7 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
         var loop_active = true
         while loop_active {
             var ghost = ""
-            if !searching && cursor == len(buf) && buf != "" && !Str.contains(buf, "\n") {
+            if !searching && !yanking && !acting && cursor == len(buf) && buf != "" && !Str.contains(buf, "\n") {
                 match db.suggest_command!(conn, buf, cwd) {
                     Option.Some(suf) => {
                         ghost = suf
@@ -568,13 +800,96 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                 } else {
                     hl = search_sel
                 }
+            } else if yanking {
+                let filt = yank_filters[yank_filter_idx]
+                drawer_title = "Ctrl+Y yank @last [${filt}] (a-j: insert, Tab: filter, Esc: close)"
+                match db.get_nth_run!(conn, 1) {
+                    Option.None => {
+                        yank_items = []
+                    },
+                    Option.Some(run) => {
+                        let eff_cwd = if run.cwd != "" {
+                            run.cwd
+                        } else {
+                            cwd
+                        }
+                        let es = db.extract_verified_entities!(run.plain_out, eff_cwd)
+                        let all_its = entities.flatten_for_picker(es, filt)
+                        let cap = if len(all_its) > len(jump_keys) {
+                            len(jump_keys)
+                        } else {
+                            len(all_its)
+                        }
+                        yank_items = Array.take(all_its, cap)
+                    },
+                }
+                if yank_sel >= len(yank_items) {
+                    yank_sel = if len(yank_items) > 0 {
+                        len(yank_items) - 1
+                    } else {
+                        0
+                    }
+                }
+                for yi in len(yank_items) {
+                    let it = yank_items[yi]
+                    drawer_lines = push(drawer_lines, "[${jump_keys[yi]}] ${it.bucket}  ${it.display}")
+                }
+                if len(drawer_lines) == 0 {
+                    drawer_lines = push(drawer_lines, "(no entities in '${filt}' — press Tab to switch filter)")
+                } else {
+                    hl = yank_sel
+                }
+            } else if acting {
+                drawer_title = "Ctrl+G actions for @last (a-j / Enter: load into prompt, Esc: close)"
+                match db.get_nth_run!(conn, 1) {
+                    Option.None => {
+                        act_items = []
+                    },
+                    Option.Some(run) => {
+                        let eff_cwd = if run.cwd != "" {
+                            run.cwd
+                        } else {
+                            cwd
+                        }
+                        let es = db.extract_verified_entities!(run.plain_out, eff_cwd)
+                        let ed_bin = Os.env_or!("EDITOR", "vi")
+                        let green_rank = if run.exit_code != 0 {
+                            db.find_last_green_rank!(conn, run.cmd)
+                        } else {
+                            0
+                        }
+                        let all_acts = actions.suggest_actions(run.cmd, run.exit_code, es, ed_bin, green_rank)
+                        let cap = if len(all_acts) > len(jump_keys) {
+                            len(jump_keys)
+                        } else {
+                            len(all_acts)
+                        }
+                        act_items = Array.take(all_acts, cap)
+                    },
+                }
+                if act_sel >= len(act_items) {
+                    act_sel = if len(act_items) > 0 {
+                        len(act_items) - 1
+                    } else {
+                        0
+                    }
+                }
+                for ai in len(act_items) {
+                    let it = act_items[ai]
+                    drawer_lines = push(drawer_lines, "[${jump_keys[ai]}] (${it.category}) ${it.label}  ->  ${it.cmd}")
+                }
+                if len(drawer_lines) == 0 {
+                    drawer_lines = push(drawer_lines, "(no suggested actions for @last)")
+                } else {
+                    hl = act_sel
+                }
             } else if len(tab_cands) > 0 {
                 drawer_title = "completions (${len(tab_cands)})"
                 drawer_lines = _format_candidates(tab_cands, cols)
             } else {
-                let prev_lines = _compute_live_preview!(conn, buf)
+                let (pt, prev_lines) = _compute_live_preview!(conn, buf, cwd)
                 if len(prev_lines) > 0 {
-                    drawer_title = "live preview (pure |>)"
+                    drawer_title = pt
                     drawer_lines = prev_lines
                 }
             }
@@ -667,6 +982,102 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                                     },
                                     _ => {},
                                 }
+                            } else if yanking {
+                                match ke.key {
+                                    Term.Key.Esc => {
+                                        yanking = false
+                                    },
+                                    Term.Key.Tab => {
+                                        yank_filter_idx = (yank_filter_idx + 1) % len(yank_filters)
+                                        yank_sel = 0
+                                    },
+                                    Term.Key.Up => {
+                                        if yank_sel > 0 {
+                                            yank_sel -= 1
+                                        }
+                                    },
+                                    Term.Key.Down => {
+                                        if yank_sel + 1 < len(yank_items) {
+                                            yank_sel += 1
+                                        }
+                                    },
+                                    Term.Key.Enter => {
+                                        if len(yank_items) > 0 && yank_sel < len(yank_items) {
+                                            let ins = entities.shell_quote(yank_items[yank_sel].value)
+                                            let left = Str.substr(buf, 0, cursor)
+                                            let right = Str.substr(buf, cursor, len(buf) - cursor)
+                                            buf = left + ins + right
+                                            cursor += len(ins)
+                                        }
+                                        yanking = false
+                                    },
+                                    Term.Key.Char(ch) => {
+                                        if ke.mods.ctrl && (ch == "c" || ch == "y") {
+                                            yanking = false
+                                        } else if !ke.mods.ctrl && !ke.mods.alt {
+                                            let low_ch = Str.lower(ch)
+                                            var picked_idx = -1
+                                            for ji in len(jump_keys) {
+                                                if jump_keys[ji] == low_ch && ji < len(yank_items) {
+                                                    picked_idx = ji
+                                                    break
+                                                }
+                                            }
+                                            if picked_idx >= 0 {
+                                                let ins = entities.shell_quote(yank_items[picked_idx].value)
+                                                let left = Str.substr(buf, 0, cursor)
+                                                let right = Str.substr(buf, cursor, len(buf) - cursor)
+                                                buf = left + ins + right
+                                                cursor += len(ins)
+                                                yanking = false
+                                            }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            } else if acting {
+                                match ke.key {
+                                    Term.Key.Esc => {
+                                        acting = false
+                                    },
+                                    Term.Key.Up => {
+                                        if act_sel > 0 {
+                                            act_sel -= 1
+                                        }
+                                    },
+                                    Term.Key.Down => {
+                                        if act_sel + 1 < len(act_items) {
+                                            act_sel += 1
+                                        }
+                                    },
+                                    Term.Key.Enter => {
+                                        if len(act_items) > 0 && act_sel < len(act_items) {
+                                            buf = act_items[act_sel].cmd
+                                            cursor = len(buf)
+                                        }
+                                        acting = false
+                                    },
+                                    Term.Key.Char(ch) => {
+                                        if ke.mods.ctrl && (ch == "c" || ch == "g") {
+                                            acting = false
+                                        } else if !ke.mods.ctrl && !ke.mods.alt {
+                                            let low_ch = Str.lower(ch)
+                                            var picked_idx = -1
+                                            for ji in len(jump_keys) {
+                                                if jump_keys[ji] == low_ch && ji < len(act_items) {
+                                                    picked_idx = ji
+                                                    break
+                                                }
+                                            }
+                                            if picked_idx >= 0 {
+                                                buf = act_items[picked_idx].cmd
+                                                cursor = len(buf)
+                                                acting = false
+                                            }
+                                        }
+                                    },
+                                    _ => {},
+                                }
                             } else {
                                 match ke.key {
                                     Term.Key.Tab => {
@@ -719,6 +1130,13 @@ pub fn read_line_interactive!(conn: Db.Db, cwd: str, home: str, last_status: i64
                                             searching = true
                                             search_query = ""
                                             search_sel = 0
+                                        } else if ke.mods.ctrl && ch == "y" {
+                                            yanking = true
+                                            yank_filter_idx = 0
+                                            yank_sel = 0
+                                        } else if ke.mods.ctrl && ch == "g" {
+                                            acting = true
+                                            act_sel = 0
                                         } else if ke.mods.ctrl && ch == "o" {
                                             need_inspector = true
                                             loop_active = false

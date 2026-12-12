@@ -1,0 +1,596 @@
+import std.Array
+import std.Conv
+import std.Json
+import std.Str
+import pipe
+
+pub enum LensKind {
+    JsonTree,
+    Table,
+    LogView,
+    PlainText,
+}
+
+pub struct JsonRow {
+    depth: i64,
+    path: str,
+    selector: str,
+    key_label: str,
+    val_preview: str,
+    raw_value: str,
+    is_container: bool,
+}
+
+pub struct TableData {
+    delim: str,
+    headers: [str],
+    rows: [[str]],
+}
+
+pub struct LogRow {
+    severity: str,
+    line: str,
+}
+
+pub fn lens_kind_label(k: LensKind) -> str {
+    return match k {
+        LensKind.JsonTree => "JSON Tree",
+        LensKind.Table => "Table",
+        LensKind.LogView => "Logs",
+        LensKind.PlainText => "Plain Text",
+    }
+}
+
+// ============================================================================
+// 1. JSON Tree Lens
+// ============================================================================
+fn _flatten_json_rec(v: Json.Value, depth: i64, path: str, key_lbl: str, out_in: [JsonRow], max_rows: i64) -> [JsonRow] {
+    if len(out_in) >= max_rows {
+        return out_in
+    }
+    var out = out_in
+    let k = Json.kind(v)
+    let selector = if path == "" {
+        "@last.json"
+    } else {
+        "@last.json" + path
+    }
+    if k == "object" {
+        let keys = Array.sort_str(Json.keys(v))
+        if depth > 0 || key_lbl != "" {
+            out = push(out, JsonRow {
+                depth: depth,
+                path: path,
+                selector: selector,
+                key_label: key_lbl,
+                val_preview: "{ ${len(keys)} keys }",
+                raw_value: Json.stringify(v),
+                is_container: true,
+            })
+        }
+        for key in keys {
+            if len(out) >= max_rows {
+                break
+            }
+            let child = Json.get(v, key)
+            let child_path = path + "." + key
+            let next_depth = if depth == 0 && key_lbl == "" {
+                0
+            } else {
+                depth + 1
+            }
+            out = _flatten_json_rec(child, next_depth, child_path, key, out, max_rows)
+        }
+        return out
+    }
+    if k == "array" {
+        let items = Json.array_items(v)
+        if depth > 0 || key_lbl != "" {
+            out = push(out, JsonRow {
+                depth: depth,
+                path: path,
+                selector: selector,
+                key_label: key_lbl,
+                val_preview: "[ ${len(items)} items ]",
+                raw_value: Json.stringify(v),
+                is_container: true,
+            })
+        }
+        var i = 0
+        while i < len(items) && len(out) < max_rows {
+            let idx_s = Conv.i64_to_str(i)
+            let child_path = path + "." + idx_s
+            let next_depth = if depth == 0 && key_lbl == "" {
+                0
+            } else {
+                depth + 1
+            }
+            out = _flatten_json_rec(items[i], next_depth, child_path, "[${idx_s}]", out, max_rows)
+            i += 1
+        }
+        return out
+    }
+    let raw_val = if k == "string" {
+        Json.as_str(v)
+    } else {
+        Json.stringify(v)
+    }
+    let prev = if k == "string" {
+        "\"" + raw_val + "\""
+    } else {
+        raw_val
+    }
+    out = push(out, JsonRow {
+        depth: depth,
+        path: path,
+        selector: selector,
+        key_label: if key_lbl != "" {
+            key_lbl
+        } else {
+            "(root)"
+        },
+        val_preview: prev,
+        raw_value: raw_val,
+        is_container: false,
+    })
+    return out
+}
+
+pub fn build_json_tree(plain_out: str) -> Result<[JsonRow], str> {
+    let doc = Json.parse(Str.trim(plain_out))?
+    let empty: [JsonRow] = []
+    return Result.Ok(_flatten_json_rec(doc, 0, "", "", empty, 500))
+}
+
+pub fn format_json_row(r: JsonRow) -> str {
+    let indent = Str.repeat("  ", r.depth)
+    return "${indent}${r.key_label}: ${r.val_preview}"
+}
+
+// ============================================================================
+// 2. Table Lens (TSV / CSV / Whitespace-columnar with Sorting & Stats)
+// ============================================================================
+fn _split_csv_line(line: str) -> [str] {
+    let n = len(line)
+    var out: [str] = []
+    var cur: [str] = []
+    var in_q = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(line, i)
+        if b == 34 {
+            if in_q && i + 1 < n && Str.byte_at(line, i + 1) == 34 {
+                cur = push(cur, "\"")
+                i += 2
+                continue
+            }
+            in_q = !in_q
+            i += 1
+            continue
+        }
+        if b == 44 && !in_q {
+            out = push(out, Str.trim(Str.join(cur, "")))
+            cur = []
+            i += 1
+            continue
+        }
+        cur = push(cur, Str.substr(line, i, 1))
+        i += 1
+    }
+    out = push(out, Str.trim(Str.join(cur, "")))
+    return out
+}
+
+fn _split_ws_cols(line: str) -> [str] {
+    var out: [str] = []
+    let n = len(line)
+    var i = 0
+    while i < n {
+        while i < n && (Str.byte_at(line, i) == 32 || Str.byte_at(line, i) == 9) {
+            i += 1
+        }
+        let start = i
+        while i < n && Str.byte_at(line, i) != 32 && Str.byte_at(line, i) != 9 {
+            i += 1
+        }
+        if i > start {
+            out = push(out, Str.substr(line, start, i - start))
+        }
+    }
+    return out
+}
+
+fn _looks_like_header_row(cols: [str]) -> bool {
+    var any_num = false
+    for c in cols {
+        match Conv.parse_f64(c) {
+            Result.Ok(_) => {
+                any_num = true
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return !any_num
+}
+
+pub fn parse_table(plain_out: str) -> Option<TableData> {
+    var ls: [str] = []
+    for l in pipe.to_lines(plain_out) {
+        if Str.trim(l) != "" {
+            ls = push(ls, l)
+        }
+    }
+    if len(ls) < 2 {
+        return Option.None
+    }
+    // 1. Check TSV (tab-separated)
+    var all_tsv = true
+    var min_t = 999
+    var max_t = 0
+    for l in ls {
+        let cs = Str.split(l, "\t")
+        if len(cs) < 2 {
+            all_tsv = false
+            break
+        }
+        if len(cs) < min_t {
+            min_t = len(cs)
+        }
+        if len(cs) > max_t {
+            max_t = len(cs)
+        }
+    }
+    if all_tsv && min_t >= 2 {
+        var rows: [[str]] = []
+        for l in ls {
+            rows = push(rows, Str.split(l, "\t"))
+        }
+        var headers: [str] = []
+        var body = rows
+        if _looks_like_header_row(rows[0]) && len(rows) >= 2 && !_looks_like_header_row(rows[1]) {
+            headers = rows[0]
+            body = Array.drop(rows, 1)
+        } else {
+            for ci in max_t {
+                headers = push(headers, "c${ci}")
+            }
+        }
+        return Option.Some(TableData {
+            delim: "tsv",
+            headers: headers,
+            rows: body,
+        })
+    }
+    // 2. Check CSV (consistent >= 2 comma-separated columns)
+    let first_csv = _split_csv_line(ls[0])
+    if len(first_csv) >= 2 {
+        var csv_ok = true
+        var rows: [[str]] = []
+        for l in ls {
+            let cs = _split_csv_line(l)
+            if len(cs) != len(first_csv) {
+                csv_ok = false
+                break
+            }
+            rows = push(rows, cs)
+        }
+        if csv_ok {
+            var headers: [str] = []
+            var body = rows
+            if _looks_like_header_row(rows[0]) {
+                headers = rows[0]
+                body = Array.drop(rows, 1)
+            } else {
+                for ci in len(first_csv) {
+                    headers = push(headers, "c${ci}")
+                }
+            }
+            return Option.Some(TableData {
+                delim: "csv",
+                headers: headers,
+                rows: body,
+            })
+        }
+    }
+    // 3. Check whitespace-aligned multi-column tables (e.g. `ps aux`, `df -h`)
+    let first_ws = _split_ws_cols(ls[0])
+    if len(first_ws) >= 3 && len(ls) >= 3 {
+        var consistent = 0
+        var rows: [[str]] = []
+        for l in ls {
+            let cs = _split_ws_cols(l)
+            if len(cs) >= 3 && len(cs) <= len(first_ws) + 2 {
+                consistent += 1
+            }
+            rows = push(rows, cs)
+        }
+        if consistent * 10 >= len(ls) * 8 {
+            var headers: [str] = []
+            var body = rows
+            if _looks_like_header_row(rows[0]) {
+                headers = rows[0]
+                body = Array.drop(rows, 1)
+            } else {
+                for ci in len(first_ws) {
+                    headers = push(headers, "c${ci}")
+                }
+            }
+            return Option.Some(TableData {
+                delim: "ws",
+                headers: headers,
+                rows: body,
+            })
+        }
+    }
+    return Option.None
+}
+
+fn _cell_at(row: [str], col: i64) -> str {
+    if col >= 0 && col < len(row) {
+        return row[col]
+    }
+    return ""
+}
+
+fn _compare_cells(a: str, b: str) -> i64 {
+    match Conv.parse_f64(a) {
+        Result.Ok(fa) => match Conv.parse_f64(b) {
+            Result.Ok(fb) => {
+                if fa < fb {
+                    return -1
+                }
+                if fa > fb {
+                    return 1
+                }
+                return 0
+            },
+            Result.Err(_) => {},
+        },
+        Result.Err(_) => {},
+    }
+    return Str.compare(a, b)
+}
+
+// Sort table rows by column index (numeric-aware when both cells parse as numbers).
+pub fn sort_table_by_col(tbl: TableData, col: i64, desc: bool) -> TableData {
+    var rs = tbl.rows
+    let n = len(rs)
+    // Insertion sort (stable, clean, fast for terminal table sizes)
+    var i = 1
+    while i < n {
+        let cur = rs[i]
+        let cur_v = _cell_at(cur, col)
+        var j = i - 1
+        while j >= 0 {
+            let cmp = _compare_cells(_cell_at(rs[j], col), cur_v)
+            let swap = if desc {
+                cmp < 0
+            } else {
+                cmp > 0
+            }
+            if !swap {
+                break
+            }
+            rs = Array.set(rs, j + 1, rs[j])
+            j -= 1
+        }
+        rs = Array.set(rs, j + 1, cur)
+        i += 1
+    }
+    return TableData {
+        ..tbl,
+        rows: rs,
+    }
+}
+
+// Compute numeric summary stats (count, sum, min, max, avg) over a table column.
+pub fn table_col_stats(tbl: TableData, col: i64) -> str {
+    var cnt = 0
+    var cnt_f = 0.0
+    var sum = 0.0
+    var mn = 0.0
+    var mx = 0.0
+    for r in tbl.rows {
+        let c = Str.trim(_cell_at(r, col))
+        match Conv.parse_f64(c) {
+            Result.Ok(v) => {
+                if cnt == 0 || v < mn {
+                    mn = v
+                }
+                if cnt == 0 || v > mx {
+                    mx = v
+                }
+                sum += v
+                cnt += 1
+                cnt_f += 1.0
+            },
+            Result.Err(_) => {},
+        }
+    }
+    let hname = if col >= 0 && col < len(tbl.headers) {
+        tbl.headers[col]
+    } else {
+        "c${col}"
+    }
+    if cnt == 0 {
+        return "${hname}: no numeric values"
+    }
+    let avg = sum / cnt_f
+    return "${hname}: n=${cnt} sum=${sum} min=${mn} max=${mx} avg=${avg}"
+}
+
+fn _pad_right(s: str, width: i64) -> str {
+    if len(s) == width {
+        return s
+    }
+    if len(s) > width {
+        return if width > 1 {
+            Str.substr(s, 0, width - 1) + "…"
+        } else {
+            Str.substr(s, 0, width)
+        }
+    }
+    return s + Str.repeat(" ", width - len(s))
+}
+
+// Render aligned table header + formatted rows for terminal display.
+pub fn format_table_lines(tbl: TableData, sort_col: i64, desc: bool) -> (str, [str]) {
+    let ncols = len(tbl.headers)
+    var widths: [i64] = []
+    for c in ncols {
+        var w = len(tbl.headers[c]) + 2
+        if w > 28 {
+            w = 28
+        }
+        widths = push(widths, w)
+    }
+    let scan_n = if len(tbl.rows) > 100 {
+        100
+    } else {
+        len(tbl.rows)
+    }
+    for ri in scan_n {
+        let r = tbl.rows[ri]
+        for ci in ncols {
+            let cl = len(_cell_at(r, ci))
+            if cl > widths[ci] {
+                let capped = if cl > 28 {
+                    28
+                } else {
+                    cl
+                }
+                widths = Array.set(widths, ci, capped)
+            }
+        }
+    }
+    var hparts: [str] = []
+    for ci in ncols {
+        let arrow = if ci == sort_col {
+            if desc {
+                "↓"
+            } else {
+                "↑"
+            }
+        } else {
+            ""
+        }
+        let lbl = if ci < 9 {
+            "[${ci + 1}]${tbl.headers[ci]}${arrow}"
+        } else {
+            "${tbl.headers[ci]}${arrow}"
+        }
+        let w = if len(lbl) > widths[ci] {
+            len(lbl)
+        } else {
+            widths[ci]
+        }
+        widths = Array.set(widths, ci, w)
+        hparts = push(hparts, _pad_right(lbl, w))
+    }
+    let hdr_line = Str.join(hparts, "  ")
+    var out_rows: [str] = []
+    for r in tbl.rows {
+        var rparts: [str] = []
+        for ci in ncols {
+            rparts = push(rparts, _pad_right(_cell_at(r, ci), widths[ci]))
+        }
+        out_rows = push(out_rows, Str.join(rparts, "  "))
+    }
+    return (hdr_line, out_rows)
+}
+
+// ============================================================================
+// 3. Structured Log Lens
+// ============================================================================
+pub fn classify_log_severity(line: str) -> str {
+    let up = Str.upper(line)
+    if Str.contains(up, "ERROR") || Str.contains(up, "FATAL") || Str.contains(up, "PANIC") || Str.contains(up, "[FAIL]") || Str.starts_with(up, "FAIL ") || Str.contains(up, " LEVEL=ERROR") {
+        return "ERROR"
+    }
+    if Str.contains(up, "WARN") || Str.contains(up, "WARNING") {
+        return "WARN"
+    }
+    if Str.contains(up, "INFO") || Str.contains(up, "[PASS]") {
+        return "INFO"
+    }
+    if Str.contains(up, "DEBUG") || Str.contains(up, "TRACE") {
+        return "DEBUG"
+    }
+    return "OTHER"
+}
+
+pub fn parse_logs(plain_out: str) -> [LogRow] {
+    var out: [LogRow] = []
+    for l in pipe.to_lines(plain_out) {
+        out = push(out, LogRow {
+            severity: classify_log_severity(l),
+            line: l,
+        })
+    }
+    return out
+}
+
+pub fn filter_logs(rows: [LogRow], min_level: str) -> [LogRow] {
+    if min_level == "" || min_level == "ALL" {
+        return rows
+    }
+    var out: [LogRow] = []
+    for r in rows {
+        if min_level == "ERROR" && r.severity == "ERROR" {
+            out = push(out, r)
+        } else if min_level == "WARN" && (r.severity == "ERROR" || r.severity == "WARN") {
+            out = push(out, r)
+        }
+    }
+    return out
+}
+
+// Auto-detect the best interactive lens for any captured plain_out.
+pub fn detect_lens(plain_out: str) -> LensKind {
+    let trimmed = Str.trim(plain_out)
+    if trimmed == "" {
+        return LensKind.PlainText
+    }
+    if Str.starts_with(trimmed, "{") || Str.starts_with(trimmed, "[") {
+        match Json.parse(trimmed) {
+            Result.Ok(_) => return LensKind.JsonTree,
+            Result.Err(_) => {},
+        }
+    }
+    let logs = parse_logs(plain_out)
+    var tagged = 0
+    for r in logs {
+        if r.severity == "ERROR" || r.severity == "WARN" || r.severity == "INFO" || r.severity == "DEBUG" {
+            tagged += 1
+        }
+    }
+    if len(logs) >= 2 && tagged * 10 >= len(logs) * 4 {
+        return LensKind.LogView
+    }
+    match parse_table(plain_out) {
+        Option.Some(_) => return LensKind.Table,
+        Option.None => {},
+    }
+    return LensKind.PlainText
+}
+
+expect detect_lens("{\"items\":[{\"name\":\"a\"}]}") == LensKind.JsonTree
+expect detect_lens("name,score\nalice,10\nbob,20\n") == LensKind.Table
+expect detect_lens("INFO booting\nWARN slow query\nERROR connection refused\n") == LensKind.LogView
+
+expect {
+    match build_json_tree("{\"a\":{\"b\":42}}") {
+        Result.Ok(rs) => len(rs) == 2 && rs[1].selector == "@last.json.a.b" && rs[1].raw_value == "42",
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    match parse_table("name,val\nbob,5\nalice,30\n") {
+        Option.Some(t) => {
+            let s = sort_table_by_col(t, 1, true)
+            s.rows[0][0] == "alice" && Str.contains(table_col_stats(s, 1), "sum=35")
+        },
+        Option.None => false,
+    }
+}
