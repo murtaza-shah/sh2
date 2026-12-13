@@ -5,10 +5,13 @@ import std.Str
 import std.Test
 import actions
 import ansi
+import closure_core
 import cockpit_core
 import complete
 import config
+import drv_core
 import entities
+import gen_core
 import help
 import jobs_core
 import lenses
@@ -372,6 +375,23 @@ pub fn fuzz_locks_core(raw: str) -> bool {
     return true
 }
 
+pub fn fuzz_closure_core(raw: str) -> bool {
+    let _ = closure_core.glob_match(raw, "src/core/main.taza")
+    let _ = closure_core.parse_with_args(raw)
+    let _ = closure_core.parse_lane_new_with_profile(raw)
+    let _ = closure_core.parse_env_output(raw)
+    let _ = closure_core.is_safe_bin_name(raw)
+    let cfg = config.parse_config("/repo", raw)
+    for nm in Map.keys(cfg.profiles) {
+        let _ = closure_core.resolve_profile(cfg.profiles, nm)
+    }
+    let _ = drv_core.try_parse_cache_inputs(raw)
+    let _ = drv_core.split_csv_patterns(raw)
+    let _ = drv_core.match_input_files(["src/main.taza", "README.md"], [raw])
+    let _ = gen_core.parse_gen_tokens(pipe.tokenize(raw))
+    return true
+}
+
 // Smoke test so `taza test` also validates all fuzz targets compile & pass on baseline seeds
 fn test_fuzz_targets_smoke!() -> void {
     let seeds = ["", "[flows.env]\nargs = [\"a\"]\n[[flows.env.step]]\nname = \"s1\"\ncmd = \"echo hi\"\n", "\x1b[31mred\x1b[0m\r\nhello", "split \nfoo,bar", "head -9223372036854775807\na\nb\n", "tail -9223372036854775807\na\nb\n", "par [a, b] { echo {} }", "GET / HTTP/1.1\r\nHost: localhost.evil.com\r\n\r\n", "WITH x AS (SELECT 1) DELETE\tFROM CommandRun", "999999999999999999d"]
@@ -385,6 +405,7 @@ fn test_fuzz_targets_smoke!() -> void {
         Test.assert_true!(fuzz_cockpit_core(s), "fuzz_cockpit_core smoke")
         Test.assert_true!(fuzz_actions_lenses_jobs(s), "fuzz_actions_lenses_jobs smoke")
         Test.assert_true!(fuzz_locks_core(s), "fuzz_locks_core smoke")
+        Test.assert_true!(fuzz_closure_core(s), "fuzz_closure_core smoke")
     }
     let v = fuzz_editor_mbt(Prop.tape_from_bytes("abcdefghijklmno1234567890"))
     Test.assert_true!(v == Prop.Verdict.Pass, "fuzz_editor_mbt smoke")

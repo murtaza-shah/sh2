@@ -1,0 +1,194 @@
+import std.Array
+import std.Conv
+import std.Map
+import std.Set
+import std.Str
+import sandbox_core
+
+pub struct GenSnap {
+    gen_num: i64,
+    manifest: Map<str, sandbox_core.FileEntry>,
+}
+
+pub struct GcPlan {
+    keep_nums: [i64],
+    delete_nums: [i64],
+    live_hashes: Set<str>,
+    orphan_blobs: [str],
+}
+
+pub enum GenCmd {
+    List,
+    Save(str),
+    Switch((i64, bool)),
+    Diff((i64, i64)),
+    Gc(i64),
+    Help,
+}
+
+// Pure mark-and-sweep garbage collection planner.
+// - Retains the newest `keep_n` generations PLUS `current_gen_num` (never drops the active generation!).
+// - Computes `live_hashes` as the union of all hashes in retained generations + `extra_live_hashes`
+//   (pinned by active FileLocks, DrvCache outputs, other projects' generations, live sandboxes, or undo entries).
+// - Marks only strictly unreferenced files in `blob_files` as `orphan_blobs`.
+pub fn plan_gc(
+    snaps: [GenSnap],
+    current_gen_num: i64,
+    extra_live_hashes: Set<str>,
+    blob_files: [str],
+    keep_n_in: i64,
+) -> GcPlan {
+    let keep_n = if keep_n_in < 1 { 1 } else { keep_n_in }
+    let sorted = Array.sort_by(snaps, |a, b| {
+        if a.gen_num > b.gen_num {
+            -1
+        } else if a.gen_num < b.gen_num {
+            1
+        } else {
+            0
+        }
+    })
+
+    var keep_nums: [i64] = []
+    var delete_nums: [i64] = []
+    var live_hashes = extra_live_hashes
+
+    var kept_regular = 0
+    for s in sorted {
+        let is_cur = s.gen_num == current_gen_num
+        if is_cur || kept_regular < keep_n {
+            keep_nums = push(keep_nums, s.gen_num)
+            if !is_cur {
+                kept_regular += 1
+            }
+            for kv in Map.entries(s.manifest) {
+                if kv.1.hash != "" {
+                    live_hashes = Set.add(live_hashes, kv.1.hash)
+                }
+            }
+        } else {
+            delete_nums = push(delete_nums, s.gen_num)
+        }
+    }
+
+    var orphans: [str] = []
+    for bf in blob_files {
+        if bf != "" && !Set.has(live_hashes, bf) {
+            orphans = push(orphans, bf)
+        }
+    }
+    return GcPlan {
+        keep_nums: Array.sort_i64(keep_nums),
+        delete_nums: Array.sort_i64(delete_nums),
+        live_hashes: live_hashes,
+        orphan_blobs: Array.sort_str(orphans),
+    }
+}
+
+pub fn manifests_equal(a: Map<str, sandbox_core.FileEntry>, b: Map<str, sandbox_core.FileEntry>) -> bool {
+    let d = sandbox_core.diff_manifests(a, b)
+    return len(d.changes) == 0
+}
+
+fn _parse_gen_num(raw: str) -> Result<i64, str> {
+    var s = Str.trim(raw)
+    if Str.starts_with(s, "#") && len(s) > 1 {
+        s = Str.substr(s, 1, len(s) - 1)
+    }
+    let n = Conv.parse_i64(s)?
+    if n <= 0 {
+        return Result.Err("generation number must be positive: '${raw}'")
+    }
+    return Result.Ok(n)
+}
+
+// Parse `:gen <subcmd ...>` tokens (tokens starting AFTER `:gen`).
+pub fn parse_gen_tokens(toks: [str]) -> Result<GenCmd, str> {
+    if len(toks) == 0 {
+        return Result.Ok(GenCmd.List)
+    }
+    let sub = Str.lower(toks[0])
+    if sub == "help" || sub == "-h" || sub == "--help" {
+        return Result.Ok(GenCmd.Help)
+    }
+    if sub == "list" || sub == "ls" {
+        return Result.Ok(GenCmd.List)
+    }
+    if sub == "save" || sub == "new" || sub == "snap" {
+        let lbl = if len(toks) >= 2 { Str.trim(Str.join(Array.drop(toks, 1), " ")) } else { "" }
+        return Result.Ok(GenCmd.Save(lbl))
+    }
+    if sub == "switch" || sub == "goto" || sub == "checkout" {
+        if len(toks) < 2 {
+            return Result.Err("usage: :gen switch <N> [--force]")
+        }
+        var target = 0
+        var force = false
+        var i = 1
+        while i < len(toks) {
+            if toks[i] == "--force" || toks[i] == "-f" {
+                force = true
+            } else if target == 0 {
+                target = _parse_gen_num(toks[i])?
+            } else {
+                return Result.Err("unexpected argument '${toks[i]}' (usage: :gen switch <N> [--force])")
+            }
+            i += 1
+        }
+        if target <= 0 {
+            return Result.Err("usage: :gen switch <N> [--force]")
+        }
+        return Result.Ok(GenCmd.Switch((target, force)))
+    }
+    if sub == "diff" {
+        if len(toks) < 2 {
+            return Result.Err("usage: :gen diff <A> [B]")
+        }
+        let a = _parse_gen_num(toks[1])?
+        let b = if len(toks) >= 3 { _parse_gen_num(toks[2])? } else { 0 }
+        return Result.Ok(GenCmd.Diff((a, b)))
+    }
+    if sub == "gc" || sub == "prune" {
+        var keep = 15
+        var i = 1
+        while i < len(toks) {
+            let t = toks[i]
+            if t == "--keep" || t == "-k" {
+                if i + 1 >= len(toks) {
+                    return Result.Err("--keep requires a positive integer")
+                }
+                i += 1
+                keep = Conv.parse_i64(toks[i])?
+            } else if Str.starts_with(t, "--keep=") {
+                keep = Conv.parse_i64(Str.substr(t, 7, len(t) - 7))?
+            } else {
+                return Result.Err("unknown gc flag '${t}' (usage: :gen gc [--keep 15])")
+            }
+            i += 1
+        }
+        if keep < 1 {
+            return Result.Err("--keep must be >= 1")
+        }
+        return Result.Ok(GenCmd.Gc(keep))
+    }
+    return Result.Err("unknown gen subcommand '${toks[0]}' (expected: list, save, switch, diff, gc)")
+}
+
+expect {
+    let e1 = sandbox_core.FileEntry { rel_path: "a.txt", size: 1, hash: "h1" }
+    let e2 = sandbox_core.FileEntry { rel_path: "a.txt", size: 1, hash: "h2" }
+    let e3 = sandbox_core.FileEntry { rel_path: "a.txt", size: 1, hash: "h3" }
+    let snaps = [
+        GenSnap { gen_num: 1, manifest: Map.set(Map.new(), "a.txt", e1) },
+        GenSnap { gen_num: 2, manifest: Map.set(Map.new(), "a.txt", e2) },
+        GenSnap { gen_num: 3, manifest: Map.set(Map.new(), "a.txt", e3) },
+    ]
+    let pinned = Set.add(Set.new(), "h_lock")
+    let plan = plan_gc(snaps, 1, pinned, ["h1", "h2", "h3", "h_lock", "h_orphan"], 1)
+    // Keeps #1 (current!) and #3 (newest 1 regular); deletes #2; h_orphan & h2 are orphans; h1, h3, h_lock survive!
+    plan.keep_nums == [1, 3] && plan.delete_nums == [2] && plan.orphan_blobs == ["h2", "h_orphan"]
+}
+
+expect parse_gen_tokens(["switch", "#4", "--force"]) == Result.Ok(GenCmd.Switch((4, true)))
+expect parse_gen_tokens(["diff", "2", "3"]) == Result.Ok(GenCmd.Diff((2, 3)))
+expect parse_gen_tokens(["gc", "--keep", "10"]) == Result.Ok(GenCmd.Gc(10))

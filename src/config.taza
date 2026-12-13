@@ -43,13 +43,41 @@ pub struct SandboxConfig {
     auto_undo: bool,
 }
 
+pub struct ProfileDef {
+    name: str,
+    extends: str,
+    pure_env: bool,
+    allow_env: [str],
+    deny_env: [str],
+    set_env: Map<str, str>,
+    allow_bins: [str],
+    deny_bins: [str],
+    isolate_home: bool,
+    home_links: [str],
+    allow_write: [str],
+    read_only: [str],
+    require: [str],
+    max_duration: str,
+}
+
+pub struct TaskDef {
+    name: str,
+    cmd: str,
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile: str,
+}
+
 pub struct ProjectConfig {
     root: str,
     env: Map<str, str>,
     tasks: Map<str, str>,
+    task_defs: Map<str, TaskDef>,
     guards: [Guard],
     flows: [FlowDef],
     sandbox: SandboxConfig,
+    profiles: Map<str, ProfileDef>,
 }
 
 pub enum GuardDecision {
@@ -70,18 +98,55 @@ pub fn default_sandbox_config() -> SandboxConfig {
     }
 }
 
+pub fn empty_profile(name: str) -> ProfileDef {
+    let empty_s: [str] = []
+    let empty_m: Map<str, str> = Map.new()
+    return ProfileDef {
+        name: name,
+        extends: "",
+        pure_env: false,
+        allow_env: empty_s,
+        deny_env: empty_s,
+        set_env: empty_m,
+        allow_bins: empty_s,
+        deny_bins: empty_s,
+        isolate_home: false,
+        home_links: empty_s,
+        allow_write: empty_s,
+        read_only: empty_s,
+        require: empty_s,
+        max_duration: "",
+    }
+}
+
+pub fn empty_task_def(name: str) -> TaskDef {
+    let empty_s: [str] = []
+    return TaskDef {
+        name: name,
+        cmd: "",
+        inputs: empty_s,
+        outputs: empty_s,
+        env_keys: empty_s,
+        profile: "",
+    }
+}
+
 pub fn empty_config() -> ProjectConfig {
     let empty_env: Map<str, str> = Map.new()
     let empty_tasks: Map<str, str> = Map.new()
+    let empty_tdefs: Map<str, TaskDef> = Map.new()
     let empty_guards: [Guard] = []
     let empty_flows: [FlowDef] = []
+    let empty_profiles: Map<str, ProfileDef> = Map.new()
     return ProjectConfig {
         root: "",
         env: empty_env,
         tasks: empty_tasks,
+        task_defs: empty_tdefs,
         guards: empty_guards,
         flows: empty_flows,
         sandbox: default_sandbox_config(),
+        profiles: empty_profiles,
     }
 }
 
@@ -227,6 +292,61 @@ fn _parse_toml_str_array(raw: str) -> [str] {
     return out
 }
 
+fn _parse_inline_str_table(raw: str) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    let s = Str.trim(raw)
+    if !Str.starts_with(s, "{") || !Str.ends_with(s, "}") {
+        return out
+    }
+    let inner = Str.trim(Str.substr(s, 1, len(s) - 2))
+    if inner == "" {
+        return out
+    }
+    // Split on commas outside quotes
+    var entries: [str] = []
+    var start = 0
+    var in_dq = false
+    var in_sq = false
+    var esc = false
+    var i = 0
+    let n = len(inner)
+    while i < n {
+        let b = Str.byte_at(inner, i)
+        if esc {
+            esc = false
+        } else if b == 92 && in_dq {
+            esc = true
+        } else if b == 34 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 44 && !in_dq && !in_sq {
+            entries = push(entries, Str.substr(inner, start, i - start))
+            start = i + 1
+        }
+        i += 1
+    }
+    entries = push(entries, Str.substr(inner, start, n - start))
+    for ent in entries {
+        let eq = Str.find(ent, "=")
+        if eq > 0 {
+            let k = Str.trim(Str.substr(ent, 0, eq))
+            let v = _unquote(Str.substr(ent, eq + 1, len(ent) - eq - 1))
+            if k != "" {
+                out = Map.set(out, k, v)
+            }
+        }
+    }
+    return out
+}
+
+fn _ensure_profile(profiles_in: Map<str, ProfileDef>, pname: str) -> Map<str, ProfileDef> {
+    match Map.get(profiles_in, pname) {
+        Option.Some(_) => return profiles_in,
+        Option.None => return Map.set(profiles_in, pname, empty_profile(pname)),
+    }
+}
+
 fn _ensure_flow(flows_in: [FlowDef], index_in: Map<str, i64>, fname: str) -> ([FlowDef], Map<str, i64>, i64) {
     match Map.get(index_in, fname) {
         Option.Some(idx) => return (flows_in, index_in, idx),
@@ -243,12 +363,16 @@ fn _ensure_flow(flows_in: [FlowDef], index_in: Map<str, i64>, fname: str) -> ([F
 pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var env: Map<str, str> = Map.new()
     var tasks: Map<str, str> = Map.new()
+    var task_defs: Map<str, TaskDef> = Map.new()
     var guards: [Guard] = []
     var flows: [FlowDef] = []
     var flow_idx_map: Map<str, i64> = Map.new()
+    var profiles: Map<str, ProfileDef> = Map.new()
     var sb_cfg = default_sandbox_config()
     var section = ""
     var active_flow_idx = -1
+    var active_profile = ""
+    var active_task = ""
     var has_guard = false
     var cur_guard = _empty_guard()
     var has_step = false
@@ -299,7 +423,24 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
             if line == "[tasks]" {
                 section = "tasks"
                 active_flow_idx = -1
+                active_task = ""
                 continue
+            }
+            // [tasks.<name>] derivation task definition
+            if Str.starts_with(line, "[tasks.") && !Str.starts_with(line, "[[") && len(line) > 8 {
+                let tname = Str.trim(Str.substr(line, 7, len(line) - 8))
+                if tname != "" && !Str.contains(tname, ".") {
+                    match Map.get(task_defs, tname) {
+                        Option.Some(_) => {},
+                        Option.None => {
+                            task_defs = Map.set(task_defs, tname, empty_task_def(tname))
+                        },
+                    }
+                    active_task = tname
+                    active_flow_idx = -1
+                    section = "task.def"
+                    continue
+                }
             }
             if line == "[sandbox]" {
                 section = "sandbox"
@@ -348,6 +489,28 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                     flow_idx_map = ni
                     active_flow_idx = idx
                     section = "flow.env"
+                    continue
+                }
+            }
+            // [profiles.<name>.env]
+            if Str.starts_with(line, "[profiles.") && Str.ends_with(line, ".env]") && len(line) > 15 {
+                let pname = Str.trim(Str.substr(line, 10, len(line) - 15))
+                if pname != "" {
+                    profiles = _ensure_profile(profiles, pname)
+                    active_profile = pname
+                    active_flow_idx = -1
+                    section = "profile.env"
+                    continue
+                }
+            }
+            // [profiles.<name>]
+            if Str.starts_with(line, "[profiles.") && !Str.starts_with(line, "[[") && len(line) > 11 {
+                let pname = Str.trim(Str.substr(line, 10, len(line) - 11))
+                if pname != "" && !Str.contains(pname, ".") {
+                    profiles = _ensure_profile(profiles, pname)
+                    active_profile = pname
+                    active_flow_idx = -1
+                    section = "profile"
                     continue
                 }
             }
@@ -524,6 +687,66 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                     on_reject: val,
                 }
             }
+        } else if section == "profile" && active_profile != "" {
+            let p = Map.get_or(profiles, active_profile, empty_profile(active_profile))
+            let low_v = Str.lower(val)
+            let updated = if key == "extends" {
+                ProfileDef { ..p, extends: val }
+            } else if key == "pure_env" {
+                ProfileDef { ..p, pure_env: low_v == "true" || low_v == "1" }
+            } else if key == "allow_env" {
+                ProfileDef { ..p, allow_env: _parse_toml_str_array(raw_val) }
+            } else if key == "deny_env" {
+                ProfileDef { ..p, deny_env: _parse_toml_str_array(raw_val) }
+            } else if key == "set_env" {
+                var merged = p.set_env
+                for kv in Map.entries(_parse_inline_str_table(raw_val)) {
+                    merged = Map.set(merged, kv.0, kv.1)
+                }
+                ProfileDef { ..p, set_env: merged }
+            } else if key == "allow_bins" {
+                ProfileDef { ..p, allow_bins: _parse_toml_str_array(raw_val) }
+            } else if key == "deny_bins" {
+                ProfileDef { ..p, deny_bins: _parse_toml_str_array(raw_val) }
+            } else if key == "isolate_home" {
+                ProfileDef { ..p, isolate_home: low_v == "true" || low_v == "1" }
+            } else if key == "home_links" {
+                ProfileDef { ..p, home_links: _parse_toml_str_array(raw_val) }
+            } else if key == "allow_write" {
+                ProfileDef { ..p, allow_write: _parse_toml_str_array(raw_val) }
+            } else if key == "read_only" {
+                ProfileDef { ..p, read_only: _parse_toml_str_array(raw_val) }
+            } else if key == "require" {
+                ProfileDef { ..p, require: _parse_toml_str_array(raw_val) }
+            } else if key == "max_duration" {
+                ProfileDef { ..p, max_duration: val }
+            } else {
+                p
+            }
+            profiles = Map.set(profiles, active_profile, updated)
+        } else if section == "profile.env" && active_profile != "" {
+            let p = Map.get_or(profiles, active_profile, empty_profile(active_profile))
+            profiles = Map.set(profiles, active_profile, ProfileDef {
+                ..p,
+                set_env: Map.set(p.set_env, key, val),
+            })
+        } else if section == "task.def" && active_task != "" {
+            let td = Map.get_or(task_defs, active_task, empty_task_def(active_task))
+            let upd = if key == "cmd" {
+                tasks = Map.set(tasks, active_task, val)
+                TaskDef { ..td, cmd: val }
+            } else if key == "inputs" {
+                TaskDef { ..td, inputs: _parse_toml_str_array(raw_val) }
+            } else if key == "outputs" {
+                TaskDef { ..td, outputs: _parse_toml_str_array(raw_val) }
+            } else if key == "env" {
+                TaskDef { ..td, env_keys: _parse_toml_str_array(raw_val) }
+            } else if key == "profile" {
+                TaskDef { ..td, profile: val }
+            } else {
+                td
+            }
+            task_defs = Map.set(task_defs, active_task, upd)
         }
     }
     if has_guard {
@@ -540,9 +763,11 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
         root: root,
         env: env,
         tasks: tasks,
+        task_defs: task_defs,
         guards: guards,
         flows: flows,
         sandbox: sb_cfg,
+        profiles: profiles,
     }
 }
 

@@ -1,0 +1,304 @@
+import std.Db
+import std.Fs
+import std.Map
+import std.Prop
+import std.Set
+import std.Str
+import std.Test
+import cockpit
+import config
+import db
+import gen
+import gen_core
+import locks
+import sandbox
+import sandbox_core
+
+// ==================== 1. PURE MARK-AND-SWEEP GC PROPERTIES ====================
+
+fn test_prop_gen_gc_safety_invariants!() -> void {
+    let g = Prop.zip3(
+        Prop.int_range(1, 6),
+        Prop.int_range(1, 6),
+        Prop.int_range(1, 4),
+    )
+    Prop.for_all!("plan_gc always preserves current_gen_num, external pins, and retained generation blobs", g, |t| {
+        let total = t.0
+        let cur = if t.1 > total { total } else { t.1 }
+        let keep_n = t.2
+
+        var snaps: [gen_core.GenSnap] = []
+        var all_blobs: [str] = ["h_pin", "h_orphan"]
+        var i = 1
+        while i <= total {
+            let h = "h_gen_${i}"
+            all_blobs = push(all_blobs, h)
+            let fe = sandbox_core.FileEntry { rel_path: "f.txt", size: i, hash: h }
+            snaps = push(snaps, gen_core.GenSnap {
+                gen_num: i,
+                manifest: Map.set(Map.new(), "f.txt", fe),
+            })
+            i += 1
+        }
+        let pins = Set.add(Set.new(), "h_pin")
+        let plan = gen_core.plan_gc(snaps, cur, pins, all_blobs, keep_n)
+
+        // 1. Current generation must ALWAYS be in keep_nums and NEVER in delete_nums
+        var saw_cur = false
+        for k in plan.keep_nums {
+            if k == cur { saw_cur = true }
+        }
+        for d in plan.delete_nums {
+            if d == cur { return false }
+        }
+        if !saw_cur {
+            return false
+        }
+
+        // 2. Partition completeness: keep_nums + delete_nums == total
+        if len(plan.keep_nums) + len(plan.delete_nums) != total {
+            return false
+        }
+
+        // 3. Pinned external blob & retained gen blobs NEVER appear in orphan_blobs; h_orphan ALWAYS does
+        var saw_orphan = false
+        for ob in plan.orphan_blobs {
+            if ob == "h_pin" || ob == "h_gen_${cur}" {
+                return false
+            }
+            if ob == "h_orphan" {
+                saw_orphan = true
+            }
+        }
+        saw_orphan
+    })
+}
+
+// ==================== 2. STATEFUL TIME-TRAVEL GENERATIONS MBT ====================
+
+pub enum GenStep {
+    Edit((str, str)),
+    Mint(str),
+    Switch(i64),
+    Gc(i64),
+}
+
+fn test_mbt_immutable_generations_time_travel!() -> void {
+    let g_steps = Prop.array_of(
+        Prop.one_of([
+            Prop.map(Prop.zip2(Prop.one_of_vals(["a.txt", "b.txt"]), Prop.one_of_vals(["v1\n", "v2\n", "v3\n"])), |p| GenStep.Edit(p)),
+            Prop.map(Prop.one_of_vals(["save-a", "save-b"]), |l| GenStep.Mint(l)),
+            Prop.map(Prop.int_range(1, 5), |n| GenStep.Switch(n)),
+            Prop.map(Prop.int_range(2, 4), |k| GenStep.Gc(k)),
+        ]),
+        3,
+        14,
+    )
+    let tmp = match Fs.temp_dir!("sh2-gen-mbt-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let cfg = Prop.Config {
+        cases: 15,
+        seed: 4242,
+        max_shrinks: 20,
+        max_discards: 60,
+        max_steps: 14,
+    }
+    var run_id = 0
+    Prop.for_all_with!("immutable generations MBT: switching restores byte-exact state and auto-saves dirty work", cfg, g_steps, |steps| {
+        run_id += 1
+        let repo = "${tmp}/r${run_id}"
+        let data_dir = "${tmp}/d${run_id}"
+        let _ = Fs.mkdir_all!(repo)
+        let _ = Fs.mkdir_all!(data_dir)
+        let _ = Fs.write_file!("${repo}/a.txt", "init-a\n")
+
+        let conn = match db.open_db!(":memory:") {
+            Result.Ok(c) => c,
+            Result.Err(e) => return Prop.Verdict.Fail("db: ${e}"),
+        }
+        let _ = gen.ensure_tables!(conn)
+        let _ = locks.ensure_tables!(conn)
+        let sb_cfg = config.default_sandbox_config()
+
+        // Reference model: gen_num -> Map<filename, content>
+        var model_gens: Map<i64, Map<str, str>> = Map.new()
+        var live_files: Map<str, str> = Map.set(Map.new(), "a.txt", "init-a\n")
+
+        // Mint gen #1 baseline
+        match gen.mint_generation!(conn, data_dir, repo, "init", "human", "manual", sb_cfg) {
+            Result.Ok(g1) => {
+                model_gens = Map.set(model_gens, g1.gen_num, live_files)
+            },
+            Result.Err(e) => return Prop.Verdict.Fail("init mint: ${e}"),
+        }
+
+        for step in steps {
+            match step {
+                GenStep.Edit(p) => {
+                    let _ = Fs.write_file!("${repo}/${p.0}", p.1)
+                    live_files = Map.set(live_files, p.0, p.1)
+                },
+                GenStep.Mint(lbl) => {
+                    match gen.mint_generation!(conn, data_dir, repo, lbl, "human", "manual", sb_cfg) {
+                        Result.Ok(g) => {
+                            model_gens = Map.set(model_gens, g.gen_num, live_files)
+                        },
+                        Result.Err(e) => return Prop.Verdict.Fail("mint: ${e}"),
+                    }
+                },
+                GenStep.Switch(raw_idx) => {
+                    let existing = gen.list_generations!(conn, repo, 50)
+                    if len(existing) == 0 {
+                        continue
+                    }
+                    let chosen = existing[raw_idx % len(existing)].gen_num
+                    let pre_live = live_files
+                    match gen.switch_generation!(conn, data_dir, repo, chosen, false, sb_cfg) {
+                        Result.Ok(out) => {
+                            if out.auto_saved_gen > 0 {
+                                model_gens = Map.set(model_gens, out.auto_saved_gen, pre_live)
+                            }
+                            let want_map = Map.get_or(model_gens, chosen, Map.new())
+                            live_files = want_map
+                            // Verify on-disk contents match reference generation byte-for-byte!
+                            for fname in ["a.txt", "b.txt"] {
+                                match Map.get(want_map, fname) {
+                                    Option.Some(want_txt) => {
+                                        match Fs.read_file!("${repo}/${fname}") {
+                                            Result.Ok(actual) => if actual != want_txt {
+                                                return Prop.Verdict.Fail("gen #${chosen} ${fname} mismatch: got '${actual}', want '${want_txt}'")
+                                            },
+                                            Result.Err(e) => return Prop.Verdict.Fail("gen #${chosen} missing ${fname}: ${e}"),
+                                        }
+                                    },
+                                    Option.None => {
+                                        if Fs.exists!("${repo}/${fname}") {
+                                            return Prop.Verdict.Fail("gen #${chosen} should not have ${fname}")
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                        Result.Err(e) => return Prop.Verdict.Fail("switch #${chosen}: ${e}"),
+                    }
+                },
+                GenStep.Gc(keep_n) => {
+                    match gen.gc_generations!(conn, data_dir, repo, keep_n) {
+                        Result.Ok(_) => {},
+                        Result.Err(e) => return Prop.Verdict.Fail("gc: ${e}"),
+                    }
+                },
+            }
+        }
+        Prop.Verdict.Pass
+    })
+}
+
+// ==================== 3. E2E: A/B AGENT LANE TESTING + DIFF + SAFE GC ====================
+
+fn test_ab_lanes_with_immutable_generations_e2e!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-gen-ab-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let repo = "${tmp}/repo"
+    let data_dir = "${tmp}/data"
+    let db_path = "${tmp}/sh2.db"
+    let _ = Fs.mkdir_all!(repo)
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.write_file!("${repo}/parser.txt", "baseline\n")
+    let _ = Fs.write_file!("${repo}/dew.toml", "[[rule]]\n")
+
+    let conn = match db.open_db!(db_path) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("open db: ${e}")
+            return
+        },
+    }
+    let _ = sandbox.ensure_tables!(conn)
+    let _ = cockpit.ensure_tables!(conn)
+    let _ = locks.ensure_tables!(conn)
+    let _ = gen.ensure_tables!(conn)
+    let sb_cfg = config.default_sandbox_config()
+
+    // Lock dew.toml so we verify GC never deletes a locked file's sealed blob!
+    let _ = locks.lock_path!(conn, data_dir, repo, repo, "dew.toml", false, "rules")
+
+    // Launch two parallel agent lanes exploring different approaches
+    let l1 = match cockpit.spawn_lane!(conn, db_path, data_dir, repo, repo, "", "lane-a", "printf 'approach-A\\n' > parser.txt", sb_cfg, false) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("spawn lane-a: ${e}"); return },
+    }
+    let l2 = match cockpit.spawn_lane!(conn, db_path, data_dir, repo, repo, "", "lane-b", "printf 'approach-B\\n' > parser.txt", sb_cfg, false) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("spawn lane-b: ${e}"); return },
+    }
+    let _ = task_join!(l1.1)
+    let _ = task_join!(l2.1)
+
+    // Mint baseline gen #1, apply lane-a -> gen #2
+    let _ = gen.ensure_captured!(conn, data_dir, repo, "baseline", "human", "auto", sb_cfg)
+    let _ = cockpit.apply_lane!(conn, data_dir, "lane-a", false, sb_cfg)
+    let g2 = match gen.mint_generation!(conn, data_dir, repo, "lane:lane-a", "agent", "lane_apply", sb_cfg) {
+        Result.Ok(g) => g,
+        Result.Err(e) => { Test.fail!("mint g2: ${e}"); return },
+    }
+    Test.assert_eq!(g2.gen_num, 2, "lane-a minted gen #2")
+    Test.assert_eq!(Fs.read_file!("${repo}/parser.txt"), Result.Ok("approach-A\n"), "working tree has approach-A")
+
+    // Switch back to baseline #1 non-destructively, then apply lane-b -> gen #3
+    let _ = gen.switch_generation!(conn, data_dir, repo, 1, false, sb_cfg)
+    Test.assert_eq!(Fs.read_file!("${repo}/parser.txt"), Result.Ok("baseline\n"), "switched cleanly back to baseline #1")
+    let _ = cockpit.apply_lane!(conn, data_dir, "lane-b", false, sb_cfg)
+    let g3 = match gen.mint_generation!(conn, data_dir, repo, "lane:lane-b", "agent", "lane_apply", sb_cfg) {
+        Result.Ok(g) => g,
+        Result.Err(e) => { Test.fail!("mint g3: ${e}"); return },
+    }
+    Test.assert_eq!(g3.gen_num, 3, "lane-b minted gen #3")
+    Test.assert_eq!(Fs.read_file!("${repo}/parser.txt"), Result.Ok("approach-B\n"), "working tree has approach-B")
+
+    // Compare gen #2 vs gen #3 directly, then jump back to #2 (non-destructive!)
+    match gen.diff_generations!(conn, data_dir, repo, 2, 3, sb_cfg) {
+        Result.Ok(dtxt) => {
+            Test.assert_contains!(dtxt, "approach-A", "diff shows approach-A")
+            Test.assert_contains!(dtxt, "approach-B", "diff shows approach-B")
+        },
+        Result.Err(e) => Test.fail!("diff 2 3: ${e}"),
+    }
+    let _ = gen.switch_generation!(conn, data_dir, repo, 2, false, sb_cfg)
+    Test.assert_eq!(Fs.read_file!("${repo}/parser.txt"), Result.Ok("approach-A\n"), "jumped back to winner gen #2!")
+
+    // Drop an artificial orphan blob & run GC keeping 1 (+ active #2) -> orphan deleted, locked dew.toml blob survives!
+    let _ = Fs.write_file!("${data_dir}/blobs/deadbeef_orphan", "junk")
+    match gen.gc_generations!(conn, data_dir, repo, 1) {
+        Result.Ok(gc) => {
+            Test.assert_true!(gc.deleted_blobs >= 1, "GC reclaimed orphan blob")
+            Test.assert_true!(!Fs.exists!("${data_dir}/blobs/deadbeef_orphan"), "orphan blob removed")
+        },
+        Result.Err(e) => Test.fail!("gc: ${e}"),
+    }
+    // Locked dew.toml restore still works after GC!
+    let _ = Fs.chmod!("${repo}/dew.toml", 420)
+    let _ = Fs.write_file!("${repo}/dew.toml", "# tampered\n")
+    match locks.restore_locked_file!(conn, data_dir, repo, repo, "dew.toml") {
+        Result.Ok(_) => Test.assert_eq!(Fs.read_file!("${repo}/dew.toml"), Result.Ok("[[rule]]\n"), "locked blob survived GC and restored cleanly"),
+        Result.Err(e) => Test.fail!("restore after gc failed: ${e}"),
+    }
+}

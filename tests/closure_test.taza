@@ -1,0 +1,277 @@
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Prop
+import std.Str
+import std.Test
+import closure
+import closure_core
+import cockpit
+import config
+import db
+import sandbox
+import sandbox_core
+
+// ==================== 1. PURE PROPERTY-BASED TESTS ====================
+
+fn test_prop_closure_env_and_bin_precedence!() -> void {
+    // Property: deny_env ALWAYS wins over allow_env, pure_env strips undeclared host vars, set_env always appears
+    let g = Prop.zip3(
+        Prop.one_of_vals([true, false]),
+        Prop.str_lower(2, 8),
+        Prop.str_lower(2, 8),
+    )
+    Prop.for_all!("filter_env respects pure_env, allow_env, deny_env precedence, and set_env", g, |t| {
+        let pure_on = t.0
+        let secret_val = t.1
+        let set_val = t.2
+        var host: Map<str, str> = Map.new()
+        host = Map.set(host, "KEEP_ME", "ok")
+        host = Map.set(host, "KEEP_TOKEN", secret_val)
+        host = Map.set(host, "AWS_SECRET_KEY", secret_val)
+        host = Map.set(host, "AMBIENT_EXTRA", "noise")
+
+        let p = config.ProfileDef {
+            ..config.empty_profile("p"),
+            pure_env: pure_on,
+            allow_env: ["KEEP_*"],
+            deny_env: ["*_TOKEN", "AWS_*"],
+            set_env: Map.set(Map.new(), "INJECTED", set_val),
+        }
+        let out = closure_core.filter_env(p, host)
+        let has_keep = Map.get(out, "KEEP_ME") == Option.Some("ok")
+        let no_token = Map.get(out, "KEEP_TOKEN") == Option.None
+        let no_aws = Map.get(out, "AWS_SECRET_KEY") == Option.None
+        let has_inj = Map.get(out, "INJECTED") == Option.Some(set_val)
+        let ambient_ok = if pure_on {
+            Map.get(out, "AMBIENT_EXTRA") == Option.None
+        } else {
+            Map.get(out, "AMBIENT_EXTRA") == Option.Some("noise")
+        }
+        has_keep && no_token && no_aws && has_inj && ambient_ok
+    })
+
+    // Property: deny_bins ALWAYS beats allow_bins; unsafe paths with '/' are rejected
+    let g_bin = Prop.zip2(
+        Prop.one_of_vals(["git", "taza", "curl", "gh"]),
+        Prop.one_of_vals(["curl", "gh", "ssh"]),
+    )
+    Prop.for_all!("resolve_bin_policy subtracts deny_bins from allow_bins and ignores unsafe names", g_bin, |p| {
+        let prof = config.ProfileDef {
+            ..config.empty_profile("b"),
+            allow_bins: ["sh", p.0, "../evil"],
+            deny_bins: [p.1],
+        }
+        match closure_core.resolve_bin_policy(prof) {
+            closure_core.BinPolicy.Whitelist(bs) => {
+                var saw_denied = false
+                var saw_evil = false
+                for b in bs {
+                    if b == p.1 { saw_denied = true }
+                    if b == "../evil" { saw_evil = true }
+                }
+                !saw_denied && !saw_evil
+            },
+            _ => false,
+        }
+    })
+}
+
+fn test_prop_closure_write_scope_and_inheritance!() -> void {
+    // Property: read_only ALWAYS beats allow_write; files outside allow_write are rejected
+    let g_file = Prop.zip2(Prop.str_lower(2, 8), Prop.str_lower(2, 8))
+    Prop.for_all!("check_write_scope enforces read_only over allow_write and blocks outside paths", g_file, |p| {
+        let prof = config.ProfileDef {
+            ..config.empty_profile("w"),
+            allow_write: ["src/**"],
+            read_only: ["src/locked.taza", "dew.toml"],
+        }
+        let ok_rel = "src/${p.0}.taza"
+        let ro_rel = "src/locked.taza"
+        let out_rel = "ci/${p.1}.yml"
+        let fe = sandbox_core.FileEntry { rel_path: ok_rel, size: 1, hash: "h" }
+        let diff = sandbox_core.TreeDiff {
+            changes: [
+                sandbox_core.FileChange { rel_path: ok_rel, kind: sandbox_core.ChangeKind.Modified, old_entry: Option.None, new_entry: Option.Some(fe) },
+                sandbox_core.FileChange { rel_path: ro_rel, kind: sandbox_core.ChangeKind.Modified, old_entry: Option.None, new_entry: Option.Some(fe) },
+                sandbox_core.FileChange { rel_path: out_rel, kind: sandbox_core.ChangeKind.Added, old_entry: Option.None, new_entry: Option.Some(fe) },
+            ],
+            added: 1,
+            modified: 2,
+            deleted: 0,
+        }
+        let vs = closure_core.check_write_scope(prof, diff)
+        var saw_ok = false
+        var saw_ro = false
+        var saw_out = false
+        for v in vs {
+            if v.0 == ok_rel { saw_ok = true }
+            if v.0 == ro_rel { saw_ro = true }
+            if v.0 == out_rel { saw_out = true }
+        }
+        !saw_ok && saw_ro && saw_out
+    })
+
+    // Inheritance resolution + cycle detection
+    let src = "[profiles.base]\npure_env = true\nallow_env = [\"TERM\"]\nallow_bins = [\"sh\", \"cat\"]\n\n[profiles.child]\nextends = \"base\"\nallow_bins = [\"git\"]\ndeny_bins = [\"cat\"]\nisolate_home = true\nread_only = [\"dew.toml\"]\n\n[profiles.cyc_a]\nextends = \"cyc_b\"\n[profiles.cyc_b]\nextends = \"cyc_a\"\n"
+    let cfg = config.parse_config("/repo", src)
+    match closure_core.resolve_profile(cfg.profiles, "child") {
+        Result.Ok(p) => {
+            Test.assert_true!(p.pure_env, "child inherits pure_env")
+            Test.assert_true!(p.isolate_home, "child sets isolate_home")
+            match closure_core.resolve_bin_policy(p) {
+                closure_core.BinPolicy.Whitelist(bs) => Test.assert_eq!(bs, ["git", "sh"], "child merges allow_bins and subtracts deny_bins"),
+                _ => Test.fail!("expected Whitelist"),
+            }
+        },
+        Result.Err(e) => Test.fail!("resolve child failed: ${e}"),
+    }
+    match closure_core.resolve_profile(cfg.profiles, "cyc_a") {
+        Result.Err(e) => Test.assert_contains!(e, "cycle", "cycle rejected"),
+        Result.Ok(_) => Test.fail!("expected cycle error"),
+    }
+}
+
+// ==================== 2. REAL E2E: HERMETIC ENV, BIN CLOSURE, ISOLATE_HOME & LANE GATES ====================
+
+fn test_hermetic_closure_and_lane_gates_e2e!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-closure-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let data_dir = "${tmp}/data"
+    let fake_home = "${tmp}/real_home"
+    let repo = "${tmp}/repo"
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.mkdir_all!(fake_home)
+    let _ = Fs.mkdir_all!(repo)
+    let _ = Fs.write_file!("${fake_home}/.linked_cfg", "linked-ok\n")
+    let _ = Fs.write_file!("${fake_home}/.secret_ssh", "top-secret\n")
+
+    // Inject a host env secret and verify pure_env strips it completely!
+    let _ = Os.set_env!("SH2_CLOSURE_TEST_SECRET", "super-secret-value")
+
+    // 1. Test pure_env + allow_bins + isolate_home + home_links
+    let safe_p = config.ProfileDef {
+        ..config.empty_profile("agent-safe"),
+        pure_env: true,
+        allow_env: ["TERM"],
+        set_env: Map.set(Map.new(), "SH2_MODE", "hermetic"),
+        allow_bins: ["sh", "cat", "printf", "test"],
+        isolate_home: true,
+        home_links: [".linked_cfg"],
+    }
+    let mc1 = match closure.materialize_closure!(data_dir, safe_p, fake_home) {
+        Result.Ok(m) => m,
+        Result.Err(e) => {
+            Test.fail!("materialize safe_p failed: ${e}")
+            return
+        },
+    }
+    defer closure.cleanup_closure!(mc1)
+
+    let probe_cmd = "printf 'SECRET=%s|MODE=%s|HOME=%s|LINKED=%s|HIDDEN=%s' \"$SH2_CLOSURE_TEST_SECRET\" \"$SH2_MODE\" \"$HOME\" \"$(cat $HOME/.linked_cfg)\" \"$(test -e $HOME/.secret_ssh && printf YES || printf NO)\""
+    match closure.run_in_closure!(probe_cmd, repo, mc1, Map.new()) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "hermetic probe exited 0")
+            Test.assert_contains!(r.plain_out, "SECRET=|", "host secret completely scrubbed by env -i")
+            Test.assert_contains!(r.plain_out, "MODE=hermetic|", "set_env injected")
+            Test.assert_contains!(r.plain_out, "LINKED=linked-ok|", "home_links dotfile symlinked into isolated HOME")
+            Test.assert_contains!(r.plain_out, "HIDDEN=NO", "unlinked host ~/.secret_ssh is hidden from isolated HOME")
+            Test.assert_true!(!Str.contains(r.plain_out, "HOME=${fake_home}|"), "HOME points to isolated dir, not real home")
+        },
+        Result.Err(e) => Test.fail!("run_in_closure probe failed: ${e}"),
+    }
+
+    // 2. Test deny_bins blocker stub exits 126 with clear profile message!
+    let deny_p = config.ProfileDef {
+        ..config.empty_profile("no-cat"),
+        deny_bins: ["cat"],
+    }
+    let mc2 = match closure.materialize_closure!(data_dir, deny_p, fake_home) {
+        Result.Ok(m) => m,
+        Result.Err(e) => {
+            Test.fail!("materialize deny_p failed: ${e}")
+            return
+        },
+    }
+    defer closure.cleanup_closure!(mc2)
+    match closure.run_in_closure!("cat /dev/null", repo, mc2, Map.new()) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 126, "denied binary exits 126")
+            Test.assert_contains!(r.plain_out, "blocked by profile 'no-cat'", "blocker stub prints profile error")
+        },
+        Result.Err(e) => Test.fail!("deny_bins run failed: ${e}"),
+    }
+
+    // 3. Test :lane with --profile enforcing allow_write, read_only, and require gates!
+    let _ = Fs.mkdir_all!("${repo}/src")
+    let _ = Fs.write_file!("${repo}/src/a.txt", "v1\n")
+    let _ = Fs.write_file!("${repo}/dew.toml", "[[rule]]\n")
+    let db_path = "${tmp}/sh2.db"
+    let conn = match db.open_db!(db_path) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("open db failed: ${e}")
+            return
+        },
+    }
+    let _ = sandbox.ensure_tables!(conn)
+    let _ = cockpit.ensure_tables!(conn)
+    let sb_cfg = config.default_sandbox_config()
+
+    let lane_prof = config.ProfileDef {
+        ..config.empty_profile("strict-lane"),
+        allow_write: ["src/**"],
+        read_only: ["dew.toml"],
+        require: ["grep -q 'v2' src/a.txt"],
+    }
+    var profs: Map<str, config.ProfileDef> = Map.new()
+    profs = Map.set(profs, "strict-lane", lane_prof)
+
+    // 3a. Lane touches read_only dew.toml -> apply_lane_with_profiles MUST reject!
+    match cockpit.spawn_lane_with_profile!(conn, db_path, data_dir, repo, repo, fake_home, "bad-write", "printf 'v2\n' > src/a.txt && printf 'hack\n' > dew.toml", sb_cfg, Option.Some(lane_prof), false) {
+        Result.Ok(pair) => {
+            let _ = task_join!(pair.1)
+            match cockpit.apply_lane_with_profiles!(conn, data_dir, "bad-write", false, sb_cfg, profs) {
+                Result.Ok(_) => Test.fail!("expected profile read_only to block lane apply"),
+                Result.Err(e) => Test.assert_contains!(e, "dew.toml (read_only", "read_only violation reported"),
+            }
+            let _ = cockpit.drop_lane!(conn, "bad-write")
+        },
+        Result.Err(e) => Test.fail!("spawn bad-write lane failed: ${e}"),
+    }
+
+    // 3b. Lane fails require gate -> state becomes Failed & apply_lane_with_profiles rejects!
+    match cockpit.spawn_lane_with_profile!(conn, db_path, data_dir, repo, repo, fake_home, "bad-gate", "printf 'wrong\n' > src/a.txt", sb_cfg, Option.Some(lane_prof), false) {
+        Result.Ok(pair) => {
+            let _ = task_join!(pair.1)
+            match cockpit.apply_lane_with_profiles!(conn, data_dir, "bad-gate", false, sb_cfg, profs) {
+                Result.Ok(_) => Test.fail!("expected failed require gate to block lane apply"),
+                Result.Err(e) => Test.assert_contains!(e, "failed profile 'strict-lane' verification", "failed gate reported"),
+            }
+            let _ = cockpit.drop_lane!(conn, "bad-gate")
+        },
+        Result.Err(e) => Test.fail!("spawn bad-gate lane failed: ${e}"),
+    }
+
+    // 3c. Clean lane editing only src/a.txt and passing require gate -> applies cleanly!
+    match cockpit.spawn_lane_with_profile!(conn, db_path, data_dir, repo, repo, fake_home, "good-lane", "printf 'v2\n' > src/a.txt", sb_cfg, Option.Some(lane_prof), false) {
+        Result.Ok(pair) => {
+            let _ = task_join!(pair.1)
+            match cockpit.apply_lane_with_profiles!(conn, data_dir, "good-lane", false, sb_cfg, profs) {
+                Result.Ok(_) => Test.assert_eq!(Fs.read_file!("${repo}/src/a.txt"), Result.Ok("v2\n"), "good lane applied cleanly"),
+                Result.Err(e) => Test.fail!("expected good lane to apply cleanly, got: ${e}"),
+            }
+        },
+        Result.Err(e) => Test.fail!("spawn good-lane failed: ${e}"),
+    }
+}

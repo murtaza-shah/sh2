@@ -10,14 +10,20 @@ import std.Term
 import std.Time
 import actions
 import ansi
+import closure
+import closure_core
 import cockpit
 import cockpit_core
 import complete
 import config
 import db
+import drv
+import drv_core
 import editor
 import entities
 import flow
+import gen
+import gen_core
 import help
 import jobs
 import jobs_core
@@ -39,6 +45,7 @@ struct ShellState {
     data_dir: str,
     tape_mode: tape.TapeMode,
     active_sandbox: Option<sandbox.ActiveSandbox>,
+    active_profile: Option<closure.MaterializedClosure>,
     web_srv: Option<web.WebServer>,
     session_id: str,
     author_kind: str,
@@ -1499,7 +1506,9 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
                 } else {
                     ansi.format_duration(l.duration_ms)
                 }
-                Io.println!("  #${l.id}  ${l.name}  ${badge}  ${Term.styled(l.diff_summary, dim_s)}  ${Term.styled(dur, dim_s)}  ${l.cmd}")
+                let ptag = if l.profile_name != "" { " [${l.profile_name}]" } else { "" }
+                let gtag = if l.gate_summary != "" { "  ${l.gate_summary}" } else { "" }
+                Io.println!("  #${l.id}  ${l.name}${ptag}  ${badge}  ${Term.styled(l.diff_summary, dim_s)}${gtag}  ${Term.styled(dur, dim_s)}  ${l.cmd}")
             }
         }
         let pending = cockpit.list_pending_approvals!(st.conn)
@@ -1517,7 +1526,7 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
         }
     }
     if sub == "new" {
-        match cockpit_core.parse_lane_new_args(head_raw) {
+        match closure_core.parse_lane_new_with_profile(head_raw) {
             Result.Err(e) => {
                 Io.eprintln!("${e}")
                 return ShellState {
@@ -1526,15 +1535,77 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
                 }
             },
             Result.Ok(p) => {
-                let (lname, lcmd) = p
+                let (lname, pname, lcmd) = p
+                var prof_opt: Option<config.ProfileDef> = Option.None
+                if pname != "" {
+                    match closure_core.resolve_profile(st.cfg.profiles, pname) {
+                        Result.Ok(resolved) => {
+                            prof_opt = Option.Some(resolved)
+                        },
+                        Result.Err(pe) => {
+                            Io.eprintln!("lane profile error: ${pe}")
+                            return ShellState { ..st, last_status: 1 }
+                        },
+                    }
+                }
                 let origin_cwd = Os.cwd!()
                 let root_path = _effective_root!(st)
-                match cockpit.spawn_lane!(st.conn, st.db_path, st.data_dir, root_path, origin_cwd, st.home, lname, lcmd, st.cfg.sandbox, st.is_interactive) {
+                // Interactive lane (no command provided): create worktree/copy lane and enter directly!
+                if lcmd == "" {
+                    match st.active_sandbox {
+                        Option.Some(cur) => {
+                            Io.eprintln!("already inside lane '${cur.name}' (run ':lane leave' or ':lane drop' first)")
+                            return ShellState { ..st, last_status: 1 }
+                        },
+                        Option.None => {},
+                    }
+                    match cockpit.create_interactive_lane!(st.conn, st.data_dir, root_path, origin_cwd, st.home, lname, st.cfg.sandbox, pname) {
+                        Result.Ok(pair) => {
+                            let (lrow, sb) = pair
+                            let _ = Os.chdir!(sb.sandbox_path)
+                            var next_prof = st.active_profile
+                            match prof_opt {
+                                Option.Some(prof) => {
+                                    match closure.materialize_closure!(st.data_dir, prof, st.home) {
+                                        Result.Ok(mc) => {
+                                            match next_prof {
+                                                Option.Some(old_mc) => closure.cleanup_closure!(old_mc),
+                                                Option.None => {},
+                                            }
+                                            next_prof = Option.Some(mc)
+                                        },
+                                        Result.Err(pe) => {
+                                            Io.eprintln!("warning: profile '${prof.name}' closure error: ${pe}")
+                                        },
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                            _notify_web!(st)
+                            let pnote = if pname != "" { " [profile:${pname}]" } else { "" }
+                            Io.println!("Entered interactive lane '${lrow.name}' [${sb.backend}]${pnote} -> ${sb.sandbox_path}")
+                            Io.println!("  :lane diff | :lane apply | :lane branch | :lane reset | :lane leave | :lane drop")
+                            return ShellState {
+                                ..st,
+                                active_sandbox: Option.Some(sb),
+                                active_profile: next_prof,
+                                last_status: 0,
+                                last_dur_ms: 0,
+                            }
+                        },
+                        Result.Err(e) => {
+                            Io.eprintln!("lane new error: ${e}")
+                            return ShellState { ..st, last_status: 1 }
+                        },
+                    }
+                }
+                match cockpit.spawn_lane_with_profile!(st.conn, st.db_path, st.data_dir, root_path, origin_cwd, st.home, lname, lcmd, st.cfg.sandbox, prof_opt, st.is_interactive) {
                     Result.Ok(pair) => {
                         let (lrow, _tk) = pair
                         _notify_web!(st)
-                        Io.println!("Launched sandboxed lane #${lrow.id} '${lrow.name}' in background: ${lrow.cmd}")
-                        Io.println!("  :lanes | :lane diff ${lrow.name} | :lane log ${lrow.name} | :lane apply ${lrow.name} | :lane drop ${lrow.name}")
+                        let pnote = if lrow.profile_name != "" { " [profile:${lrow.profile_name}]" } else { "" }
+                        Io.println!("Launched lane #${lrow.id} '${lrow.name}'${pnote} in background: ${lrow.cmd}")
+                        Io.println!("  :lanes | :lane diff ${lrow.name} | :lane log ${lrow.name} | :lane apply ${lrow.name} | :lane branch ${lrow.name} | :lane drop ${lrow.name}")
                         return ShellState {
                             ..st,
                             last_status: 0,
@@ -1609,6 +1680,50 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
             },
         }
     }
+    if sub == "leave" || sub == "detach" {
+        match st.active_sandbox {
+            Option.None => {
+                Io.eprintln!("not inside a lane")
+                return ShellState { ..st, last_status: 1 }
+            },
+            Option.Some(sb) => {
+                let _ = sandbox.leave_sandbox!(st.conn, sb)
+                let _ = Os.chdir!(sb.origin_cwd)
+                let short_n = if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name }
+                Io.println!("Left lane '${short_n}' -> ${sb.origin_cwd} (still saved — re-enter with ':lane enter ${short_n}' or ':lane apply ${short_n}').")
+                return ShellState {
+                    ..st,
+                    active_sandbox: Option.None,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+        }
+    }
+    if sub == "reset" {
+        let tgt = if len(toks) >= 3 {
+            toks[2]
+        } else {
+            match st.active_sandbox {
+                Option.Some(sb) => if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name },
+                Option.None => "",
+            }
+        }
+        if tgt == "" {
+            Io.eprintln!("usage: :lane reset [name|id]")
+            return ShellState { ..st, last_status: 1 }
+        }
+        match cockpit.reset_lane!(st.conn, st.data_dir, tgt, st.cfg.sandbox) {
+            Result.Ok(pair) => {
+                Io.println!("Reset lane '${pair.0.name}' back to baseline (reverted ${sandbox_core.format_diff_summary(pair.1)}).")
+                return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("lane reset error: ${e}")
+                return ShellState { ..st, last_status: 1 }
+            },
+        }
+    }
     if sub == "enter" {
         if len(toks) < 3 {
             Io.eprintln!("usage: :lane enter <name|id>")
@@ -1626,18 +1741,26 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
                 }
             },
             Option.Some(l) => {
-                return _handle_sandbox_cmd!(st, [":sandbox", "resume", l.sandbox_name])
+                match sandbox.resume_sandbox!(st.conn, l.sandbox_name) {
+                    Result.Ok(sb) => {
+                        let _ = Os.chdir!(sb.sandbox_path)
+                        Io.println!("Entered lane '${l.name}' [${sb.backend}] -> ${sb.sandbox_path} (use ':lane leave' to detach)")
+                        return ShellState {
+                            ..st,
+                            active_sandbox: Option.Some(sb),
+                            last_status: 0,
+                            last_dur_ms: 0,
+                        }
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("lane enter error: ${e}")
+                        return ShellState { ..st, last_status: 1 }
+                    },
+                }
             },
         }
     }
     if sub == "apply" {
-        if len(toks) < 3 {
-            Io.eprintln!("usage: :lane apply <name|id> [--force]")
-            return ShellState {
-                ..st,
-                last_status: 1,
-            }
-        }
         var force = false
         var tgt = ""
         var i = 2
@@ -1649,18 +1772,47 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
             }
             i += 1
         }
-        match cockpit.apply_lane!(st.conn, st.data_dir, tgt, force, st.cfg.sandbox) {
+        if tgt == "" {
+            match st.active_sandbox {
+                Option.Some(sb) => {
+                    tgt = if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name }
+                },
+                Option.None => {},
+            }
+        }
+        if tgt == "" {
+            Io.eprintln!("usage: :lane apply [name|id] [--force]")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        let pre_root = _effective_root!(st)
+        let _ = gen.ensure_captured!(st.conn, st.data_dir, pre_root, "before :lane apply ${tgt}", "human", "auto_pre_apply", st.cfg.sandbox)
+        match cockpit.apply_lane_with_profiles!(st.conn, st.data_dir, tgt, force, st.cfg.sandbox, st.cfg.profiles) {
             Result.Ok(pair) => {
                 let (lrow, outcome) = pair
+                let next_sb = match st.active_sandbox {
+                    Option.Some(sb) if sb.name == lrow.sandbox_name => {
+                        let _ = Os.chdir!(sb.origin_cwd)
+                        Option.None
+                    },
+                    other => other,
+                }
                 _notify_web!(st)
+                let gen_note = match gen.mint_generation!(st.conn, st.data_dir, lrow.root_path, "lane:${lrow.name}", "agent", "lane_apply", st.cfg.sandbox) {
+                    Result.Ok(g) => " [gen #${g.gen_num}]",
+                    Result.Err(_) => "",
+                }
                 let undo_note = if outcome.undo_id > 0 {
                     " (saved :undo #${outcome.undo_id})"
                 } else {
                     ""
                 }
-                Io.println!("Applied lane '${lrow.name}': ${sandbox_core.format_diff_summary(outcome.diff)}${undo_note}")
+                Io.println!("Applied lane '${lrow.name}': ${sandbox_core.format_diff_summary(outcome.diff)}${gen_note}${undo_note}")
                 return ShellState {
                     ..st,
+                    active_sandbox: next_sb,
                     last_status: 0,
                     last_dur_ms: 0,
                 }
@@ -1675,21 +1827,37 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
         }
     }
     if sub == "branch" {
-        if len(toks) < 3 {
-            Io.eprintln!("usage: :lane branch <name|id> [branch_name]")
+        let tgt = if len(toks) >= 3 {
+            toks[2]
+        } else {
+            match st.active_sandbox {
+                Option.Some(sb) => if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name },
+                Option.None => "",
+            }
+        }
+        if tgt == "" {
+            Io.eprintln!("usage: :lane branch [name|id] [branch_name]")
             return ShellState {
                 ..st,
                 last_status: 1,
             }
         }
         let bname = if len(toks) >= 4 { toks[3] } else { "" }
-        match cockpit.branch_lane!(st.conn, st.data_dir, toks[2], bname, st.cfg.sandbox) {
+        match cockpit.branch_lane_with_profiles!(st.conn, st.data_dir, tgt, bname, false, st.cfg.sandbox, st.cfg.profiles) {
             Result.Ok(pair) => {
                 let (lrow, br) = pair
+                let next_sb = match st.active_sandbox {
+                    Option.Some(sb) if sb.name == lrow.sandbox_name => {
+                        let _ = Os.chdir!(sb.origin_cwd)
+                        Option.None
+                    },
+                    other => other,
+                }
                 _notify_web!(st)
                 Io.println!("Promoted lane '${lrow.name}' to git branch '${br}' (worktree cleaned up).")
                 return ShellState {
                     ..st,
+                    active_sandbox: next_sb,
                     last_status: 0,
                     last_dur_ms: 0,
                 }
@@ -1704,19 +1872,35 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
         }
     }
     if sub == "drop" {
-        if len(toks) < 3 {
-            Io.eprintln!("usage: :lane drop <name|id>")
+        let tgt = if len(toks) >= 3 {
+            toks[2]
+        } else {
+            match st.active_sandbox {
+                Option.Some(sb) => if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name },
+                Option.None => "",
+            }
+        }
+        if tgt == "" {
+            Io.eprintln!("usage: :lane drop [name|id]")
             return ShellState {
                 ..st,
                 last_status: 1,
             }
         }
-        match cockpit.drop_lane!(st.conn, toks[2]) {
+        match cockpit.drop_lane!(st.conn, tgt) {
             Result.Ok(lrow) => {
+                let next_sb = match st.active_sandbox {
+                    Option.Some(sb) if sb.name == lrow.sandbox_name => {
+                        let _ = Os.chdir!(sb.origin_cwd)
+                        Option.None
+                    },
+                    other => other,
+                }
                 _notify_web!(st)
-                Io.println!("Dropped lane '${lrow.name}' — sandbox deleted, real working tree untouched.")
+                Io.println!("Dropped lane '${lrow.name}' — worktree/sandbox deleted, real working tree untouched.")
                 return ShellState {
                     ..st,
+                    active_sandbox: next_sb,
                     last_status: 0,
                     last_dur_ms: 0,
                 }
@@ -1890,6 +2074,300 @@ fn _handle_unlock_cmd!(st: ShellState, toks: [str]) -> ShellState {
         Result.Err(e) => {
             Io.eprintln!("unlock error: ${e}")
             return ShellState { ..st, last_status: 1 }
+        },
+    }
+}
+
+fn _handle_profiles_list!(st: ShellState) -> ShellState {
+    let names = Array.sort_str(Map.keys(st.cfg.profiles))
+    if len(names) == 0 {
+        Io.println!("(no [profiles.<name>] defined in sh2.toml — see ':help profile')")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    let active_name = match st.active_profile {
+        Option.Some(mc) => mc.profile.name,
+        Option.None => "",
+    }
+    let cyn = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    for nm in names {
+        let marker = if nm == active_name { "* " } else { "  " }
+        match closure_core.resolve_profile(st.cfg.profiles, nm) {
+            Result.Ok(p) => {
+                var tags: [str] = []
+                if p.pure_env { tags = push(tags, "pure_env") }
+                if len(p.allow_bins) > 0 { tags = push(tags, "${len(p.allow_bins)} bins") }
+                else if len(p.deny_bins) > 0 { tags = push(tags, "deny ${len(p.deny_bins)} bins") }
+                if p.isolate_home { tags = push(tags, "iso_home") }
+                if len(p.allow_write) > 0 { tags = push(tags, "allow_write") }
+                if len(p.read_only) > 0 { tags = push(tags, "read_only") }
+                if len(p.require) > 0 { tags = push(tags, "${len(p.require)} gates") }
+                let tstr = if len(tags) > 0 { "  " + Term.styled("[${Str.join(tags, ", ")}]", dim) } else { "" }
+                Io.println!("${marker}${Term.styled(nm, cyn)}${tstr}")
+            },
+            Result.Err(e) => {
+                Io.println!("${marker}${nm}  (invalid: ${e})")
+            },
+        }
+    }
+    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+}
+
+fn _handle_profile_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) < 2 {
+        return _handle_profiles_list!(st)
+    }
+    let sub = toks[1]
+    if sub == "help" || sub == "-h" || sub == "--help" {
+        _print_help!("profile")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    if sub == "list" || sub == "ls" {
+        return _handle_profiles_list!(st)
+    }
+    if sub == "show" {
+        let pname = if len(toks) >= 3 {
+            toks[2]
+        } else {
+            match st.active_profile {
+                Option.Some(mc) => mc.profile.name,
+                Option.None => "",
+            }
+        }
+        if pname == "" {
+            Io.eprintln!("usage: :profile show <name>")
+            return ShellState { ..st, last_status: 1 }
+        }
+        match closure_core.resolve_profile(st.cfg.profiles, pname) {
+            Result.Ok(p) => {
+                Io.println!(closure.render_profile_show!(p, st.data_dir, st.home))
+                return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("profile error: ${e}")
+                return ShellState { ..st, last_status: 1 }
+            },
+        }
+    }
+    if sub == "enter" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :profile enter <name>")
+            return ShellState { ..st, last_status: 1 }
+        }
+        let pname = toks[2]
+        let resolved = match closure_core.resolve_profile(st.cfg.profiles, pname) {
+            Result.Ok(p) => p,
+            Result.Err(e) => {
+                Io.eprintln!("profile error: ${e}")
+                return ShellState { ..st, last_status: 1 }
+            },
+        }
+        // Clean up any previously active ephemeral closure before switching
+        match st.active_profile {
+            Option.Some(old_mc) => closure.cleanup_closure!(old_mc),
+            Option.None => {},
+        }
+        match closure.materialize_closure!(st.data_dir, resolved, st.home) {
+            Result.Ok(mc) => {
+                if len(mc.missing_bins) > 0 {
+                    Io.eprintln!("warning: profile '${pname}' allow_bins missing on host: ${Str.join(mc.missing_bins, ", ")}")
+                }
+                Io.println!("Entered hermetic profile '${pname}' (run ':profile leave' to exit).")
+                return ShellState {
+                    ..st,
+                    active_profile: Option.Some(mc),
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("profile enter error: ${e}")
+                return ShellState { ..st, active_profile: Option.None, last_status: 1 }
+            },
+        }
+    }
+    if sub == "leave" || sub == "exit" {
+        match st.active_profile {
+            Option.Some(mc) => {
+                let pname = mc.profile.name
+                closure.cleanup_closure!(mc)
+                Io.println!("Left profile '${pname}'.")
+                return ShellState {
+                    ..st,
+                    active_profile: Option.None,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Option.None => {
+                Io.println!("(no active profile)")
+                return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+            },
+        }
+    }
+    _print_help!("profile")
+    return ShellState { ..st, last_status: 1 }
+}
+
+fn _handle_gens_list!(st: ShellState) -> ShellState {
+    let root = _lock_root!(st)
+    let cur_num = gen.current_gen_num!(st.conn, root)
+    let rows = gen.list_generations!(st.conn, root, 40)
+    if len(rows) == 0 {
+        Io.println!("(no workspace generations yet in ${root} — run ':gen save [label]' or ':lane apply')")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    let cyn = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let grn = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    for r in rows {
+        let mark = if r.gen_num == cur_num { Term.styled("* ", grn) } else { "  " }
+        Io.println!("${mark}${Term.styled("#" + Conv.i64_to_str(r.gen_num), cyn)}  [${r.author}:${r.source}]  ${r.label}  ${Term.styled(r.diff_summary, dim)}")
+    }
+    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+}
+
+fn _handle_gen_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    let root = _lock_root!(st)
+    let cmd = match gen_core.parse_gen_tokens(Array.drop(toks, 1)) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Io.eprintln!(e)
+            return ShellState { ..st, last_status: 1 }
+        },
+    }
+    match cmd {
+        gen_core.GenCmd.Help => {
+            _print_help!("gen")
+            return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+        },
+        gen_core.GenCmd.List => return _handle_gens_list!(st),
+        gen_core.GenCmd.Save(lbl) => {
+            match gen.mint_generation!(st.conn, st.data_dir, root, lbl, st.author_kind, "manual", st.cfg.sandbox) {
+                Result.Ok(g) => {
+                    Io.println!("Saved generation #${g.gen_num} (${g.label}) — ${g.diff_summary}")
+                    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("gen save error: ${e}")
+                    return ShellState { ..st, last_status: 1 }
+                },
+            }
+        },
+        gen_core.GenCmd.Switch(pair) => {
+            let (target_num, force) = pair
+            match gen.switch_generation!(st.conn, st.data_dir, root, target_num, force, st.cfg.sandbox) {
+                Result.Ok(out) => {
+                    let auto_note = if out.auto_saved_gen > 0 { " (auto-saved dirty tree as gen #${out.auto_saved_gen})" } else { "" }
+                    Io.println!("Switched to generation #${out.target_gen}: ${sandbox_core.format_diff_summary(out.diff)}${auto_note}")
+                    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("gen switch error: ${e}")
+                    return ShellState { ..st, last_status: 1 }
+                },
+            }
+        },
+        gen_core.GenCmd.Diff(pair) => {
+            match gen.diff_generations!(st.conn, st.data_dir, root, pair.0, pair.1, st.cfg.sandbox) {
+                Result.Ok(rendered) => {
+                    Io.println!(rendered)
+                    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("gen diff error: ${e}")
+                    return ShellState { ..st, last_status: 1 }
+                },
+            }
+        },
+        gen_core.GenCmd.Gc(keep_n) => {
+            match gen.gc_generations!(st.conn, st.data_dir, root, keep_n) {
+                Result.Ok(out) => {
+                    Io.println!("gen gc: kept ${out.kept_gens} generation(s), pruned ${out.deleted_gens} generation(s), reclaimed ${out.deleted_blobs} orphan blob(s).")
+                    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("gen gc error: ${e}")
+                    return ShellState { ..st, last_status: 1 }
+                },
+            }
+        },
+    }
+}
+
+fn _handle_drv_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    let sub = if len(toks) >= 2 { toks[1] } else { "list" }
+    if sub == "help" || sub == "-h" || sub == "--help" {
+        _print_help!("cache")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    if sub == "clear" {
+        match drv.clear_derivations!(st.conn) {
+            Result.Ok(n) => {
+                Io.println!("drv cache cleared (${n} derivation(s) removed).")
+                return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("drv clear error: ${e}")
+                return ShellState { ..st, last_status: 1 }
+            },
+        }
+    }
+    let rows = drv.list_derivations!(st.conn, 30)
+    if sub == "stats" {
+        Io.println!("drv cache: ${len(rows)} derivation(s) cached in ${st.db_path}")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    if len(rows) == 0 {
+        Io.println!("(no input-addressed derivations cached yet — define inputs = [...] in [tasks.<name>] or run `cache --inputs \"src/**\" <cmd>`)")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    let cyn = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    for r in rows {
+        let sh = drv_core.short_drv_hash(r.drv_hash)
+        let lbl = if r.task_name != "" { ":${r.task_name}" } else { "cache" }
+        Io.println!("  ${Term.styled("#" + sh, cyn)}  ${lbl}  ${Term.styled("${r.input_count}in · ${ansi.format_duration(r.duration_ms)}", dim)}  ${r.cmd}")
+    }
+    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+}
+
+fn _handle_with_cmd!(st: ShellState, head_raw: str) -> ShellState {
+    let (pname, cmd) = match closure_core.parse_with_args(head_raw) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Io.eprintln!(e)
+            return ShellState { ..st, last_status: 1 }
+        },
+    }
+    let resolved = match closure_core.resolve_profile(st.cfg.profiles, pname) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Io.eprintln!("profile error: ${e}")
+            return ShellState { ..st, last_status: 1 }
+        },
+    }
+    let mc = match closure.materialize_closure!(st.data_dir, resolved, st.home) {
+        Result.Ok(m) => m,
+        Result.Err(e) => {
+            Io.eprintln!("closure error: ${e}")
+            return ShellState { ..st, last_status: 1 }
+        },
+    }
+    defer closure.cleanup_closure!(mc)
+    let wrapped = closure.build_hermetic_cmd!(cmd, mc, Map.new())
+    match runner.run_pty!(wrapped, true) {
+        Result.Ok(r) => {
+            let _ = db.record_run!(st.conn, st.session_id, st.author_kind, Os.cwd!(), "", ":with ${pname} -- ${cmd}", r.exit_code, r.duration_ms, ansi.is_mutating_cmd(cmd), r.raw_out, r.plain_out)
+            return ShellState {
+                ..st,
+                last_status: r.exit_code,
+                last_dur_ms: r.duration_ms,
+            }
+        },
+        Result.Err(e) => {
+            Io.eprintln!("sh2 with: ${e}")
+            return ShellState { ..st, last_status: 127 }
         },
     }
 }
@@ -2717,9 +3195,6 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         if cmd0 == ":web" {
             return _handle_web_cmd!(st, toks)
         }
-        if cmd0 == ":sandbox" || cmd0 == ":sb" {
-            return _handle_sandbox_cmd!(st, toks)
-        }
         if cmd0 == ":try" {
             return _handle_try_cmd!(st, head_raw, toks)
         }
@@ -2747,6 +3222,24 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         if cmd0 == ":locks" {
             return _handle_locks_cmd!(st)
         }
+        if cmd0 == ":profiles" {
+            return _handle_profiles_list!(st)
+        }
+        if cmd0 == ":profile" {
+            return _handle_profile_cmd!(st, toks)
+        }
+        if cmd0 == ":with" {
+            return _handle_with_cmd!(st, head_raw)
+        }
+        if cmd0 == ":drv" {
+            return _handle_drv_cmd!(st, toks)
+        }
+        if cmd0 == ":gens" {
+            return _handle_gens_list!(st)
+        }
+        if cmd0 == ":gen" {
+            return _handle_gen_cmd!(st, toks)
+        }
         if cmd0 == ":approvals" {
             return _handle_approvals_cmd!(st)
         }
@@ -2770,6 +3263,73 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         }
         if Str.starts_with(cmd0, ":") && len(cmd0) > 1 {
             let tname = Str.substr(cmd0, 1, len(cmd0) - 1)
+            // Check rich input-addressed [tasks.<name>] derivation first!
+            match Map.get(st.cfg.task_defs, tname) {
+                Option.Some(td) if drv_core.has_derivation_inputs(td) || td.profile != "" => {
+                    var fresh = false
+                    var extra_args: [str] = []
+                    var ti = 1
+                    while ti < len(toks) {
+                        if toks[ti] == "--fresh" || toks[ti] == "--no-cache" {
+                            fresh = true
+                        } else {
+                            extra_args = push(extra_args, toks[ti])
+                        }
+                        ti += 1
+                    }
+                    let full_cmd = if len(extra_args) > 0 {
+                        td.cmd + " " + Str.join(extra_args, " ")
+                    } else {
+                        td.cmd
+                    }
+                    var prof_opt: Option<config.ProfileDef> = Option.None
+                    if td.profile != "" {
+                        match closure_core.resolve_profile(st.cfg.profiles, td.profile) {
+                            Result.Ok(p) => {
+                                prof_opt = Option.Some(p)
+                            },
+                            Result.Err(pe) => {
+                                Io.eprintln!("task :${tname} profile error: ${pe}")
+                                return ShellState { ..st, last_status: 1 }
+                            },
+                        }
+                    }
+                    if drv_core.has_derivation_inputs(td) {
+                        let root_p = _effective_root!(st)
+                        match drv.run_derivation!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, tname, full_cmd, td.inputs, td.outputs, td.env_keys, prof_opt, fresh, true) {
+                            Result.Ok(out) => {
+                                let sh = drv_core.short_drv_hash(out.drv_hash)
+                                let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                                if out.hit {
+                                    if out.run_res.plain_out != "" {
+                                        Io.print!(out.run_res.plain_out)
+                                        if !Str.ends_with(out.run_res.plain_out, "\n") {
+                                            Io.println!("")
+                                        }
+                                    }
+                                    let art_note = if out.restored_outputs > 0 { " · ${out.restored_outputs} output(s) restored" } else { "" }
+                                    Io.eprintln!(Term.styled("[drv hit #${sh} · ${out.input_count} inputs${art_note} · 0ms]", dim))
+                                } else if out.run_res.exit_code == 0 {
+                                    Io.eprintln!(Term.styled("[drv cached #${sh} · ${out.input_count} inputs · ${ansi.format_duration(out.run_res.duration_ms)}]", dim))
+                                }
+                                let _ = db.record_run!(st.conn, st.session_id, st.author_kind, Os.cwd!(), "", ":${tname}", out.run_res.exit_code, out.run_res.duration_ms, ansi.is_mutating_cmd(full_cmd), out.run_res.raw_out, out.run_res.plain_out)
+                                return ShellState {
+                                    ..st,
+                                    last_status: out.run_res.exit_code,
+                                    last_dur_ms: out.run_res.duration_ms,
+                                }
+                            },
+                            Result.Err(e) => {
+                                Io.eprintln!("task :${tname} error: ${e}")
+                                return ShellState { ..st, last_status: 1 }
+                            },
+                        }
+                    }
+                    // Profile-only task (no inputs): run via :with
+                    return _handle_with_cmd!(st, ":with ${td.profile} -- ${full_cmd}")
+                },
+                _ => {},
+            }
             match Map.get(st.cfg.tasks, tname) {
                 Option.Some(task_cmd) => {
                     let extra = if len(toks) > 1 {
@@ -3407,39 +3967,85 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                     last_dur_ms: 0,
                 }
             }
-            let ttl = match complete.parse_duration_secs(toks[1]) {
-                Result.Ok(v) => v,
+            match drv_core.try_parse_cache_inputs(exec_head) {
                 Result.Err(err) => {
                     Io.eprintln!("cache: ${err}")
-                    _print_help!("cache")
                     return ShellState {
                         ..st,
                         last_status: 1,
                         last_dur_ms: 0,
                     }
                 },
-            }
-            let after_cache = Str.trim(Str.substr(exec_head, 5, len(exec_head) - 5))
-            let sp = Str.find(after_cache, " ")
-            let inner_cmd = if sp > 0 {
-                Str.trim(Str.substr(after_cache, sp + 1, len(after_cache) - sp - 1))
-            } else {
-                ""
-            }
-            match runner.run_cached!(st.tape_path, ttl, inner_cmd, !has_stages) {
-                Result.Ok(r) => {
-                    base_res = r
-                    if r.from_cache && st.is_interactive {
-                        let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
-                        Io.eprintln!(Term.styled("[replay cache hit, ${ansi.format_duration(r.duration_ms)}]", dim))
-                    }
-                },
-                Result.Err(e) => {
-                    Io.eprintln!("cache error: ${e}")
-                    return ShellState {
-                        ..st,
-                        last_status: 1,
-                    }
+                Result.Ok(spec_opt) => match spec_opt {
+                    Option.Some(spec) => {
+                        let root_p = _effective_root!(st)
+                        let prof_opt = match st.active_profile {
+                            Option.Some(mc) => Option.Some(mc.profile),
+                            Option.None => Option.None,
+                        }
+                        match drv.run_derivation!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, "", spec.cmd, spec.inputs, spec.outputs, spec.env_keys, prof_opt, spec.fresh, !has_stages) {
+                            Result.Ok(out) => {
+                                base_res = out.run_res
+                                let sh = drv_core.short_drv_hash(out.drv_hash)
+                                let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                                if out.hit {
+                                    if !has_stages && out.run_res.plain_out != "" {
+                                        Io.print!(out.run_res.plain_out)
+                                        if !Str.ends_with(out.run_res.plain_out, "\n") {
+                                            Io.println!("")
+                                        }
+                                    }
+                                    let art_note = if out.restored_outputs > 0 { " · ${out.restored_outputs} output(s) restored" } else { "" }
+                                    Io.eprintln!(Term.styled("[drv hit #${sh} · ${out.input_count} inputs${art_note} · 0ms]", dim))
+                                }
+                            },
+                            Result.Err(e) => {
+                                Io.eprintln!("cache drv error: ${e}")
+                                return ShellState {
+                                    ..st,
+                                    last_status: 1,
+                                    last_dur_ms: 0,
+                                }
+                            },
+                        }
+                    },
+                    Option.None => {
+                        let ttl = match complete.parse_duration_secs(toks[1]) {
+                            Result.Ok(v) => v,
+                            Result.Err(err) => {
+                                Io.eprintln!("cache: ${err}")
+                                _print_help!("cache")
+                                return ShellState {
+                                    ..st,
+                                    last_status: 1,
+                                    last_dur_ms: 0,
+                                }
+                            },
+                        }
+                        let after_cache = Str.trim(Str.substr(exec_head, 5, len(exec_head) - 5))
+                        let sp = Str.find(after_cache, " ")
+                        let inner_cmd = if sp > 0 {
+                            Str.trim(Str.substr(after_cache, sp + 1, len(after_cache) - sp - 1))
+                        } else {
+                            ""
+                        }
+                        match runner.run_cached!(st.tape_path, ttl, inner_cmd, !has_stages) {
+                            Result.Ok(r) => {
+                                base_res = r
+                                if r.from_cache && st.is_interactive {
+                                    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                                    Io.eprintln!(Term.styled("[replay cache hit, ${ansi.format_duration(r.duration_ms)}]", dim))
+                                }
+                            },
+                            Result.Err(e) => {
+                                Io.eprintln!("cache error: ${e}")
+                                return ShellState {
+                                    ..st,
+                                    last_status: 1,
+                                }
+                            },
+                        }
+                    },
                 },
             }
         } else {
@@ -3467,10 +4073,14 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                         Option.Some(_) => Option.None,
                         Option.None => sandbox.begin_auto_undo!(st.data_dir, _effective_root!(st), Os.cwd!(), exec_head, st.cfg.sandbox),
                     }
+                    let effective_exec = match st.active_profile {
+                        Option.Some(mc) => closure.build_hermetic_cmd!(exec_head, mc, Map.new()),
+                        Option.None => exec_head,
+                    }
                     let run_res = if has_stages {
-                        runner.run_captured!(exec_head)
+                        runner.run_captured!(effective_exec)
                     } else {
-                        runner.run_pty!(exec_head, true)
+                        runner.run_pty!(effective_exec, true)
                     }
                     match pending_undo {
                         Option.Some(pu) => {
@@ -3527,8 +4137,8 @@ fn main!() -> i64 {
     var tape_path = db.default_tape_path!()
     var data_dir = sandbox.default_data_dir!()
 
-    // Direct CLI subcommands: `sh2 lock ...`, `sh2 unlock ...`, `sh2 locks` (ideal for agent PreToolUse & git hooks!)
-    if len(args) >= 2 && (args[1] == "lock" || args[1] == "unlock" || args[1] == "locks") {
+    // Direct CLI subcommands: `sh2 lock|unlock|locks|with|profile|profiles|gen|gens ...`
+    if len(args) >= 2 && (args[1] == "lock" || args[1] == "unlock" || args[1] == "locks" || args[1] == "with" || args[1] == "profile" || args[1] == "profiles" || args[1] == "gen" || args[1] == "gens") {
         let cli_conn = match db.open_db!(db_path) {
             Result.Ok(d) => d,
             Result.Err(e) => {
@@ -3546,6 +4156,7 @@ fn main!() -> i64 {
             data_dir: data_dir,
             tape_mode: tape.TapeMode.Off,
             active_sandbox: Option.None,
+            active_profile: Option.None,
             web_srv: Option.None,
             session_id: "cli",
             author_kind: "human",
@@ -3569,13 +4180,39 @@ fn main!() -> i64 {
             _handle_locks_cmd!(cli_st)
         } else if args[1] == "unlock" {
             _handle_unlock_cmd!(cli_st, sub_toks)
-        } else {
+        } else if args[1] == "lock" {
             _handle_lock_cmd!(cli_st, sub_toks)
+        } else if args[1] == "profiles" {
+            _handle_profiles_list!(cli_st)
+        } else if args[1] == "profile" {
+            _handle_profile_cmd!(cli_st, sub_toks)
+        } else if args[1] == "gens" {
+            _handle_gens_list!(cli_st)
+        } else if args[1] == "gen" {
+            _handle_gen_cmd!(cli_st, sub_toks)
+        } else {
+            // sh2 with <profile> [--] <cmd...>
+            if len(args) < 4 {
+                Io.eprintln!("usage: sh2 with <profile> -- <cmd...>")
+                return 1
+            }
+            let pname = args[2]
+            var cmd_parts: [str] = []
+            var k = if args[3] == "--" { 4 } else { 3 }
+            while k < len(args) {
+                cmd_parts = push(cmd_parts, args[k])
+                k += 1
+            }
+            if len(cmd_parts) == 0 {
+                Io.eprintln!("usage: sh2 with <profile> -- <cmd...>")
+                return 1
+            }
+            let raw_cmd = Str.join(cmd_parts, " ")
+            _handle_with_cmd!(cli_st, ":with ${pname} -- ${raw_cmd}")
         }
         return res_st.last_status
     }
     var one_shot = ""
-    var sandbox_flag = ""
     var standalone_web_port = 0
     var i = 1
     while i < len(args) {
@@ -3585,7 +4222,7 @@ fn main!() -> i64 {
             return 0
         }
         if a == "--version" {
-            Io.println!("sh2 0.0.5 (Taza)")
+            Io.println!("sh2 0.0.6 (Taza)")
             return 0
         }
         if a == "--db" && i + 1 < len(args) {
@@ -3595,11 +4232,6 @@ fn main!() -> i64 {
         }
         if a == "--cache" && i + 1 < len(args) {
             tape_path = args[i + 1]
-            i += 2
-            continue
-        }
-        if a == "--sandbox" && i + 1 < len(args) {
-            sandbox_flag = args[i + 1]
             i += 2
             continue
         }
@@ -3668,6 +4300,7 @@ fn main!() -> i64 {
         data_dir: data_dir,
         tape_mode: tape.TapeMode.Off,
         active_sandbox: Option.None,
+        active_profile: Option.None,
         web_srv: Option.None,
         session_id: "sh2-${Os.pid!()}-${Time.now_ms!()}",
         author_kind: runner.detect_author!(interactive),
@@ -3684,33 +4317,6 @@ fn main!() -> i64 {
         exit_code: 0,
     }
     st = _apply_project_env!(st)
-    if sandbox_flag != "" {
-        let sb_res = match sandbox.find_live_sandbox!(st.conn, sandbox_flag) {
-            Option.Some(_) => sandbox.resume_sandbox!(st.conn, sandbox_flag),
-            Option.None => {
-                let origin_cwd = Os.cwd!()
-                let root_path = if st.cfg.root != "" {
-                    st.cfg.root
-                } else {
-                    origin_cwd
-                }
-                sandbox.create_sandbox!(st.conn, st.data_dir, root_path, origin_cwd, st.home, sandbox_flag, st.cfg.sandbox)
-            },
-        }
-        match sb_res {
-            Result.Ok(sb) => {
-                let _ = Os.chdir!(sb.sandbox_path)
-                st = ShellState {
-                    ..st,
-                    active_sandbox: Option.Some(sb),
-                }
-            },
-            Result.Err(e) => {
-                Io.eprintln!("sh2 --sandbox: ${e}")
-                return 1
-            },
-        }
-    }
     if home != "" {
         let rc_path = home + "/.sh2rc"
         if Fs.is_file!(rc_path) {
@@ -3745,7 +4351,10 @@ fn main!() -> i64 {
     while !st.should_exit {
         if interactive {
             let mode_badge = match st.active_sandbox {
-                Option.Some(sb) => "[SANDBOX:${sb.name}]",
+                Option.Some(sb) => {
+                    let short_n = if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name }
+                    "[LANE:${short_n}]"
+                },
                 Option.None => match st.tape_mode {
                     tape.TapeMode.Recording(_) => "[REC]",
                     tape.TapeMode.Replaying(_) => "[REPLAY]",
@@ -3772,9 +4381,16 @@ fn main!() -> i64 {
                 }
             }
             let lock_badge = if enf_cnt > 0 { "[locked: ${enf_cnt}]" } else { "" }
+            let prof_badge = match st.active_profile {
+                Option.Some(mc) => "[PROFILE:${mc.profile.name}]",
+                Option.None => "",
+            }
             var badge_parts: [str] = []
             if mode_badge != "" {
                 badge_parts = push(badge_parts, mode_badge)
+            }
+            if prof_badge != "" {
+                badge_parts = push(badge_parts, prof_badge)
             }
             if lock_badge != "" {
                 badge_parts = push(badge_parts, lock_badge)
@@ -3815,9 +4431,14 @@ fn main!() -> i64 {
         Option.Some(sb) => {
             let _ = sandbox.leave_sandbox!(st.conn, sb)
             if interactive {
-                Io.eprintln!("sh2: detached sandbox '${sb.name}' (resume later with ':sandbox resume ${sb.name}').")
+                let short_n = if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name }
+                Io.eprintln!("sh2: detached lane '${short_n}' (re-enter later with ':lane enter ${short_n}').")
             }
         },
+        Option.None => {},
+    }
+    match st.active_profile {
+        Option.Some(mc) => closure.cleanup_closure!(mc),
         Option.None => {},
     }
     match st.web_srv {

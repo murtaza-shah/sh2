@@ -1,0 +1,304 @@
+import std.Array
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Str
+import std.Time
+import closure
+import closure_core
+import config
+import drv_core
+import locks_core
+import runner
+import sandbox_core
+
+pub table DrvCache {
+    id: i64 primary_key autoincrement,
+    drv_hash: str,
+    task_name: str,
+    cmd: str,
+    root_path: str,
+    exit_code: i64,
+    stdout_plain: str,
+    outputs_json: str,
+    input_count: i64,
+    duration_ms: i64,
+    created_at: i64,
+}
+
+pub struct DrvOutcome {
+    hit: bool,
+    drv_hash: str,
+    input_count: i64,
+    restored_outputs: i64,
+    run_res: runner.RunResult,
+}
+
+const MODE_EXEC = 493 // 0o755
+
+pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS DrvCache (id INTEGER PRIMARY KEY AUTOINCREMENT, drv_hash TEXT NOT NULL UNIQUE, task_name TEXT NOT NULL, cmd TEXT NOT NULL, root_path TEXT NOT NULL, exit_code INTEGER NOT NULL, stdout_plain TEXT NOT NULL, outputs_json TEXT NOT NULL, input_count INTEGER NOT NULL, duration_ms INTEGER NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_drv_created ON DrvCache(created_at DESC)")?
+    return Result.Ok(0)
+}
+
+fn _skip_walk_dir(name: str) -> bool {
+    return name == ".git" || name == ".sh2" || name == "node_modules" || name == "target" || name == ".venv" || name == "venv" || name == "__pycache__" || name == ".cache"
+}
+
+fn _walk_files_rec!(root: str, rel_dir: str, out_in: [str], limit: i64) -> [str] {
+    if len(out_in) >= limit {
+        return out_in
+    }
+    let dir_path = if rel_dir == "" { root } else { "${root}/${rel_dir}" }
+    let entries = match Fs.read_dir!(dir_path) {
+        Result.Ok(es) => Array.sort_str(es),
+        Result.Err(_) => return out_in,
+    }
+    var out = out_in
+    for name in entries {
+        if len(out) >= limit {
+            break
+        }
+        let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
+        let full = "${root}/${rel}"
+        if Fs.is_dir!(full) {
+            if !_skip_walk_dir(name) {
+                out = _walk_files_rec!(root, rel, out, limit)
+            }
+        } else if Fs.is_file!(full) {
+            out = push(out, rel)
+        }
+    }
+    return out
+}
+
+fn _parent_of(path: str) -> str {
+    var i = len(path) - 1
+    while i >= 0 {
+        if Str.byte_at(path, i) == 47 {
+            if i == 0 { return "/" }
+            return Str.substr(path, 0, i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+fn _blob_path(data_dir: str, hash: str) -> str {
+    return "${data_dir}/blobs/${hash}"
+}
+
+fn _store_blob!(data_dir: str, src: str, hash: str) -> Result<bool, str> {
+    let _ = Fs.mkdir_all!("${data_dir}/blobs")?
+    let dst = _blob_path(data_dir, hash)
+    if !Fs.is_file!(dst) {
+        let _ = Fs.copy!(src, dst)?
+    }
+    return Result.Ok(true)
+}
+
+fn _is_executable!(path: str) -> bool {
+    match Os.exec!("test", ["-x", path]) {
+        Result.Ok(r) => return r.status == 0,
+        Result.Err(_) => return false,
+    }
+}
+
+fn _restore_artifacts!(data_dir: str, root_path: str, artifacts: [drv_core.OutputArtifact]) -> Result<i64, str> {
+    // First verify every required blob exists before mutating any destination file
+    for art in artifacts {
+        if !sandbox_core.is_safe_rel_path(art.rel_path) {
+            return Result.Err("unsafe artifact path '${art.rel_path}'")
+        }
+        if !Fs.is_file!(_blob_path(data_dir, art.hash)) {
+            return Result.Err("missing cached artifact blob for '${art.rel_path}'")
+        }
+    }
+    var restored = 0
+    for art in artifacts {
+        let dst = "${root_path}/${art.rel_path}"
+        let par = _parent_of(dst)
+        if par != "" {
+            let _ = Fs.mkdir_all!(par)?
+        }
+        let _ = Fs.copy!(_blob_path(data_dir, art.hash), dst)?
+        if art.is_exec {
+            let _ = Fs.chmod!(dst, MODE_EXEC)
+        }
+        restored += 1
+    }
+    return Result.Ok(restored)
+}
+
+fn _capture_artifacts!(data_dir: str, root_path: str, output_pats: [str]) -> Result<[drv_core.OutputArtifact], str> {
+    var out: [drv_core.OutputArtifact] = []
+    for raw_p in output_pats {
+        let rel = locks_core.normalize_lock_rel(raw_p)
+        if !sandbox_core.is_safe_rel_path(rel) {
+            continue
+        }
+        let full = "${root_path}/${rel}"
+        if Fs.is_file!(full) {
+            let data = Fs.read_file!(full)?
+            let sz = match Fs.size!(full) {
+                Result.Ok(s) => s,
+                Result.Err(_) => len(data),
+            }
+            let h = sandbox_core.content_hash(data)
+            let _ = _store_blob!(data_dir, full, h)?
+            out = push(out, drv_core.OutputArtifact {
+                rel_path: rel,
+                hash: h,
+                size: sz,
+                is_exec: _is_executable!(full),
+            })
+        }
+    }
+    return Result.Ok(out)
+}
+
+// Compute the current derivation hash + matched input count for a task or ad-hoc spec.
+pub fn compute_current_drv!(
+    root_path: str,
+    cmd: str,
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+) -> Result<(str, i64), str> {
+    let all_rels = _walk_files_rec!(root_path, "", [], 12000)
+    let matched = drv_core.match_input_files(all_rels, inputs)
+    var input_entries: [(str, str)] = []
+    for rel in matched {
+        let full = "${root_path}/${rel}"
+        match Fs.read_file!(full) {
+            Result.Ok(data) => {
+                input_entries = push(input_entries, (rel, sandbox_core.content_hash(data)))
+            },
+            Result.Err(_) => {},
+        }
+    }
+    var env_pairs: [(str, str)] = []
+    for k in env_keys {
+        env_pairs = push(env_pairs, (k, Os.env!(k)))
+    }
+    let prof_key = match profile_opt {
+        Option.Some(p) => closure_core.closure_key(p),
+        Option.None => "",
+    }
+    let h = drv_core.compute_drv_hash(cmd, prof_key, env_pairs, input_entries, outputs)
+    return Result.Ok((h, len(input_entries)))
+}
+
+// Execute a command/task with input-addressed derivation caching (restoring cached output blobs on hit!).
+pub fn run_derivation!(
+    conn: Db.Db,
+    data_dir: str,
+    root_path: str,
+    cwd: str,
+    host_home: str,
+    task_name: str,
+    cmd: str,
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+    fresh: bool,
+    stream_to_stdout: bool,
+) -> Result<DrvOutcome, str> {
+    let _ = ensure_tables!(conn)?
+    let (drv_hash, input_count) = compute_current_drv!(root_path, cmd, inputs, outputs, env_keys, profile_opt)?
+
+    if !fresh {
+        let rows = sql(conn) { SELECT * FROM DrvCache WHERE drv_hash = $drv_hash LIMIT 1 }
+        if len(rows) > 0 {
+            let row = rows[0]
+            let arts = match from_json<[drv_core.OutputArtifact]>(row.outputs_json) {
+                Result.Ok(a) => a,
+                Result.Err(_) => [],
+            }
+            match _restore_artifacts!(data_dir, root_path, arts) {
+                Result.Ok(restored) => {
+                    return Result.Ok(DrvOutcome {
+                        hit: true,
+                        drv_hash: drv_hash,
+                        input_count: input_count,
+                        restored_outputs: restored,
+                        run_res: runner.RunResult {
+                            exit_code: row.exit_code,
+                            duration_ms: 0,
+                            raw_out: row.stdout_plain,
+                            plain_out: row.stdout_plain,
+                            from_cache: true,
+                        },
+                    })
+                },
+                Result.Err(_) => {
+                    // Output blob was GC'd or missing -> fall through and rebuild cleanly!
+                },
+            }
+        }
+    }
+
+    // Cache miss -> execute command (inside hermetic closure if profile_opt is Some!)
+    let run_res = match profile_opt {
+        Option.Some(prof) => {
+            let mc = closure.materialize_closure!(data_dir, prof, host_home)?
+            defer closure.cleanup_closure!(mc)
+            let wrapped = closure.build_hermetic_cmd!(cmd, mc, Map.new())
+            if stream_to_stdout {
+                runner.run_pty!(wrapped, true)?
+            } else {
+                let empty_env: Map<str, str> = Map.new()
+                runner.run_pty_with_opts!(wrapped, cwd, empty_env, [])?
+            }
+        },
+        Option.None => {
+            if stream_to_stdout {
+                runner.run_pty!(cmd, true)?
+            } else {
+                let empty_env: Map<str, str> = Map.new()
+                runner.run_pty_with_opts!(cmd, cwd, empty_env, [])?
+            }
+        },
+    }
+
+    // Persist successful (exit 0) derivation + output blobs
+    if run_res.exit_code == 0 {
+        let arts = _capture_artifacts!(data_dir, root_path, outputs)?
+        let ojson = to_json(arts)
+        let plain = if len(run_res.plain_out) > 131072 {
+            Str.substr(run_res.plain_out, 0, 131072)
+        } else {
+            run_res.plain_out
+        }
+        let now = Time.now_ms!()
+        let code = run_res.exit_code
+        let dur = run_res.duration_ms
+        let _ = sql(conn) { DELETE FROM DrvCache WHERE drv_hash = $drv_hash }
+        let _ = sql(conn) { INSERT INTO DrvCache(drv_hash, task_name, cmd, root_path, exit_code, stdout_plain, outputs_json, input_count, duration_ms, created_at) VALUES($drv_hash, $task_name, $cmd, $root_path, $code, $plain, $ojson, $input_count, $dur, $now) }
+    }
+
+    return Result.Ok(DrvOutcome {
+        hit: false,
+        drv_hash: drv_hash,
+        input_count: input_count,
+        restored_outputs: 0,
+        run_res: run_res,
+    })
+}
+
+pub fn list_derivations!(conn: Db.Db, limit: i64) -> [DrvCache] {
+    let _ = ensure_tables!(conn)
+    return sql(conn) { SELECT * FROM DrvCache ORDER BY created_at DESC LIMIT $limit }
+}
+
+pub fn clear_derivations!(conn: Db.Db) -> Result<i64, str> {
+    let _ = ensure_tables!(conn)?
+    let rows = sql(conn) { SELECT * FROM DrvCache }
+    let n = len(rows)
+    let _ = sql(conn) { DELETE FROM DrvCache }
+    return Result.Ok(n)
+}

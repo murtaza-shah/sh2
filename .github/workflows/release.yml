@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.5)'
+        description: 'Release tag (e.g. v0.0.6)'
         required: true
-        default: 'v0.0.5'
+        default: 'v0.0.6'
 
 permissions: {}
 
@@ -132,7 +132,7 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## sh2 ${RELEASE_TAG}
 
-          A Taza-powered pass-through shell with real PTY execution, automatic \`@last\` capture & typed entities (\`:entities\`, \`Ctrl+Y\`), context-aware actions (\`:act\`, \`Ctrl+G\`), format-aware lenses (\`:lens\`, \`Ctrl+O\`), live pure \`|>\` previews, background jobs & differential \`:watch\`, worktree-backed agent cockpit (\`:lane\`, \`:lane branch\`, \`:approvals\`) with non-git sandbox fallback & \`:try\`/\`:undo\`, toggleable agent file locks (\`:lock\`, \`:unlock --for 15m\`, \`:lock verify\`, \`:lock restore\`, \`sh2 lock --gate\`), SQLite history & provenance, \`par\`, \`:record\`/\`:replay\`, \`sh2.toml\` guardrails & \`:flow\` workflows, and live \`:web\` companion.
+          A Taza-powered pass-through shell with real PTY execution, automatic \`@last\` capture & typed entities (\`:entities\`, \`Ctrl+Y\`), context-aware actions (\`:act\`, \`Ctrl+G\`), format-aware lenses (\`:lens\`, \`Ctrl+O\`), live pure \`|>\` previews, background jobs & differential \`:watch\`, unified git-worktree/copy \`:lane\` cockpit (interactive & background, \`:lane branch\`, \`:approvals\`), Nix-inspired **hermetic agent closures** (\`[profiles.<name>]\`, \`:profile enter|leave\`, \`:with\`, \`sh2 with\`, \`allow_write\`/\`read_only\`/\`require\` gates), **input-addressed task & cache derivations** (\`[tasks.<name>]\`, \`cache --inputs\`, \`:drv\`, blob-restored outputs), **immutable workspace generations** (\`:gens\`, \`:gen save|switch|diff|gc\`), toggleable **agent file locks** (\`:lock\`, \`:unlock --for 15m\`, \`sh2 lock --gate\`), SQLite history & provenance, \`par\`, \`:flow\` workflows, and live \`:web\` companion.
 
           ### Install \`sh2\` (macOS Apple Silicon)
 

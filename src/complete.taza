@@ -211,7 +211,7 @@ pub fn stage_completions(prefix: str) -> [str] {
 }
 
 pub fn builtin_completions(prefix: str, tasks: Map<str, str>, aliases: Map<str, str>) -> [str] {
-    let builtins = [":act", ":approvals", ":approve", ":cache", ":checkpoint", ":deny", ":dry", ":e", ":entities", ":flow", ":guards", ":help", ":history", ":job", ":jobs", ":lane", ":lanes", ":lens", ":lock", ":locks", ":record", ":redo", ":replay", ":sandbox", ":sb", ":sql", ":tasks", ":try", ":undo", ":unlock", ":watch", ":web", "alias", "cache", "cd", "diff", "exit", "export", "par", "source", "unalias", "unset", "z"]
+    let builtins = [":act", ":approvals", ":approve", ":cache", ":checkpoint", ":deny", ":drv", ":dry", ":e", ":entities", ":flow", ":gen", ":gens", ":guards", ":help", ":history", ":job", ":jobs", ":lane", ":lanes", ":lens", ":lock", ":locks", ":profile", ":profiles", ":record", ":redo", ":replay", ":sql", ":tasks", ":try", ":undo", ":unlock", ":watch", ":web", ":with", "alias", "cache", "cd", "diff", "exit", "export", "par", "source", "unalias", "unset", "z"]
     var seen: Set<str> = Set.new()
     var out: [str] = []
     for b in builtins {
@@ -693,12 +693,12 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
             }
         }
     } else if before_trim == ":lane" || before_trim == ":lanes" {
-        for sub in ["apply", "branch", "diff", "drop", "enter", "help", "list", "log", "new"] {
+        for sub in ["apply", "branch", "diff", "drop", "enter", "help", "leave", "list", "log", "new", "reset"] {
             if Str.starts_with(sub, token) {
                 cands = push(cands, sub)
             }
         }
-    } else if before_trim == ":lane diff" || before_trim == ":lane log" || before_trim == ":lane enter" || before_trim == ":lane apply" || before_trim == ":lane branch" || before_trim == ":lane drop" {
+    } else if before_trim == ":lane diff" || before_trim == ":lane log" || before_trim == ":lane enter" || before_trim == ":lane apply" || before_trim == ":lane branch" || before_trim == ":lane reset" || before_trim == ":lane drop" {
         for l in cockpit.list_live_lanes!(conn) {
             if Str.starts_with(l.name, token) {
                 cands = push(cands, l.name)
@@ -710,22 +710,34 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
                 cands = push(cands, sub)
             }
         }
+    } else if before_trim == ":profile" {
+        for sub in ["enter", "help", "leave", "list", "show"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
+            }
+        }
+    } else if before_trim == ":profile show" || before_trim == ":profile enter" || before_trim == ":with" {
+        for nm in Array.sort_str(Map.keys(cfg.profiles)) {
+            if Str.starts_with(nm, token) {
+                cands = push(cands, nm)
+            }
+        }
     } else if before_trim == ":cache" {
         for sub in ["clear", "list", "prune", "stats"] {
             if Str.starts_with(sub, token) {
                 cands = push(cands, sub)
             }
         }
-    } else if before_trim == ":sandbox" || before_trim == ":sb" {
-        for sub in ["commit", "detach", "diff", "discard", "help", "leave", "list", "reset", "resume", "start", "status"] {
+    } else if before_trim == ":drv" {
+        for sub in ["clear", "help", "list", "stats"] {
             if Str.starts_with(sub, token) {
                 cands = push(cands, sub)
             }
         }
-    } else if before_trim == ":sandbox resume" || before_trim == ":sb resume" || before_trim == ":sandbox diff" || before_trim == ":sb diff" || before_trim == ":sandbox commit" || before_trim == ":sb commit" || before_trim == ":sandbox discard" || before_trim == ":sb discard" || before_trim == ":sandbox status" || before_trim == ":sb status" {
-        for sb in sandbox.list_live_sandboxes!(conn) {
-            if Str.starts_with(sb.name, token) {
-                cands = push(cands, sb.name)
+    } else if before_trim == ":gen" {
+        for sub in ["diff", "gc", "help", "list", "save", "switch"] {
+            if Str.starts_with(sub, token) {
+                cands = push(cands, sub)
             }
         }
     } else if before_trim == ":undo" {

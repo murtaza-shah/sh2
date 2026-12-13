@@ -1,0 +1,226 @@
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Prop
+import std.Str
+import std.Test
+import config
+import db
+import drv
+import drv_core
+
+// ==================== 1. PURE PROPERTY-BASED TESTS ====================
+
+fn test_prop_drv_hash_determinism_and_sensitivity!() -> void {
+    let g = Prop.zip3(
+        Prop.str_lower(2, 10),
+        Prop.str_lower(2, 10),
+        Prop.str_lower(2, 10),
+    )
+    Prop.for_all!("compute_drv_hash is order-independent and sensitive to input/env/cmd changes", g, |t| {
+        let h_a = t.0
+        let h_b = t.1
+        let env_v = t.2
+        // Order independence
+        let d1 = drv_core.compute_drv_hash("taza test", "p1", [("E1", env_v), ("E2", "x")], [("src/a.taza", h_a), ("src/b.taza", h_b)], ["dist/bin"])
+        let d2 = drv_core.compute_drv_hash("taza test", "p1", [("E2", "x"), ("E1", env_v)], [("src/b.taza", h_b), ("src/a.taza", h_a)], ["dist/bin"])
+        if d1 != d2 {
+            return false
+        }
+        // Sensitivity to input content, env value, command, and output list
+        let d_in = drv_core.compute_drv_hash("taza test", "p1", [("E1", env_v), ("E2", "x")], [("src/a.taza", h_a + "!"), ("src/b.taza", h_b)], ["dist/bin"])
+        let d_env = drv_core.compute_drv_hash("taza test", "p1", [("E1", env_v + "!"), ("E2", "x")], [("src/a.taza", h_a), ("src/b.taza", h_b)], ["dist/bin"])
+        let d_cmd = drv_core.compute_drv_hash("taza check", "p1", [("E1", env_v), ("E2", "x")], [("src/a.taza", h_a), ("src/b.taza", h_b)], ["dist/bin"])
+        let d_out = drv_core.compute_drv_hash("taza test", "p1", [("E1", env_v), ("E2", "x")], [("src/a.taza", h_a), ("src/b.taza", h_b)], ["dist/other"])
+        d1 != d_in && d1 != d_env && d1 != d_cmd && d1 != d_out
+    })
+
+    // Config parser parses [tasks.<name>] cleanly and registers cmd in tasks map too
+    let toml = "[tasks.build]\ncmd = \"cc main.c -o dist/app\"\ninputs = [\"src/**\", \"Makefile\"]\noutputs = [\"dist/app\"]\nenv = [\"CC\"]\nprofile = \"ci\"\n"
+    let cfg = config.parse_config("/repo", toml)
+    Test.assert_eq!(Map.get(cfg.tasks, "build"), Option.Some("cc main.c -o dist/app"), "task shortcut registered")
+    match Map.get(cfg.task_defs, "build") {
+        Option.Some(td) => {
+            Test.assert_eq!(td.inputs, ["src/**", "Makefile"], "inputs parsed")
+            Test.assert_eq!(td.outputs, ["dist/app"], "outputs parsed")
+            Test.assert_eq!(td.env_keys, ["CC"], "env parsed")
+            Test.assert_eq!(td.profile, "ci", "profile parsed")
+        },
+        Option.None => Test.fail!("expected TaskDef for build"),
+    }
+}
+
+// ==================== 2. STATEFUL DERIVATION CACHE MBT ====================
+
+pub enum DrvStep {
+    EditMatched(str),
+    EditUnmatched(str),
+    DeleteOutput,
+    RunBuild(bool), // bool = fresh
+    ClearCache,
+}
+
+fn test_mbt_drv_cache_and_artifact_restore!() -> void {
+    let g_steps = Prop.array_of(
+        Prop.one_of([
+            Prop.map(Prop.one_of_vals(["v1", "v2", "v3"]), |s| DrvStep.EditMatched(s)),
+            Prop.map(Prop.one_of_vals(["doc1", "doc2"]), |s| DrvStep.EditUnmatched(s)),
+            Prop.just(DrvStep.DeleteOutput),
+            Prop.map(Prop.one_of_vals([false, false, false, true]), |f| DrvStep.RunBuild(f)),
+            Prop.just(DrvStep.ClearCache),
+        ]),
+        2,
+        10,
+    )
+    let tmp = match Fs.temp_dir!("sh2-drv-mbt-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let cfg = Prop.Config {
+        cases: 12,
+        seed: 2026,
+        max_shrinks: 20,
+        max_discards: 60,
+        max_steps: 10,
+    }
+    var run_id = 0
+    Prop.for_all_with!("derivation cache MBT: hits on unchanged inputs, restores deleted outputs, misses on matched edits", cfg, g_steps, |steps| {
+        run_id += 1
+        let repo = "${tmp}/r${run_id}"
+        let data_dir = "${tmp}/d${run_id}"
+        let _ = Fs.mkdir_all!("${repo}/src")
+        let _ = Fs.mkdir_all!(data_dir)
+        let _ = Fs.write_file!("${repo}/src/in.txt", "v0")
+        let _ = Fs.write_file!("${repo}/README.md", "doc0")
+
+        let conn = match db.open_db!(":memory:") {
+            Result.Ok(c) => c,
+            Result.Err(e) => return Prop.Verdict.Fail("db: ${e}"),
+        }
+        let _ = drv.ensure_tables!(conn)
+
+        var cur_in = "v0"
+        var cached_inputs: Map<str, str> = Map.new() // input_val -> expected output content
+        let build_cmd = "mkdir -p dist && printf 'built:%s' \"$(cat src/in.txt)\" > dist/out.txt && printf 'OK:%s\n' \"$(cat src/in.txt)\""
+
+        for step in steps {
+            match step {
+                DrvStep.EditMatched(v) => {
+                    let _ = Fs.write_file!("${repo}/src/in.txt", v)
+                    cur_in = v
+                },
+                DrvStep.EditUnmatched(d) => {
+                    let _ = Fs.write_file!("${repo}/README.md", d)
+                },
+                DrvStep.DeleteOutput => {
+                    if Fs.exists!("${repo}/dist/out.txt") {
+                        let _ = Fs.remove!("${repo}/dist/out.txt")
+                    }
+                },
+                DrvStep.ClearCache => {
+                    let _ = drv.clear_derivations!(conn)
+                    cached_inputs = Map.new()
+                },
+                DrvStep.RunBuild(fresh) => {
+                    let should_hit = !fresh && Map.get(cached_inputs, cur_in) != Option.None
+                    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", build_cmd, ["src/**"], ["dist/out.txt"], [], Option.None, fresh, false) {
+                        Result.Ok(out) => {
+                            if out.hit != should_hit {
+                                return Prop.Verdict.Fail("hit mismatch: got ${out.hit}, expected ${should_hit} for input=${cur_in}, fresh=${fresh}")
+                            }
+                            let want_art = "built:${cur_in}"
+                            match Fs.read_file!("${repo}/dist/out.txt") {
+                                Result.Ok(actual) => if actual != want_art {
+                                    return Prop.Verdict.Fail("artifact mismatch: got '${actual}', want '${want_art}'")
+                                },
+                                Result.Err(e) => return Prop.Verdict.Fail("missing dist/out.txt after build: ${e}"),
+                            }
+                            cached_inputs = Map.set(cached_inputs, cur_in, want_art)
+                        },
+                        Result.Err(e) => return Prop.Verdict.Fail("run_derivation failed: ${e}"),
+                    }
+                },
+            }
+        }
+        Prop.Verdict.Pass
+    })
+}
+
+// ==================== 3. REAL E2E: INPUT HASHING, UNRELATED EDITS, ARTIFACT RESTORE & ENV SENSITIVITY ====================
+
+fn test_drv_e2e_outputs_and_env_invalidation!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let repo = "${tmp}/repo"
+    let data_dir = "${tmp}/data"
+    let counter_file = "${tmp}/runs.log"
+    let _ = Fs.mkdir_all!("${repo}/src")
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.write_file!("${repo}/src/main.txt", "hello")
+    let _ = Fs.write_file!("${repo}/README.md", "docs v1")
+    let _ = Os.set_env!("SH2_DRV_E2E_FLAG", "opt0")
+
+    let conn = match db.open_db!(":memory:") {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("db failed: ${e}")
+            return
+        },
+    }
+    let _ = drv.ensure_tables!(conn)
+
+    let cmd = "printf 'x\\n' >> '${counter_file}' && mkdir -p dist && printf '%s:%s' \"$(cat src/main.txt)\" \"$SH2_DRV_E2E_FLAG\" > dist/art.txt && printf 'done\\n'"
+
+    // 1. First run -> miss (executes once)
+    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", cmd, ["src/**"], ["dist/art.txt"], ["SH2_DRV_E2E_FLAG"], Option.None, false, false) {
+        Result.Ok(o1) => {
+            Test.assert_true!(!o1.hit, "first run is cache miss")
+            Test.assert_eq!(Fs.read_file!("${repo}/dist/art.txt"), Result.Ok("hello:opt0"), "artifact built")
+        },
+        Result.Err(e) => Test.fail!("run 1 failed: ${e}"),
+    }
+
+    // 2. Edit unrelated README.md AND delete dist/art.txt -> MUST HIT and restore dist/art.txt without re-running!
+    let _ = Fs.write_file!("${repo}/README.md", "docs v2")
+    let _ = Fs.remove!("${repo}/dist/art.txt")
+    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", cmd, ["src/**"], ["dist/art.txt"], ["SH2_DRV_E2E_FLAG"], Option.None, false, false) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit, "unrelated edit + deleted output still hits derivation cache")
+            Test.assert_eq!(o2.restored_outputs, 1, "restored 1 output artifact from blobs/")
+            Test.assert_eq!(Fs.read_file!("${repo}/dist/art.txt"), Result.Ok("hello:opt0"), "restored artifact matches exactly")
+        },
+        Result.Err(e) => Test.fail!("run 2 failed: ${e}"),
+    }
+    let runs_after_2 = match Fs.read_file!(counter_file) {
+        Result.Ok(s) => len(Str.lines(Str.trim(s))),
+        Result.Err(_) => 0,
+    }
+    Test.assert_eq!(runs_after_2, 1, "underlying command ran only once after cache hit")
+
+    // 3. Change declared env var SH2_DRV_E2E_FLAG -> MUST MISS and rebuild!
+    let _ = Os.set_env!("SH2_DRV_E2E_FLAG", "opt2")
+    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", cmd, ["src/**"], ["dist/art.txt"], ["SH2_DRV_E2E_FLAG"], Option.None, false, false) {
+        Result.Ok(o3) => {
+            Test.assert_true!(!o3.hit, "changing declared env var invalidates derivation cache")
+            Test.assert_eq!(Fs.read_file!("${repo}/dist/art.txt"), Result.Ok("hello:opt2"), "rebuilt artifact reflects new env")
+        },
+        Result.Err(e) => Test.fail!("run 3 failed: ${e}"),
+    }
+}

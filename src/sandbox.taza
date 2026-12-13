@@ -170,6 +170,9 @@ fn _walk_manifest_rec!(root: str, rel_dir: str, include_git: bool, sb_cfg: confi
             continue
         }
         let full = root + "/" + rel
+        if data_dir != "" && full == data_dir {
+            continue
+        }
         if Fs.is_dir!(full) {
             let (next_out, next_bytes) = _walk_manifest_rec!(root, rel, include_git, sb_cfg, max_files, max_bytes, store_blobs, data_dir, out, total_bytes)?
             out = next_out

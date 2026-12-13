@@ -1,0 +1,207 @@
+import std.Array
+import std.Map
+import std.Set
+import std.Str
+import closure_core
+import config
+import locks_core
+import pipe
+import sandbox_core
+
+pub struct OutputArtifact {
+    rel_path: str,
+    hash: str,
+    size: i64,
+    is_exec: bool,
+}
+
+pub struct CacheInputsSpec {
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    cmd: str,
+    fresh: bool,
+}
+
+// Match candidate relative paths against a list of input glob/prefix patterns, returning sorted unique paths.
+pub fn match_input_files(all_rels: [str], patterns: [str]) -> [str] {
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    for rel in all_rels {
+        let clean = locks_core.normalize_lock_rel(rel)
+        if clean == "" || Set.has(seen, clean) {
+            continue
+        }
+        for pat_raw in patterns {
+            let pat = locks_core.normalize_lock_rel(pat_raw)
+            if pat != "" && (closure_core.glob_match(pat, clean) || locks_core.path_matches_lock(pat, clean)) {
+                seen = Set.add(seen, clean)
+                out = push(out, clean)
+                break
+            }
+        }
+    }
+    return Array.sort_str(out)
+}
+
+fn _cmp_str(a: str, b: str) -> i64 {
+    let na = len(a)
+    let nb = len(b)
+    let lim = if na < nb { na } else { nb }
+    var i = 0
+    while i < lim {
+        let ba = Str.byte_at(a, i)
+        let bb = Str.byte_at(b, i)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+        i += 1
+    }
+    return if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+// Compute a deterministic, order-independent content-addressed derivation hash from:
+//   - exact command string
+//   - optional profile closure key
+//   - declared env var (key, val) pairs
+//   - matched input file (rel_path, content_hash) pairs
+//   - declared output patterns (so adding a new output invalidates old cache entries!)
+pub fn compute_drv_hash(
+    cmd: str,
+    profile_key: str,
+    env_pairs: [(str, str)],
+    input_entries: [(str, str)],
+    output_paths: [str],
+) -> str {
+    let sorted_env = Array.sort_by(env_pairs, |a, b| _cmp_str(a.0, b.0))
+    let sorted_inputs = Array.sort_by(input_entries, |a, b| _cmp_str(a.0, b.0))
+    let sorted_outputs = Array.sort_str(output_paths)
+
+    var parts: [str] = [
+        "cmd:" + Str.trim(cmd),
+        "prof:" + profile_key,
+    ]
+    for ev in sorted_env {
+        parts = push(parts, "env:${ev.0}=${ev.1}")
+    }
+    for inp in sorted_inputs {
+        parts = push(parts, "in:${inp.0}=${inp.1}")
+    }
+    for out_p in sorted_outputs {
+        parts = push(parts, "out:${locks_core.normalize_lock_rel(out_p)}")
+    }
+    return sandbox_core.content_hash(Str.join(parts, "\n"))
+}
+
+pub fn short_drv_hash(h: str) -> str {
+    return if len(h) > 8 { Str.substr(h, 0, 8) } else { h }
+}
+
+pub fn split_csv_patterns(raw: str) -> [str] {
+    var out: [str] = []
+    for seg in Str.split(raw, ",") {
+        let t = Str.trim(seg)
+        if t != "" {
+            out = push(out, t)
+        }
+    }
+    return out
+}
+
+// Parse ad-hoc `cache --inputs "src/**,taza.toml" [--outputs "dist/app"] [--env "TAZA_CC"] [--fresh] <cmd...>`.
+// Returns Option.None if the line is a classic TTL `cache 5m <cmd>` (not `--inputs`).
+pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, str> {
+    let trimmed = Str.trim(raw_line)
+    let toks = pipe.tokenize(trimmed)
+    if len(toks) < 2 || toks[0] != "cache" {
+        return Result.Ok(Option.None)
+    }
+    if !Str.starts_with(toks[1], "--") {
+        return Result.Ok(Option.None)
+    }
+    var inputs: [str] = []
+    var outputs: [str] = []
+    var env_keys: [str] = []
+    var fresh = false
+    var i = 1
+    while i < len(toks) {
+        let t = toks[i]
+        if t == "--inputs" || t == "-i" {
+            if i + 1 >= len(toks) {
+                return Result.Err("cache --inputs requires comma-separated glob pattern(s)")
+            }
+            i += 1
+            inputs = inputs + split_csv_patterns(toks[i])
+        } else if Str.starts_with(t, "--inputs=") {
+            inputs = inputs + split_csv_patterns(Str.substr(t, 9, len(t) - 9))
+        } else if t == "--outputs" || t == "-o" {
+            if i + 1 >= len(toks) {
+                return Result.Err("cache --outputs requires comma-separated output path(s)")
+            }
+            i += 1
+            outputs = outputs + split_csv_patterns(toks[i])
+        } else if Str.starts_with(t, "--outputs=") {
+            outputs = outputs + split_csv_patterns(Str.substr(t, 10, len(t) - 10))
+        } else if t == "--env" {
+            if i + 1 >= len(toks) {
+                return Result.Err("cache --env requires comma-separated env var name(s)")
+            }
+            i += 1
+            env_keys = env_keys + split_csv_patterns(toks[i])
+        } else if Str.starts_with(t, "--env=") {
+            env_keys = env_keys + split_csv_patterns(Str.substr(t, 6, len(t) - 6))
+        } else if t == "--fresh" || t == "--no-cache" {
+            fresh = true
+        } else if t == "--" {
+            i += 1
+            break
+        } else if Str.starts_with(t, "-") {
+            return Result.Err("unknown cache derivation flag '${t}'")
+        } else {
+            break
+        }
+        i += 1
+    }
+    if len(inputs) == 0 {
+        return Result.Err("cache derivation requires --inputs \"<glob,...>\" <cmd>")
+    }
+    if i >= len(toks) {
+        return Result.Err("missing command after cache --inputs flags")
+    }
+    // Reconstruct trailing command preserving tokens
+    let cmd = Str.trim(Str.join(Array.drop(toks, i), " "))
+    if cmd == "" {
+        return Result.Err("missing command after cache --inputs flags")
+    }
+    return Result.Ok(Option.Some(CacheInputsSpec {
+        inputs: inputs,
+        outputs: outputs,
+        env_keys: env_keys,
+        cmd: cmd,
+        fresh: fresh,
+    }))
+}
+
+pub fn has_derivation_inputs(td: config.TaskDef) -> bool {
+    return len(td.inputs) > 0
+}
+
+expect {
+    let h1 = compute_drv_hash("taza test", "", [("A", "1"), ("B", "2")], [("src/a.taza", "ha"), ("src/b.taza", "hb")], ["dist/out"])
+    let h2 = compute_drv_hash("taza test", "", [("B", "2"), ("A", "1")], [("src/b.taza", "hb"), ("src/a.taza", "ha")], ["dist/out"])
+    h1 == h2
+}
+
+expect {
+    let matched = match_input_files(["README.md", "src/main.taza", "src/core/a.taza", "taza.toml"], ["src/**", "taza.toml"])
+    matched == ["src/core/a.taza", "src/main.taza", "taza.toml"]
+}
+
+expect {
+    match try_parse_cache_inputs("cache --inputs \"src/**,taza.toml\" --outputs dist/app taza build") {
+        Result.Ok(opt) => match opt {
+            Option.Some(s) => s.inputs == ["src/**", "taza.toml"] && s.outputs == ["dist/app"] && s.cmd == "taza build",
+            Option.None => false,
+        },
+        Result.Err(_) => false,
+    }
+}

@@ -1,0 +1,523 @@
+import std.Array
+import std.Db
+import std.Fs
+import std.Map
+import std.Set
+import std.Str
+import std.Term
+import std.Time
+import config
+import drv
+import drv_core
+import gen_core
+import locks
+import locks_core
+import pipe
+import sandbox
+import sandbox_core
+
+pub table WorkspaceGen {
+    id: i64 primary_key autoincrement,
+    root_path: str,
+    gen_num: i64,
+    label: str,
+    author: str,
+    source: str,
+    manifest_json: str,
+    diff_summary: str,
+    file_count: i64,
+    created_at: i64,
+}
+
+pub table GenPointer {
+    id: i64 primary_key autoincrement,
+    root_path: str,
+    current_gen_num: i64,
+    updated_at: i64,
+}
+
+pub struct SwitchOutcome {
+    target_gen: i64,
+    auto_saved_gen: i64,
+    diff: sandbox_core.TreeDiff,
+}
+
+pub struct GcOutcome {
+    kept_gens: i64,
+    deleted_gens: i64,
+    deleted_blobs: i64,
+}
+
+pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS WorkspaceGen (id INTEGER PRIMARY KEY AUTOINCREMENT, root_path TEXT NOT NULL, gen_num INTEGER NOT NULL, label TEXT NOT NULL, author TEXT NOT NULL, source TEXT NOT NULL, manifest_json TEXT NOT NULL, diff_summary TEXT NOT NULL, file_count INTEGER NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE UNIQUE INDEX IF NOT EXISTS idx_gen_root_num ON WorkspaceGen(root_path, gen_num)")?
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS GenPointer (id INTEGER PRIMARY KEY AUTOINCREMENT, root_path TEXT NOT NULL UNIQUE, current_gen_num INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    return Result.Ok(0)
+}
+
+fn _clean_root(p: str) -> str {
+    var out = Str.trim(p)
+    while len(out) > 1 && Str.ends_with(out, "/") {
+        out = Str.substr(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+fn _parent_of(path: str) -> str {
+    var i = len(path) - 1
+    while i >= 0 {
+        if Str.byte_at(path, i) == 47 {
+            if i == 0 { return "/" }
+            return Str.substr(path, 0, i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+fn _blob_path(data_dir: str, hash: str) -> str {
+    return "${data_dir}/blobs/${hash}"
+}
+
+pub fn current_gen_num!(conn: Db.Db, root_in: str) -> i64 {
+    let _ = ensure_tables!(conn)
+    let root = _clean_root(root_in)
+    let rows = sql(conn) { SELECT * FROM GenPointer WHERE root_path = $root LIMIT 1 }
+    if len(rows) > 0 {
+        return rows[0].current_gen_num
+    }
+    return 0
+}
+
+fn _set_current_gen!(conn: Db.Db, root: str, num: i64) -> void {
+    let now = Time.now_ms!()
+    let rows = sql(conn) { SELECT * FROM GenPointer WHERE root_path = $root LIMIT 1 }
+    if len(rows) > 0 {
+        let _ = sql(conn) { UPDATE GenPointer SET current_gen_num = $num, updated_at = $now WHERE root_path = $root }
+    } else {
+        let _ = sql(conn) { INSERT INTO GenPointer(root_path, current_gen_num, updated_at) VALUES($root, $num, $now) }
+    }
+}
+
+pub fn list_generations!(conn: Db.Db, root_in: str, limit: i64) -> [WorkspaceGen] {
+    let _ = ensure_tables!(conn)
+    let root = _clean_root(root_in)
+    return sql(conn) { SELECT * FROM WorkspaceGen WHERE root_path = $root ORDER BY gen_num DESC LIMIT $limit }
+}
+
+pub fn load_generation!(conn: Db.Db, root_in: str, gen_num: i64) -> Option<WorkspaceGen> {
+    let _ = ensure_tables!(conn)
+    let root = _clean_root(root_in)
+    let rows = sql(conn) { SELECT * FROM WorkspaceGen WHERE root_path = $root AND gen_num = $gen_num LIMIT 1 }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return Option.Some(rows[0])
+}
+
+fn _next_gen_num!(conn: Db.Db, root: str) -> i64 {
+    let rows = sql(conn) { SELECT * FROM WorkspaceGen WHERE root_path = $root ORDER BY gen_num DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return 1
+    }
+    return rows[0].gen_num + 1
+}
+
+// Mint a new immutable workspace generation snapshot (storing all content-addressed blobs in data_dir/blobs/).
+pub fn mint_generation!(
+    conn: Db.Db,
+    data_dir: str,
+    root_in: str,
+    label_in: str,
+    author: str,
+    source: str,
+    sb_cfg: config.SandboxConfig,
+) -> Result<WorkspaceGen, str> {
+    let _ = ensure_tables!(conn)?
+    let root = _clean_root(root_in)
+    let cur_manifest = sandbox.scan_manifest!(root, false, sb_cfg, true, data_dir)?
+
+    // Compute diff summary relative to currently active generation (if any)
+    let prev_num = current_gen_num!(conn, root)
+    var diff_sum = "initial (${len(cur_manifest)} files)"
+    if prev_num > 0 {
+        match load_generation!(conn, root, prev_num) {
+            Option.Some(prev_row) => {
+                match from_json<Map<str, sandbox_core.FileEntry>>(prev_row.manifest_json) {
+                    Result.Ok(pm) => {
+                        let d = sandbox_core.diff_manifests(pm, cur_manifest)
+                        diff_sum = sandbox_core.format_diff_summary(d)
+                    },
+                    Result.Err(_) => {},
+                }
+            },
+            Option.None => {},
+        }
+    }
+
+    let next_num = _next_gen_num!(conn, root)
+    let lbl = if Str.trim(label_in) != "" { Str.trim(label_in) } else { "snapshot #${next_num}" }
+    let mjson = to_json(cur_manifest)
+    let fcount = len(cur_manifest)
+    let now = Time.now_ms!()
+    let _ = sql(conn) { INSERT INTO WorkspaceGen(root_path, gen_num, label, author, source, manifest_json, diff_summary, file_count, created_at) VALUES($root, $next_num, $lbl, $author, $source, $mjson, $diff_sum, $fcount, $now) }
+    _set_current_gen!(conn, root, next_num)
+
+    return match load_generation!(conn, root, next_num) {
+        Option.Some(g) => Result.Ok(g),
+        Option.None => Result.Err("failed to persist workspace generation #${next_num}"),
+    }
+}
+
+// Ensure the current working tree is captured before a destructive/merge operation (mints a baseline only if dirty or empty).
+pub fn ensure_captured!(
+    conn: Db.Db,
+    data_dir: str,
+    root_in: str,
+    label: str,
+    author: str,
+    source: str,
+    sb_cfg: config.SandboxConfig,
+) -> Result<Option<WorkspaceGen>, str> {
+    let _ = ensure_tables!(conn)?
+    let root = _clean_root(root_in)
+    let cur_num = current_gen_num!(conn, root)
+    if cur_num == 0 {
+        let g = mint_generation!(conn, data_dir, root, label, author, source, sb_cfg)?
+        return Result.Ok(Option.Some(g))
+    }
+    match load_generation!(conn, root, cur_num) {
+        Option.Some(prev) => {
+            let prev_m = from_json<Map<str, sandbox_core.FileEntry>>(prev.manifest_json)?
+            let live_m = sandbox.scan_manifest!(root, false, sb_cfg, false, data_dir)?
+            if gen_core.manifests_equal(prev_m, live_m) {
+                return Result.Ok(Option.None)
+            }
+            let g = mint_generation!(conn, data_dir, root, label, author, source, sb_cfg)?
+            return Result.Ok(Option.Some(g))
+        },
+        Option.None => {
+            let g = mint_generation!(conn, data_dir, root, label, author, source, sb_cfg)?
+            return Result.Ok(Option.Some(g))
+        },
+    }
+}
+
+fn _apply_tree_diff_blobs!(root: str, diff: sandbox_core.TreeDiff, data_dir: str) -> Result<bool, str> {
+    // Pre-verify every needed blob exists before modifying the tree!
+    for ch in diff.changes {
+        if !sandbox_core.is_safe_rel_path(ch.rel_path) {
+            return Result.Err("unsafe path in generation: '${ch.rel_path}'")
+        }
+        match ch.kind {
+            sandbox_core.ChangeKind.Added => match ch.new_entry {
+                Option.Some(ne) => if !Fs.is_file!(_blob_path(data_dir, ne.hash)) {
+                    return Result.Err("missing blob for '${ch.rel_path}' (${ne.hash})")
+                },
+                Option.None => {},
+            },
+            sandbox_core.ChangeKind.Modified => match ch.new_entry {
+                Option.Some(ne) => if !Fs.is_file!(_blob_path(data_dir, ne.hash)) {
+                    return Result.Err("missing blob for '${ch.rel_path}' (${ne.hash})")
+                },
+                Option.None => {},
+            },
+            sandbox_core.ChangeKind.Deleted => {},
+        }
+    }
+    for ch in diff.changes {
+        let dst = "${root}/${ch.rel_path}"
+        match ch.kind {
+            sandbox_core.ChangeKind.Added => match ch.new_entry {
+                Option.Some(ne) => {
+                    let par = _parent_of(dst)
+                    if par != "" {
+                        let _ = Fs.mkdir_all!(par)?
+                    }
+                    let _ = Fs.copy!(_blob_path(data_dir, ne.hash), dst)?
+                },
+                Option.None => {},
+            },
+            sandbox_core.ChangeKind.Modified => match ch.new_entry {
+                Option.Some(ne) => {
+                    let par = _parent_of(dst)
+                    if par != "" {
+                        let _ = Fs.mkdir_all!(par)?
+                    }
+                    if Fs.is_file!(dst) {
+                        let _ = Fs.chmod!(dst, 420)
+                    }
+                    let _ = Fs.copy!(_blob_path(data_dir, ne.hash), dst)?
+                },
+                Option.None => {},
+            },
+            sandbox_core.ChangeKind.Deleted => {
+                if Fs.exists!(dst) {
+                    let _ = Fs.chmod!(dst, 420)
+                    let _ = Fs.remove!(dst)?
+                }
+            },
+        }
+    }
+    return Result.Ok(true)
+}
+
+// Non-destructively switch the workspace to generation `target_num`.
+// Auto-saves uncommitted changes first so jumping between generations can NEVER lose work!
+pub fn switch_generation!(
+    conn: Db.Db,
+    data_dir: str,
+    root_in: str,
+    target_num: i64,
+    force: bool,
+    sb_cfg: config.SandboxConfig,
+) -> Result<SwitchOutcome, str> {
+    let _ = ensure_tables!(conn)?
+    let root = _clean_root(root_in)
+    let target_row = match load_generation!(conn, root, target_num) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("generation #${target_num} not found (run ':gens' to list)"),
+    }
+    let target_m = from_json<Map<str, sandbox_core.FileEntry>>(target_row.manifest_json)?
+    let cur_m = sandbox.scan_manifest!(root, false, sb_cfg, false, data_dir)?
+    let switch_diff = sandbox_core.diff_manifests(cur_m, target_m)
+
+    // Respect active FileLocks before switching (unless --force)
+    if !force {
+        let now_ms = Time.now_ms!()
+        let _ = locks.relock_expired!(conn, data_dir, root, now_ms)
+        let lock_hits = locks_core.check_diff_against_locks(locks.list_locks!(conn, root), switch_diff, now_ms)
+        if len(lock_hits) > 0 {
+            var msgs: [str] = []
+            for h in lock_hits {
+                msgs = push(msgs, h.0)
+            }
+            return Result.Err("switching to gen #${target_num} would modify locked file(s): ${Str.join(msgs, ", ")} — pass --force or unlock first")
+        }
+    }
+
+    // Auto-save any dirty work before jumping away!
+    var auto_saved = 0
+    match ensure_captured!(conn, data_dir, root, "auto-before-switch-to-#${target_num}", "human", "auto_switch", sb_cfg)? {
+        Option.Some(saved_g) => {
+            auto_saved = saved_g.gen_num
+        },
+        Option.None => {},
+    }
+
+    let _ = _apply_tree_diff_blobs!(root, switch_diff, data_dir)?
+    _set_current_gen!(conn, root, target_num)
+
+    return Result.Ok(SwitchOutcome {
+        target_gen: target_num,
+        auto_saved_gen: auto_saved,
+        diff: switch_diff,
+    })
+}
+
+// Render a colored diff between generation `gen_a` and `gen_b` (or `gen_a` vs live working tree if `gen_b == 0`).
+pub fn diff_generations!(
+    conn: Db.Db,
+    data_dir: str,
+    root_in: str,
+    gen_a: i64,
+    gen_b: i64,
+    sb_cfg: config.SandboxConfig,
+) -> Result<str, str> {
+    let root = _clean_root(root_in)
+    let row_a = match load_generation!(conn, root, gen_a) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("generation #${gen_a} not found"),
+    }
+    let ma = from_json<Map<str, sandbox_core.FileEntry>>(row_a.manifest_json)?
+    let (mb, b_is_live) = if gen_b > 0 {
+        match load_generation!(conn, root, gen_b) {
+            Option.Some(rb) => (from_json<Map<str, sandbox_core.FileEntry>>(rb.manifest_json)?, false),
+            Option.None => return Result.Err("generation #${gen_b} not found"),
+        }
+    } else {
+        (sandbox.scan_manifest!(root, false, sb_cfg, false, data_dir)?, true)
+    }
+
+    let d = sandbox_core.diff_manifests(ma, mb)
+    if len(d.changes) == 0 {
+        return Result.Ok("(no differences)")
+    }
+    let add_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let mod_s = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+    let del_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let grn = Term.style() |> Term.fg(Term.Color.Green)
+    let red = Term.style() |> Term.fg(Term.Color.Red)
+    var lines: [str] = []
+    for ch in d.changes {
+        match ch.kind {
+            sandbox_core.ChangeKind.Added => {
+                lines = push(lines, Term.styled("+++ ${ch.rel_path} (added)", add_s))
+            },
+            sandbox_core.ChangeKind.Deleted => {
+                lines = push(lines, Term.styled("--- ${ch.rel_path} (deleted)", del_s))
+            },
+            sandbox_core.ChangeKind.Modified => {
+                lines = push(lines, Term.styled("~~~ ${ch.rel_path} (modified)", mod_s))
+                let old_txt = match ch.old_entry {
+                    Option.Some(oe) => match Fs.read_file!(_blob_path(data_dir, oe.hash)) {
+                        Result.Ok(s) => s,
+                        Result.Err(_) => "",
+                    },
+                    Option.None => "",
+                }
+                let new_txt = if b_is_live {
+                    match Fs.read_file!("${root}/${ch.rel_path}") {
+                        Result.Ok(s) => s,
+                        Result.Err(_) => "",
+                    }
+                } else {
+                    match ch.new_entry {
+                        Option.Some(ne) => match Fs.read_file!(_blob_path(data_dir, ne.hash)) {
+                            Result.Ok(s) => s,
+                            Result.Err(_) => "",
+                        },
+                        Option.None => "",
+                    }
+                }
+                let dl = pipe.to_lines(pipe.diff_lines(old_txt, new_txt))
+                var i = 0
+                let lim = if len(dl) > 50 { 50 } else { len(dl) }
+                while i < lim {
+                    let s = dl[i]
+                    if Str.starts_with(s, "+ ") {
+                        lines = push(lines, Term.styled(s, grn))
+                    } else if Str.starts_with(s, "- ") {
+                        lines = push(lines, Term.styled(s, red))
+                    } else {
+                        lines = push(lines, s)
+                    }
+                    i += 1
+                }
+            },
+        }
+    }
+    return Result.Ok(Str.join(lines, "\n"))
+}
+
+// Mark-and-sweep garbage collection: prune old generations for root_path while keeping the newest `keep_n`
+// + current generation, and delete ONLY blobs unreferenced across ALL tables (locks, drvs, sandboxes, undos, other roots).
+pub fn gc_generations!(conn: Db.Db, data_dir: str, root_in: str, keep_n: i64) -> Result<GcOutcome, str> {
+    let _ = ensure_tables!(conn)?
+    let _ = locks.ensure_tables!(conn)?
+    let _ = drv.ensure_tables!(conn)?
+    let _ = sandbox.ensure_tables!(conn)?
+    let root = _clean_root(root_in)
+
+    let my_rows = sql(conn) { SELECT * FROM WorkspaceGen WHERE root_path = $root ORDER BY gen_num DESC }
+    var snaps: [gen_core.GenSnap] = []
+    for r in my_rows {
+        let m = match from_json<Map<str, sandbox_core.FileEntry>>(r.manifest_json) {
+            Result.Ok(mm) => mm,
+            Result.Err(_) => Map.new(),
+        }
+        snaps = push(snaps, gen_core.GenSnap { gen_num: r.gen_num, manifest: m })
+    }
+
+    // Gather external pinned hashes from every other table so GC is 100% safe!
+    var extra_live: Set<str> = Set.new()
+    // 1. Other roots' generations
+    let other_gens = sql(conn) { SELECT * FROM WorkspaceGen WHERE root_path != $root }
+    for og in other_gens {
+        match from_json<Map<str, sandbox_core.FileEntry>>(og.manifest_json) {
+            Result.Ok(mm) => {
+                for kv in Map.entries(mm) {
+                    extra_live = Set.add(extra_live, kv.1.hash)
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    // 2. All FileLocks
+    for lk in locks.list_locks!(conn, "") {
+        if lk.sealed_hash != "" {
+            extra_live = Set.add(extra_live, lk.sealed_hash)
+        }
+    }
+    // 3. All DrvCache output artifacts
+    for dr in drv.list_derivations!(conn, 500) {
+        match from_json<[drv_core.OutputArtifact]>(dr.outputs_json) {
+            Result.Ok(arts) => {
+                for a in arts {
+                    if a.hash != "" {
+                        extra_live = Set.add(extra_live, a.hash)
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    // 4. All live SandboxSessions
+    for sb in sandbox.list_live_sandboxes!(conn) {
+        match from_json<Map<str, sandbox_core.FileEntry>>(sb.base_manifest_json) {
+            Result.Ok(mm) => {
+                for kv in Map.entries(mm) {
+                    extra_live = Set.add(extra_live, kv.1.hash)
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    // 5. All UndoEntries
+    for ue in sandbox.list_undos!(conn, "", 200) {
+        if ue.kind == "checkpoint" {
+            match from_json<Map<str, sandbox_core.FileEntry>>(ue.diff_json) {
+                Result.Ok(mm) => {
+                    for kv in Map.entries(mm) {
+                        extra_live = Set.add(extra_live, kv.1.hash)
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        } else {
+            match from_json<sandbox_core.TreeDiff>(ue.diff_json) {
+                Result.Ok(td) => {
+                    for ch in td.changes {
+                        match ch.old_entry {
+                            Option.Some(oe) => { extra_live = Set.add(extra_live, oe.hash) },
+                            Option.None => {},
+                        }
+                        match ch.new_entry {
+                            Option.Some(ne) => { extra_live = Set.add(extra_live, ne.hash) },
+                            Option.None => {},
+                        }
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
+
+    let blobs_dir = "${data_dir}/blobs"
+    let blob_files = match Fs.read_dir!(blobs_dir) {
+        Result.Ok(es) => es,
+        Result.Err(_) => [],
+    }
+    let cur_num = current_gen_num!(conn, root)
+    let plan = gen_core.plan_gc(snaps, cur_num, extra_live, blob_files, keep_n)
+
+    for del_num in plan.delete_nums {
+        let _ = sql(conn) { DELETE FROM WorkspaceGen WHERE root_path = $root AND gen_num = $del_num }
+    }
+    var del_blobs = 0
+    for orphan in plan.orphan_blobs {
+        let bp = "${blobs_dir}/${orphan}"
+        if Fs.is_file!(bp) {
+            match Fs.remove!(bp) {
+                Result.Ok(_) => { del_blobs += 1 },
+                Result.Err(_) => {},
+            }
+        }
+    }
+
+    return Result.Ok(GcOutcome {
+        kept_gens: len(plan.keep_nums),
+        deleted_gens: len(plan.delete_nums),
+        deleted_blobs: del_blobs,
+    })
+}

@@ -1,5 +1,5 @@
 name = "sh2"
-version = "0.0.5"
+version = "0.0.6"
 entry = "src/main.taza"
 target = "host"
 
@@ -56,3 +56,21 @@ name = "locks-core-is-pure"
 files = "src/locks_core.taza"
 forbid_impure = true
 message = "src/locks_core.taza must remain pure"
+
+[[rule]]
+name = "closure-core-is-pure"
+files = "src/closure_core.taza"
+forbid_impure = true
+message = "src/closure_core.taza must remain pure"
+
+[[rule]]
+name = "drv-core-is-pure"
+files = "src/drv_core.taza"
+forbid_impure = true
+message = "src/drv_core.taza must remain pure"
+
+[[rule]]
+name = "gen-core-is-pure"
+files = "src/gen_core.taza"
+forbid_impure = true
+message = "src/gen_core.taza must remain pure"
