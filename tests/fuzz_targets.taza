@@ -13,6 +13,7 @@ import drv_core
 import entities
 import gen_core
 import help
+import hook_core
 import jobs_core
 import lenses
 import locks_core
@@ -389,6 +390,8 @@ pub fn fuzz_closure_core(raw: str) -> bool {
     let _ = drv_core.split_csv_patterns(raw)
     let _ = drv_core.match_input_files(["src/main.taza", "README.md"], [raw])
     let _ = gen_core.parse_gen_tokens(pipe.tokenize(raw))
+    let _ = hook_core.parse_hook_payload(raw)
+    let _ = hook_core.render_install_snippet(raw)
     return true
 }
 

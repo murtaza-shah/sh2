@@ -1,0 +1,211 @@
+import std.Array
+import std.Json
+import std.Map
+import std.Str
+import closure_core
+import config
+import locks_core
+
+pub enum HookAction {
+    FileWrite(str),
+    ShellCmd(str),
+    ReadOnly,
+}
+
+pub struct HookEvent {
+    tool_name: str,
+    action: HookAction,
+}
+
+pub enum HookDecision {
+    Allow,
+    Block(str),
+    Warn(str),
+}
+
+fn _is_write_tool(name_low: str) -> bool {
+    return name_low == "edit" || name_low == "write" || name_low == "multiedit" || name_low == "notebookedit" || name_low == "patch" || name_low == "apply_patch" || name_low == "create_file" || name_low == "write_file" || name_low == "edit_file"
+}
+
+fn _is_shell_tool(name_low: str) -> bool {
+    return name_low == "bash" || name_low == "shell" || name_low == "sh" || name_low == "run_command" || name_low == "exec" || name_low == "terminal"
+}
+
+// Parse a Claude Code or opencode PreToolUse/PostToolUse stdin JSON payload into a normalized HookEvent.
+// Supports both {"tool_name":"Edit","tool_input":{"file_path":"..."}} and {"tool":"edit","input":{"path":"..."}}.
+pub fn parse_hook_payload(raw_json: str) -> Result<HookEvent, str> {
+    let trimmed = Str.trim(raw_json)
+    if trimmed == "" {
+        return Result.Ok(HookEvent { tool_name: "", action: HookAction.ReadOnly })
+    }
+    let doc = Json.parse(trimmed)?
+    var tool = Json.str_or(doc, "tool_name", "")
+    if tool == "" {
+        tool = Json.str_or(doc, "tool", "")
+    }
+    if tool == "" {
+        tool = Json.str_or(doc, "name", "")
+    }
+    let low = Str.lower(Str.trim(tool))
+
+    let inp_a = Json.get(doc, "tool_input")
+    let inp_b = Json.get(doc, "input")
+    let inp_c = Json.get(doc, "arguments")
+
+    if _is_write_tool(low) {
+        var fp = Json.str_or(inp_a, "file_path", "")
+        if fp == "" { fp = Json.str_or(inp_a, "filePath", "") }
+        if fp == "" { fp = Json.str_or(inp_a, "path", "") }
+        if fp == "" { fp = Json.str_or(inp_b, "file_path", "") }
+        if fp == "" { fp = Json.str_or(inp_b, "filePath", "") }
+        if fp == "" { fp = Json.str_or(inp_b, "path", "") }
+        if fp == "" { fp = Json.str_or(inp_c, "file_path", "") }
+        if fp == "" { fp = Json.str_or(inp_c, "filePath", "") }
+        if fp == "" { fp = Json.str_or(inp_c, "path", "") }
+        if fp == "" { fp = Json.str_or(doc, "file_path", "") }
+        if fp == "" { fp = Json.str_or(doc, "path", "") }
+        if fp != "" {
+            return Result.Ok(HookEvent { tool_name: tool, action: HookAction.FileWrite(fp) })
+        }
+        return Result.Ok(HookEvent { tool_name: tool, action: HookAction.ReadOnly })
+    }
+
+    if _is_shell_tool(low) {
+        var cmd = Json.str_or(inp_a, "command", "")
+        if cmd == "" { cmd = Json.str_or(inp_a, "cmd", "") }
+        if cmd == "" { cmd = Json.str_or(inp_b, "command", "") }
+        if cmd == "" { cmd = Json.str_or(inp_b, "cmd", "") }
+        if cmd == "" { cmd = Json.str_or(inp_c, "command", "") }
+        if cmd == "" { cmd = Json.str_or(doc, "command", "") }
+        if cmd != "" {
+            return Result.Ok(HookEvent { tool_name: tool, action: HookAction.ShellCmd(cmd) })
+        }
+        return Result.Ok(HookEvent { tool_name: tool, action: HookAction.ReadOnly })
+    }
+
+    return Result.Ok(HookEvent { tool_name: tool, action: HookAction.ReadOnly })
+}
+
+// Pure policy evaluator for PreToolUse hooks:
+// Precedence:
+//   1. Active sh2 FileLocks (always checked first!)
+//   2. Active profile `read_only` & `allow_write` scope (if profile_opt is Some)
+//   3. sh2.toml `[[guard]]` rules (for shell commands)
+pub fn evaluate_pre_hook(
+    ev: HookEvent,
+    root_path: str,
+    cwd: str,
+    locks: [locks_core.LockRecord],
+    profile_opt: Option<config.ProfileDef>,
+    cfg: config.ProjectConfig,
+    now_ms: i64,
+) -> HookDecision {
+    match ev.action {
+        HookAction.ReadOnly => return HookDecision.Allow,
+        HookAction.FileWrite(raw_path) => {
+            let rel = match locks_core.resolve_to_root_rel(root_path, cwd, raw_path) {
+                Option.Some(r) => r,
+                Option.None => return HookDecision.Allow,
+            }
+            // 1. File Locks
+            for lk in locks {
+                if locks_core.is_enforcing(lk, now_ms) && locks_core.path_matches_lock(lk.rel_path, rel) {
+                    let why = if lk.reason != "" { " (${lk.reason})" } else { "" }
+                    return HookDecision.Block("BLOCKED by sh2 lock: '${lk.rel_path}'${why}. Do not alter locked files; run ':unlock ${lk.rel_path} --for 15m' if human-approved.")
+                }
+            }
+            // 2. Profile write scope (read_only beats allow_write)
+            match profile_opt {
+                Option.Some(prof) => {
+                    for ro in prof.read_only {
+                        let pat = locks_core.normalize_lock_rel(ro)
+                        if pat != "" && (closure_core.glob_match(pat, rel) || locks_core.path_matches_lock(pat, rel)) {
+                            return HookDecision.Block("BLOCKED by sh2 profile '${prof.name}' read_only rule '${ro}': '${rel}'")
+                        }
+                    }
+                    if len(prof.allow_write) > 0 {
+                        var allowed = false
+                        for aw in prof.allow_write {
+                            let pat = locks_core.normalize_lock_rel(aw)
+                            if pat != "" && (closure_core.glob_match(pat, rel) || locks_core.path_matches_lock(pat, rel)) {
+                                allowed = true
+                                break
+                            }
+                        }
+                        if !allowed {
+                            return HookDecision.Block("BLOCKED by sh2 profile '${prof.name}': '${rel}' is outside allow_write scope")
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+            return HookDecision.Allow
+        },
+        HookAction.ShellCmd(cmd) => {
+            // 1. File locks against command targets
+            let lock_hits = locks_core.check_cmd_against_locks(locks, root_path, cwd, cmd, now_ms)
+            if len(lock_hits) > 0 {
+                let hit = lock_hits[0]
+                let why = if hit.1.reason != "" { " (${hit.1.reason})" } else { "" }
+                return HookDecision.Block("BLOCKED by sh2 lock: command targets locked file '${hit.0}'${why}")
+            }
+            // 2. sh2.toml [[guard]] rules for author='agent'
+            match config.check_guards(cfg, cmd, "agent", true) {
+                config.GuardDecision.Allow => return HookDecision.Allow,
+                config.GuardDecision.Warn(info) => return HookDecision.Warn("[guard:${info.0}] ${info.1}"),
+                config.GuardDecision.Confirm(info) => return HookDecision.Block("BLOCKED by sh2 guard '${info.0}' (confirm): ${info.1}"),
+                config.GuardDecision.Queue(info) => return HookDecision.Block("BLOCKED by sh2 guard '${info.0}' (approval required): ${info.1}"),
+                config.GuardDecision.Deny(info) => return HookDecision.Block("BLOCKED by sh2 guard '${info.0}': ${info.1}"),
+            }
+        },
+    }
+}
+
+pub fn render_install_snippet(target_raw: str) -> Result<str, str> {
+    let t = Str.lower(Str.trim(target_raw))
+    if t == "claude" || t == "claude-code" {
+        return Result.Ok("# Add to .claude/settings.json (or ~/.claude/settings.json):\n{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Edit|Write|MultiEdit|Bash\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \"sh2 hook pre\" }]\n      }\n    ],\n    \"PostToolUse\": [\n      {\n        \"matcher\": \"Edit|Write|MultiEdit\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \"sh2 hook post\" }]\n      }\n    ]\n  }\n}")
+    }
+    if t == "opencode" {
+        return Result.Ok("# Add to .opencode/plugins/sh2-guard.ts:\nimport { execFileSync } from \"node:child_process\";\nexport default () => ({\n  \"tool.execute.before\": async (input: any, output: any) => {\n    const payload = JSON.stringify({ tool: input.tool, input: output.args });\n    execFileSync(\"sh2\", [\"hook\", \"pre\"], { input: payload, stdio: [\"pipe\", \"inherit\", \"inherit\"] });\n  },\n  \"tool.execute.after\": async (input: any) => {\n    if ([\"edit\", \"write\"].includes(String(input.tool).toLowerCase())) {\n      execFileSync(\"sh2\", [\"hook\", \"post\"], { stdio: \"inherit\" });\n    }\n  },\n});")
+    }
+    if t == "git" || t == "pre-commit" {
+        return Result.Ok("#!/bin/sh\n# Installed by: sh2 hook install git\nset -e\nsh2 lock verify\nif command -v dew >/dev/null 2>&1 && [ -f dew.toml ]; then\n  dew check\nfi\n")
+    }
+    return Result.Err("unknown hook target '${target_raw}' (expected: claude, opencode, git)")
+}
+
+expect {
+    let raw = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"dew.toml\",\"old_string\":\"a\"}}"
+    match parse_hook_payload(raw) {
+        Result.Ok(ev) => ev.action == HookAction.FileWrite("dew.toml"),
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    let raw = "{\"tool\":\"bash\",\"input\":{\"command\":\"echo hi >> dew.toml\"}}"
+    match parse_hook_payload(raw) {
+        Result.Ok(ev) => ev.action == HookAction.ShellCmd("echo hi >> dew.toml"),
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    let lk = locks_core.LockRecord {
+        id: 1,
+        root_path: "/repo",
+        rel_path: "dew.toml",
+        sealed_hash: "h",
+        chmod_ro: true,
+        unlock_until_ms: 0,
+        reason: "rules",
+        locked_at: 0,
+        updated_at: 0,
+    }
+    let ev = HookEvent { tool_name: "Edit", action: HookAction.FileWrite("/repo/dew.toml") }
+    match evaluate_pre_hook(ev, "/repo", "/repo", [lk], Option.None, config.empty_config(), 1000) {
+        HookDecision.Block(msg) => Str.contains(msg, "BLOCKED by sh2 lock"),
+        _ => false,
+    }
+}

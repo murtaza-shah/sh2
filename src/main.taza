@@ -25,6 +25,8 @@ import flow
 import gen
 import gen_core
 import help
+import hook
+import hook_core
 import jobs
 import jobs_core
 import lenses
@@ -1623,6 +1625,30 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
             },
         }
     }
+    if sub == "review" {
+        let tgt = if len(toks) >= 3 {
+            toks[2]
+        } else {
+            match st.active_sandbox {
+                Option.Some(sb) => if Str.starts_with(sb.name, "lane-") { Str.substr(sb.name, 5, len(sb.name) - 5) } else { sb.name },
+                Option.None => "",
+            }
+        }
+        if tgt == "" {
+            Io.eprintln!("usage: :lane review [name|id]")
+            return ShellState { ..st, last_status: 1 }
+        }
+        match hook.review_lane!(st.conn, st.data_dir, tgt, st.cfg) {
+            Result.Ok(report) => {
+                Io.println!(report)
+                return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("lane review error: ${e}")
+                return ShellState { ..st, last_status: 1 }
+            },
+        }
+    }
     if sub == "diff" {
         if len(toks) < 3 {
             Io.eprintln!("usage: :lane diff <name|id>")
@@ -2206,6 +2232,58 @@ fn _handle_profile_cmd!(st: ShellState, toks: [str]) -> ShellState {
         }
     }
     _print_help!("profile")
+    return ShellState { ..st, last_status: 1 }
+}
+
+fn _handle_hook_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    if len(toks) < 2 || toks[1] == "help" || toks[1] == "-h" || toks[1] == "--help" {
+        _print_help!("hook")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    let root = _lock_root!(st)
+    let sub = Str.lower(toks[1])
+    if sub == "pre" {
+        var pname = ""
+        var i = 2
+        while i < len(toks) {
+            if (toks[i] == "--profile" || toks[i] == "-p") && i + 1 < len(toks) {
+                pname = toks[i + 1]
+                i += 2
+                continue
+            }
+            if Str.starts_with(toks[i], "--profile=") {
+                pname = Str.substr(toks[i], 10, len(toks[i]) - 10)
+            }
+            i += 1
+        }
+        let code = hook.run_pre_hook_stdin!(st.conn, st.data_dir, root, Os.cwd!(), st.cfg, pname)
+        return ShellState { ..st, last_status: code, last_dur_ms: 0 }
+    }
+    if sub == "post" {
+        let (code, msg) = hook.run_post_hook!(st.conn, st.data_dir, root)
+        if msg != "" {
+            Io.eprintln!(msg)
+        }
+        return ShellState { ..st, last_status: code, last_dur_ms: 0 }
+    }
+    if sub == "install" {
+        let target = if len(toks) >= 3 { toks[2] } else { "" }
+        if target == "" {
+            Io.eprintln!("usage: sh2 hook install <claude|opencode|git>")
+            return ShellState { ..st, last_status: 1 }
+        }
+        match hook.install_hook!(root, target) {
+            Result.Ok(out) => {
+                Io.println!(out)
+                return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("hook install error: ${e}")
+                return ShellState { ..st, last_status: 1 }
+            },
+        }
+    }
+    _print_help!("hook")
     return ShellState { ..st, last_status: 1 }
 }
 
@@ -3240,6 +3318,9 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         if cmd0 == ":gen" {
             return _handle_gen_cmd!(st, toks)
         }
+        if cmd0 == ":hook" {
+            return _handle_hook_cmd!(st, toks)
+        }
         if cmd0 == ":approvals" {
             return _handle_approvals_cmd!(st)
         }
@@ -4137,8 +4218,8 @@ fn main!() -> i64 {
     var tape_path = db.default_tape_path!()
     var data_dir = sandbox.default_data_dir!()
 
-    // Direct CLI subcommands: `sh2 lock|unlock|locks|with|profile|profiles|gen|gens ...`
-    if len(args) >= 2 && (args[1] == "lock" || args[1] == "unlock" || args[1] == "locks" || args[1] == "with" || args[1] == "profile" || args[1] == "profiles" || args[1] == "gen" || args[1] == "gens") {
+    // Direct CLI subcommands: `sh2 lock|unlock|locks|with|profile|profiles|gen|gens|hook ...`
+    if len(args) >= 2 && (args[1] == "lock" || args[1] == "unlock" || args[1] == "locks" || args[1] == "with" || args[1] == "profile" || args[1] == "profiles" || args[1] == "gen" || args[1] == "gens" || args[1] == "hook") {
         let cli_conn = match db.open_db!(db_path) {
             Result.Ok(d) => d,
             Result.Err(e) => {
@@ -4190,6 +4271,8 @@ fn main!() -> i64 {
             _handle_gens_list!(cli_st)
         } else if args[1] == "gen" {
             _handle_gen_cmd!(cli_st, sub_toks)
+        } else if args[1] == "hook" {
+            _handle_hook_cmd!(cli_st, sub_toks)
         } else {
             // sh2 with <profile> [--] <cmd...>
             if len(args) < 4 {
@@ -4222,7 +4305,7 @@ fn main!() -> i64 {
             return 0
         }
         if a == "--version" {
-            Io.println!("sh2 0.0.6 (Taza)")
+            Io.println!("sh2 0.0.7 (Taza)")
             return 0
         }
         if a == "--db" && i + 1 < len(args) {

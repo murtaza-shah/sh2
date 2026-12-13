@@ -1,5 +1,5 @@
 name = "sh2"
-version = "0.0.6"
+version = "0.0.7"
 entry = "src/main.taza"
 target = "host"
 
@@ -74,3 +74,9 @@ name = "gen-core-is-pure"
 files = "src/gen_core.taza"
 forbid_impure = true
 message = "src/gen_core.taza must remain pure"
+
+[[rule]]
+name = "hook-core-is-pure"
+files = "src/hook_core.taza"
+forbid_impure = true
+message = "src/hook_core.taza must remain pure"

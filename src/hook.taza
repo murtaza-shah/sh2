@@ -1,0 +1,279 @@
+import std.Array
+import std.Db
+import std.Fs
+import std.Io
+import std.Map
+import std.Os
+import std.Str
+import std.Term
+import std.Time
+import closure_core
+import cockpit
+import config
+import hook_core
+import locks
+import locks_core
+import sandbox
+import sandbox_core
+
+fn _read_all_stdin!() -> str {
+    var lines: [str] = []
+    while true {
+        match Io.read_line!() {
+            Option.Some(ln) => {
+                lines = push(lines, ln)
+            },
+            Option.None => break,
+        }
+    }
+    return Str.join(lines, "\n")
+}
+
+fn _find_dew_bin!() -> Option<str> {
+    let env_dew = Str.trim(Os.env!("DEW_BIN"))
+    if env_dew != "" && Fs.is_file!(env_dew) {
+        return Option.Some(env_dew)
+    }
+    return Os.which!("dew")
+}
+
+// Execute PreToolUse hook against a JSON payload (stdin or explicit string):
+// returns (exit_code, message) where 0 = allow, 2 = blocked!
+pub fn eval_pre_hook_json!(
+    conn: Db.Db,
+    data_dir: str,
+    root_path: str,
+    cwd: str,
+    cfg: config.ProjectConfig,
+    profile_name: str,
+    raw_json: str,
+) -> (i64, str) {
+    let ev = match hook_core.parse_hook_payload(raw_json) {
+        Result.Ok(e) => e,
+        Result.Err(err) => return (0, "sh2 hook pre: ignoring non-JSON payload (${err})"),
+    }
+    let now_ms = Time.now_ms!()
+    let _ = locks.relock_expired!(conn, data_dir, root_path, now_ms)
+    let active_locks = locks.list_locks!(conn, root_path)
+
+    var prof_opt: Option<config.ProfileDef> = Option.None
+    let eff_prof = if profile_name != "" { profile_name } else { Str.trim(Os.env!("SH2_PROFILE")) }
+    if eff_prof != "" {
+        match closure_core.resolve_profile(cfg.profiles, eff_prof) {
+            Result.Ok(p) => { prof_opt = Option.Some(p) },
+            Result.Err(_) => {},
+        }
+    }
+
+    return match hook_core.evaluate_pre_hook(ev, root_path, cwd, active_locks, prof_opt, cfg, now_ms) {
+        hook_core.HookDecision.Allow => (0, ""),
+        hook_core.HookDecision.Warn(msg) => (0, msg),
+        hook_core.HookDecision.Block(msg) => (2, msg),
+    }
+}
+
+pub fn run_pre_hook_stdin!(
+    conn: Db.Db,
+    data_dir: str,
+    root_path: str,
+    cwd: str,
+    cfg: config.ProjectConfig,
+    profile_name: str,
+) -> i64 {
+    let raw = _read_all_stdin!()
+    let (code, msg) = eval_pre_hook_json!(conn, data_dir, root_path, cwd, cfg, profile_name, raw)
+    if msg != "" {
+        Io.eprintln!(msg)
+    }
+    return code
+}
+
+// Execute PostToolUse hook: verifies sh2 lock seals and runs `dew check` (when dew is available & dew.toml or symbol locks exist).
+pub fn run_post_hook!(conn: Db.Db, data_dir: str, root_path: str) -> (i64, str) {
+    var msgs: [str] = []
+    var failed = false
+    let reps = locks.verify_locks!(conn, data_dir, root_path, Time.now_ms!())
+    for r in reps {
+        match r.state {
+            locks_core.VerifyState.Tampered => {
+                failed = true
+                msgs = push(msgs, "[sh2 lock TAMPERED] '${r.rel_path}' was modified while locked! Run `sh2 lock restore ${r.rel_path}`.")
+            },
+            locks_core.VerifyState.Missing => {
+                failed = true
+                msgs = push(msgs, "[sh2 lock MISSING] '${r.rel_path}' was deleted while locked! Run `sh2 lock restore ${r.rel_path}`.")
+            },
+            _ => {},
+        }
+    }
+
+    match _find_dew_bin!() {
+        Option.Some(dew_bin) => {
+            if Fs.is_file!("${root_path}/dew.toml") {
+                match Os.exec!(dew_bin, ["check", root_path]) {
+                    Result.Ok(res) => {
+                        if res.status != 0 {
+                            failed = true
+                            let out = Str.trim(res.stderr + "\n" + res.stdout)
+                            if out != "" {
+                                msgs = push(msgs, out)
+                            }
+                        }
+                    },
+                    Result.Err(_) => {},
+                }
+            }
+        },
+        Option.None => {},
+    }
+
+    let summary = Str.join(msgs, "\n")
+    return (if failed { 2 } else { 0 }, summary)
+}
+
+// Install `.git/hooks/pre-commit` directly, or print copy-pasteable config for claude / opencode.
+pub fn install_hook!(root_path: str, target: str) -> Result<str, str> {
+    let snippet = hook_core.render_install_snippet(target)?
+    let low = Str.lower(Str.trim(target))
+    if low == "git" || low == "pre-commit" {
+        let git_hooks = "${root_path}/.git/hooks"
+        if Fs.is_dir!(git_hooks) {
+            let dst = "${git_hooks}/pre-commit"
+            let _ = Fs.write_file!(dst, snippet)?
+            let _ = Fs.chmod!(dst, 493)? // 0o755
+            return Result.Ok("Installed executable git pre-commit hook at ${dst}")
+        }
+        return Result.Ok("# No .git/hooks directory in ${root_path}; hook script:\n" + snippet)
+    }
+    return Result.Ok(snippet)
+}
+
+// Rich Semantic `:lane review <name>` combining:
+//   - lane status, profile, require gates
+//   - file lock & profile write-scope audit
+//   - `dew check` (rules + symbol locks) & `dew review` (impact-ranked semantic AST diff) when `dew` is installed!
+//   - graceful fallback to manifest file diff when `dew` is not installed.
+pub fn review_lane!(
+    conn: Db.Db,
+    data_dir: str,
+    name_or_id: str,
+    cfg: config.ProjectConfig,
+) -> Result<str, str> {
+    let row = match cockpit.find_live_lane!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("lane '${name_or_id}' not found"),
+    }
+    let rep = sandbox.sandbox_status!(conn, data_dir, row.sandbox_name, false, cfg.sandbox)?
+    let sb_path = rep.session.sandbox_path
+    let now_ms = Time.now_ms!()
+
+    let h = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
+    let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+    let warn_s = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+    let err_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+
+    var lines: [str] = []
+    let ptag = if row.profile_name != "" { " · profile:${row.profile_name}" } else { "" }
+    let gtag = if row.gate_summary != "" { " · ${row.gate_summary}" } else { "" }
+    lines = push(lines, Term.styled("Lane '${row.name}' [${row.state_name} · ${rep.session.backend}${ptag}${gtag}]", h))
+
+    // 1. File lock audit
+    let _ = locks.relock_expired!(conn, data_dir, row.root_path, now_ms)
+    let lock_hits = locks_core.check_diff_against_locks(locks.list_locks!(conn, row.root_path), rep.diff, now_ms)
+    if len(lock_hits) == 0 {
+        lines = push(lines, "  Locks:      " + Term.styled("0 violations", ok_s))
+    } else {
+        var lnames: [str] = []
+        for lh in lock_hits { lnames = push(lnames, lh.0) }
+        lines = push(lines, "  Locks:      " + Term.styled("${len(lock_hits)} VIOLATION(S): ${Str.join(lnames, ", ")}", err_s))
+    }
+
+    // 2. Profile write-scope audit
+    if row.profile_name != "" {
+        match closure_core.resolve_profile(cfg.profiles, row.profile_name) {
+            Result.Ok(prof) => {
+                let ws_v = closure_core.check_write_scope(prof, rep.diff)
+                if len(ws_v) == 0 {
+                    lines = push(lines, "  Scope:      " + Term.styled("ok (${prof.name})", ok_s))
+                } else {
+                    var vnames: [str] = []
+                    for v in ws_v { vnames = push(vnames, "${v.0} (${v.1})") }
+                    lines = push(lines, "  Scope:      " + Term.styled("${len(ws_v)} VIOLATION(S): ${Str.join(vnames, ", ")}", err_s))
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+
+    // 3. Conflicts audit
+    if len(rep.conflicts) > 0 {
+        lines = push(lines, "  Conflicts:  " + Term.styled("${len(rep.conflicts)} conflict(s) with real tree", warn_s))
+    }
+
+    // 4. Optional `dew check` + `dew review` semantic summary (if `dew` is available!)
+    var showed_semantic = false
+    match _find_dew_bin!() {
+        Option.Some(dew_bin) => {
+            if Fs.is_file!("${sb_path}/dew.toml") {
+                match Os.exec!(dew_bin, ["check", sb_path]) {
+                    Result.Ok(cr) => {
+                        if cr.status == 0 {
+                            lines = push(lines, "  Rules:      " + Term.styled(Str.trim(cr.stdout), ok_s))
+                        } else {
+                            let cerr = Str.trim(cr.stderr)
+                            lines = push(lines, "  Rules:      " + Term.styled("FAILED", err_s))
+                            for cl in Str.lines(cerr) {
+                                if Str.trim(cl) != "" {
+                                    lines = push(lines, "    " + cl)
+                                }
+                            }
+                        }
+                    },
+                    Result.Err(_) => {},
+                }
+            }
+            if rep.session.backend == "worktree" {
+                match Os.exec!("sh", ["-c", "cd ${closure_core.sh_quote(sb_path)} && ${closure_core.sh_quote(dew_bin)} review HEAD"]) {
+                    Result.Ok(rr) => {
+                        let rtxt = Str.trim(rr.stdout)
+                        if rr.status == 0 && rtxt != "" {
+                            showed_semantic = true
+                            lines = push(lines, "  Semantic:")
+                            for rl in Str.lines(rtxt) {
+                                lines = push(lines, "    " + rl)
+                            }
+                        }
+                    },
+                    Result.Err(_) => {},
+                }
+            }
+        },
+        Option.None => {},
+    }
+
+    // 5. File summary (always shown when semantic diff wasn't available or alongside it)
+    let fsum = sandbox_core.format_diff_summary(rep.diff)
+    if !showed_semantic {
+        lines = push(lines, "  Files:      ${fsum}")
+        var shown = 0
+        for ch in rep.diff.changes {
+            if shown >= 15 {
+                lines = push(lines, Term.styled("    ... (+${len(rep.diff.changes) - shown} more)", dim))
+                break
+            }
+            let tag = match ch.kind {
+                sandbox_core.ChangeKind.Added => "+",
+                sandbox_core.ChangeKind.Modified => "~",
+                sandbox_core.ChangeKind.Deleted => "-",
+            }
+            lines = push(lines, "    ${tag} ${ch.rel_path}")
+            shown += 1
+        }
+    } else {
+        lines = push(lines, "  Files:      ${fsum}")
+    }
+
+    lines = push(lines, Term.styled("  Next: :lane diff ${row.name} | :lane apply ${row.name} | :lane branch ${row.name} | :lane drop ${row.name}", dim))
+    return Result.Ok(Str.join(lines, "\n"))
+}

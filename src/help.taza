@@ -30,6 +30,7 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "  :lock / :unlock       toggleable agent file locks (chmod 0444 + out-of-repo seal + --for 15m auto-relock)")
         lines = push(lines, "  :profile / :with      hermetic agent closures (pure_env, allow/deny bins, isolate_home, allow_write, read_only, require)")
         lines = push(lines, "  :gen / :gens          immutable workspace generations (save, switch, diff, gc; auto-minted on :lane apply)")
+        lines = push(lines, "  :hook / sh2 hook      always-on Claude/opencode/git hooks enforcing :lock, :profile, guards & dew check")
         lines = push(lines, "  :try <cmd>            speculatively run cmd in an ephemeral sandbox, review fs diff, then apply/discard")
         lines = push(lines, "  :undo / :redo / :checkpoint   reversible filesystem snapshots (auto-recorded on commits & mutating cmds)")
         lines = push(lines, "  :web [port|stop]      start/stop live local web companion (HTTP + SSE dashboard)")
@@ -303,6 +304,7 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "  :lanes                                    " + Term.styled("# list lanes, diffs, gates & pending approvals", d))
         lines = push(lines, "  :lane enter <name>  /  :lane leave        " + Term.styled("# enter or detach from a lane ([LANE:<name>])", d))
         lines = push(lines, "  :lane diff [name]   /  :lane reset [name] " + Term.styled("# inspect diff or reset lane back to baseline", d))
+        lines = push(lines, "  :lane review [name]                       " + Term.styled("# semantic summary: locks, scope, dew check & impact-ranked diff", d))
         lines = push(lines, "  :lane log <name>                          " + Term.styled("# view captured command output", d))
         lines = push(lines, "  :lane apply [name] [--force]              " + Term.styled("# apply to real tree (enforces locks/profile, mints :gen)", d))
         lines = push(lines, "  :lane branch [name] [feat/auth]           " + Term.styled("# promote git worktree lane directly into a git branch", d))
@@ -370,6 +372,20 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "  :gen switch <N> [--force]       " + Term.styled("# jump to gen #N (auto-saves dirty work first!)", d))
         lines = push(lines, "  :gen diff <A> [B]               " + Term.styled("# colored diff between #A and #B (or live tree)", d))
         lines = push(lines, "  :gen gc [--keep 15]             " + Term.styled("# prune old generations & reclaim unreferenced blobs", d))
+        return Str.join(lines, "\n")
+    }
+    if topic == "hook" || topic == ":hook" || topic == "hooks" {
+        var lines: [str] = []
+        lines = push(lines, Term.styled("sh2 hook — Always-On Coding Agent & Git Hooks", h))
+        lines = push(lines, "  Enforces sh2 :locks, [profiles] write scope, sh2.toml [[guard]] rules, and `dew check`")
+        lines = push(lines, "  automatically on every Claude Code, opencode, or git commit action.")
+        lines = push(lines, "")
+        lines = push(lines, Term.styled("Commands:", b))
+        lines = push(lines, "  sh2 hook install claude         " + Term.styled("# print Claude Code PreToolUse/PostToolUse settings.json", d))
+        lines = push(lines, "  sh2 hook install opencode       " + Term.styled("# print opencode plugin snippet", d))
+        lines = push(lines, "  sh2 hook install git            " + Term.styled("# install .git/hooks/pre-commit (lock verify + dew check)", d))
+        lines = push(lines, "  sh2 hook pre [--profile <p>]    " + Term.styled("# evaluate tool JSON on stdin (exit 0 allow / 2 block)", d))
+        lines = push(lines, "  sh2 hook post                   " + Term.styled("# verify locks + run `dew check` after edits", d))
         return Str.join(lines, "\n")
     }
     if topic == "actions" || topic == "act" || topic == ":act" {
