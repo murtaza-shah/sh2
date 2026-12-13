@@ -324,15 +324,12 @@ fn _strip_trailing_slash(p: str) -> str {
 }
 
 // Detect whether `root_path` is a real git repo root with at least one commit (eligible for `git worktree`).
+// Uses `--show-prefix` (symlink-safe across macOS /var -> /private/var) so symlinks never break root detection!
 fn _is_git_worktree_eligible!(root_path: str) -> bool {
     let clean = _strip_trailing_slash(root_path)
-    match Os.exec!("git", ["-C", clean, "rev-parse", "--show-toplevel"]) {
+    match Os.exec!("git", ["-C", clean, "rev-parse", "--show-prefix"]) {
         Result.Ok(r1) => {
-            if r1.status != 0 {
-                return false
-            }
-            let top = _strip_trailing_slash(r1.stdout)
-            if top != clean {
+            if r1.status != 0 || Str.trim(r1.stdout) != "" {
                 return false
             }
         },
