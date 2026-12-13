@@ -247,6 +247,29 @@ pub fn apply_lane!(conn: Db.Db, data_dir: str, name_or_id: str, force: bool, sb_
     return Result.Ok((row, outcome))
 }
 
+// Promote a finished worktree-backed lane directly into a git branch (ready for PR).
+pub fn branch_lane!(conn: Db.Db, data_dir: str, name_or_id: str, branch_name: str, sb_cfg: config.SandboxConfig) -> Result<(LaneRun, str), str> {
+    let row = match find_live_lane!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("lane '${name_or_id}' not found"),
+    }
+    if row.state_name == "Running" {
+        return Result.Err("lane '${row.name}' is still running — wait for it to finish before branching")
+    }
+    let created_branch = sandbox.promote_sandbox_branch!(conn, data_dir, row.sandbox_name, branch_name, sb_cfg)?
+    let m0 = cockpit_core.LaneLifecycle.load(row.lifecycle_json)?
+    let next_m = m0 |> cockpit_core.LaneLifecycle.send(cockpit_core.LaneLifecycleEvent.Apply(0))
+    let sname = "Applied"
+    let ljson = match next_m {
+        Result.Ok(m1) => cockpit_core.LaneLifecycle.save(m1),
+        Result.Err(_) => row.lifecycle_json,
+    }
+    let lid = row.id
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE LaneRun SET state_name = $sname, lifecycle_json = $ljson, updated_at = $now WHERE id = $lid }
+    return Result.Ok((row, created_branch))
+}
+
 // Drop a lane and delete its isolated sandbox without touching the real working tree.
 pub fn drop_lane!(conn: Db.Db, name_or_id: str) -> Result<LaneRun, str> {
     let row = match find_live_lane!(conn, name_or_id) {

@@ -22,6 +22,8 @@ import help
 import jobs
 import jobs_core
 import lenses
+import locks
+import locks_core
 import par
 import pipe
 import runner
@@ -90,6 +92,54 @@ fn _check_safety!(st: ShellState, cmd: str, force_confirm: bool) -> bool {
     let mutating = ansi.is_mutating_cmd(cmd)
     let warn_st = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
     let err_st = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+
+    // Enforce File Locks before executing commands targeting locked files!
+    let lroot = _lock_root!(st)
+    if lroot != "" {
+        let now_ms = Time.now_ms!()
+        let _ = locks.relock_expired!(st.conn, st.data_dir, lroot, now_ms)
+        let active_locks = locks.list_locks!(st.conn, lroot)
+        let lock_hits = locks_core.check_cmd_against_locks(active_locks, lroot, Os.cwd!(), cmd, now_ms)
+        if len(lock_hits) > 0 {
+            let hit = lock_hits[0]
+            let why = if hit.1.reason != "" { " (${hit.1.reason})" } else { "" }
+            if st.author_kind == "agent" || !st.is_interactive {
+                if Os.env!("SH2_LOCK_QUEUE") == "1" {
+                    match cockpit.enqueue_approval!(st.conn, "lock:${hit.1.rel_path}", st.author_kind, Os.cwd!(), cmd, "locked file '${hit.0}'${why}") {
+                        Result.Ok(aid) => {
+                            _notify_web!(st)
+                            Io.eprintln!(Term.styled("[lock:${hit.0} QUEUED #${aid}] awaiting human unlock/approval: ${cmd}", warn_st))
+                            let timeout_ms = match Conv.parse_i64(Os.env!("SH2_QUEUE_TIMEOUT_MS")) {
+                                Result.Ok(v) if v > 0 => v,
+                                _ => 120000,
+                            }
+                            match cockpit.wait_for_approval!(st.conn, aid, timeout_ms) {
+                                Result.Ok(dec) if dec.state_name == "Approved" => {},
+                                _ => {
+                                    Io.eprintln!(Term.styled("[lock DENIED] '${hit.0}' remains locked", err_st))
+                                    return false
+                                },
+                            }
+                        },
+                        Result.Err(_) => {
+                            Io.eprintln!(Term.styled("[lock DENIED] '${hit.0}' is locked${why} (run ':unlock ${hit.1.rel_path} --for 15m')", err_st))
+                            return false
+                        },
+                    }
+                } else {
+                    Io.eprintln!(Term.styled("[lock DENIED] '${hit.0}' is locked${why} (run ':unlock ${hit.1.rel_path} --for 15m')", err_st))
+                    return false
+                }
+            } else {
+                Io.eprintln!(Term.styled("[lock] '${hit.0}' is locked${why}", warn_st))
+                if !_confirm!("Proceed on locked file '${hit.0}'?", true) {
+                    Io.eprintln!("cancelled (use ':unlock ${hit.1.rel_path} --for 15m' to unlock temporarily).")
+                    return false
+                }
+            }
+        }
+    }
+
     match config.check_guards(st.cfg, cmd, st.author_kind, mutating) {
         config.GuardDecision.Allow => {},
         config.GuardDecision.Warn(info) => {
@@ -768,6 +818,30 @@ fn _effective_root!(st: ShellState) -> str {
         return st.cfg.root
     }
     return Os.cwd!()
+}
+
+fn _git_toplevel_or!(dir: str) -> str {
+    match Os.exec!("git", ["-C", dir, "rev-parse", "--show-toplevel"]) {
+        Result.Ok(r) if r.status == 0 => {
+            let top = Str.trim(r.stdout)
+            if top != "" {
+                return top
+            }
+        },
+        _ => {},
+    }
+    return dir
+}
+
+fn _lock_root!(st: ShellState) -> str {
+    match st.active_sandbox {
+        Option.Some(sb) => return sb.root_path,
+        Option.None => {},
+    }
+    if st.cfg.root != "" {
+        return st.cfg.root
+    }
+    return _git_toplevel_or!(Os.cwd!())
 }
 
 fn _resolve_sandbox_target(st: ShellState, toks: [str], arg_idx: i64) -> Option<str> {
@@ -1600,6 +1674,35 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
             },
         }
     }
+    if sub == "branch" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :lane branch <name|id> [branch_name]")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        let bname = if len(toks) >= 4 { toks[3] } else { "" }
+        match cockpit.branch_lane!(st.conn, st.data_dir, toks[2], bname, st.cfg.sandbox) {
+            Result.Ok(pair) => {
+                let (lrow, br) = pair
+                _notify_web!(st)
+                Io.println!("Promoted lane '${lrow.name}' to git branch '${br}' (worktree cleaned up).")
+                return ShellState {
+                    ..st,
+                    last_status: 0,
+                    last_dur_ms: 0,
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("lane branch error: ${e}")
+                return ShellState {
+                    ..st,
+                    last_status: 1,
+                }
+            },
+        }
+    }
     if sub == "drop" {
         if len(toks) < 3 {
             Io.eprintln!("usage: :lane drop <name|id>")
@@ -1631,6 +1734,163 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
     return ShellState {
         ..st,
         last_status: 1,
+    }
+}
+
+fn _handle_locks_cmd!(st: ShellState) -> ShellState {
+    let root = _lock_root!(st)
+    let now_ms = Time.now_ms!()
+    let relocked = locks.relock_expired!(st.conn, st.data_dir, root, now_ms)
+    for rp in relocked {
+        Io.println!("auto-relocked expired lock: ${rp}")
+    }
+    let items = locks.list_locks!(st.conn, root)
+    if len(items) == 0 {
+        Io.println!("(no file locks in ${root} — lock one with ':lock <path> [--reason \"...\"]')")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    let red = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+    let yel = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+    let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+    for lk in items {
+        let badge = match locks_core.lock_status(lk, now_ms) {
+            locks_core.LockStatus.Active => Term.styled(if lk.chmod_ro { "[LOCKED ro]" } else { "[LOCKED soft]" }, red),
+            locks_core.LockStatus.TempUnlocked(rem) => Term.styled("[UNLOCKED ${locks_core.format_duration_short(rem)} left]", yel),
+            locks_core.LockStatus.Expired => Term.styled("[EXPIRED]", red),
+        }
+        let why = if lk.reason != "" { "  " + Term.styled(lk.reason, dim) } else { "" }
+        Io.println!("  ${badge}  ${lk.rel_path}${why}")
+    }
+    return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+}
+
+fn _handle_lock_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    let root = _lock_root!(st)
+    let cwd = Os.cwd!()
+    if len(toks) < 2 {
+        return _handle_locks_cmd!(st)
+    }
+    let sub = toks[1]
+    if sub == "help" || sub == "-h" || sub == "--help" {
+        _print_help!("lock")
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    if sub == "list" || sub == "ls" {
+        return _handle_locks_cmd!(st)
+    }
+    if sub == "relock" {
+        let relocked = locks.relock_expired!(st.conn, st.data_dir, root, Time.now_ms!())
+        if len(relocked) == 0 {
+            Io.println!("locks: no expired temporary unlocks to relock")
+        } else {
+            Io.println!("locks: relocked ${len(relocked)} file(s): ${Str.join(relocked, ", ")}")
+        }
+        return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+    }
+    if sub == "verify" || sub == "check" {
+        let reps = locks.verify_locks!(st.conn, st.data_dir, root, Time.now_ms!())
+        if len(reps) == 0 {
+            Io.println!("locks verify: ok (0 locks)")
+            return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+        }
+        let grn = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+        let red = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+        let yel = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+        var bad = 0
+        for r in reps {
+            match r.state {
+                locks_core.VerifyState.Ok => Io.println!("  ${Term.styled("[OK]", grn)}        ${r.rel_path}"),
+                locks_core.VerifyState.Relocked => Io.println!("  ${Term.styled("[RELOCKED]", yel)}  ${r.rel_path}"),
+                locks_core.VerifyState.TempUnlocked(rem) => Io.println!("  ${Term.styled("[UNLOCKED]", yel)}  ${r.rel_path} (${locks_core.format_duration_short(rem)} left)"),
+                locks_core.VerifyState.Tampered => {
+                    bad += 1
+                    Io.eprintln!("  ${Term.styled("[TAMPERED]", red)}  ${r.rel_path} — restore with ':lock restore ${r.rel_path}'")
+                },
+                locks_core.VerifyState.Missing => {
+                    bad += 1
+                    Io.eprintln!("  ${Term.styled("[MISSING]", red)}   ${r.rel_path} — restore with ':lock restore ${r.rel_path}'")
+                },
+            }
+        }
+        return ShellState { ..st, last_status: if bad > 0 { 1 } else { 0 }, last_dur_ms: 0 }
+    }
+    if sub == "restore" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: :lock restore <path>")
+            return ShellState { ..st, last_status: 1 }
+        }
+        match locks.restore_locked_file!(st.conn, st.data_dir, root, cwd, toks[2]) {
+            Result.Ok(lk) => {
+                Io.println!("Restored '${lk.rel_path}' from sealed backup blob and re-applied lock.")
+                return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("lock restore error: ${e}")
+                return ShellState { ..st, last_status: 1 }
+            },
+        }
+    }
+    if sub == "--gate" || sub == "gate" {
+        if len(toks) < 3 {
+            Io.eprintln!("usage: sh2 lock --gate <path>")
+            return ShellState { ..st, last_status: 1 }
+        }
+        match locks.gate_path!(st.conn, st.data_dir, root, cwd, toks[2], Time.now_ms!()) {
+            Result.Ok(_) => return ShellState { ..st, last_status: 0, last_dur_ms: 0 },
+            Result.Err(msg) => {
+                Io.eprintln!(msg)
+                return ShellState { ..st, last_status: 2, last_dur_ms: 0 }
+            },
+        }
+    }
+    let parsed = match locks_core.parse_lock_tokens(Array.drop(toks, 1)) {
+        Result.Ok(a) => a,
+        Result.Err(e) => {
+            Io.eprintln!(e)
+            return ShellState { ..st, last_status: 1 }
+        },
+    }
+    match locks.lock_path!(st.conn, st.data_dir, root, cwd, parsed.path, parsed.soft, parsed.reason) {
+        Result.Ok(lk) => {
+            let mode_s = if lk.chmod_ro { "chmod 0444 + seal" } else { "soft seal" }
+            Io.println!("Locked '${lk.rel_path}' (${mode_s}) — unlock anytime with ':unlock ${lk.rel_path} [--for 15m]'")
+            return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+        },
+        Result.Err(e) => {
+            Io.eprintln!("lock error: ${e}")
+            return ShellState { ..st, last_status: 1 }
+        },
+    }
+}
+
+fn _handle_unlock_cmd!(st: ShellState, toks: [str]) -> ShellState {
+    let root = _lock_root!(st)
+    let cwd = Os.cwd!()
+    if len(toks) < 2 || toks[1] == "-h" || toks[1] == "--help" {
+        Io.eprintln!("usage: :unlock <path> [--for 15m]")
+        return ShellState { ..st, last_status: 1 }
+    }
+    let parsed = match locks_core.parse_unlock_tokens(Array.drop(toks, 1)) {
+        Result.Ok(a) => a,
+        Result.Err(e) => {
+            Io.eprintln!(e)
+            return ShellState { ..st, last_status: 1 }
+        },
+    }
+    match locks.unlock_path!(st.conn, root, cwd, parsed.path, parsed.for_ms) {
+        Result.Ok(pair) => {
+            let (lk, is_temp) = pair
+            if is_temp {
+                Io.println!("Temporarily unlocked '${lk.rel_path}' for ${locks_core.format_duration_short(parsed.for_ms)} (auto-relocks on expiry).")
+            } else {
+                Io.println!("Unlocked '${lk.rel_path}'.")
+            }
+            return ShellState { ..st, last_status: 0, last_dur_ms: 0 }
+        },
+        Result.Err(e) => {
+            Io.eprintln!("unlock error: ${e}")
+            return ShellState { ..st, last_status: 1 }
+        },
     }
 }
 
@@ -2478,6 +2738,15 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         if cmd0 == ":lane" || cmd0 == ":lanes" {
             return _handle_lane_cmd!(st, head_raw, toks)
         }
+        if cmd0 == ":lock" {
+            return _handle_lock_cmd!(st, toks)
+        }
+        if cmd0 == ":unlock" {
+            return _handle_unlock_cmd!(st, toks)
+        }
+        if cmd0 == ":locks" {
+            return _handle_locks_cmd!(st)
+        }
         if cmd0 == ":approvals" {
             return _handle_approvals_cmd!(st)
         }
@@ -3257,6 +3526,54 @@ fn main!() -> i64 {
     var db_path = db.default_db_path!()
     var tape_path = db.default_tape_path!()
     var data_dir = sandbox.default_data_dir!()
+
+    // Direct CLI subcommands: `sh2 lock ...`, `sh2 unlock ...`, `sh2 locks` (ideal for agent PreToolUse & git hooks!)
+    if len(args) >= 2 && (args[1] == "lock" || args[1] == "unlock" || args[1] == "locks") {
+        let cli_conn = match db.open_db!(db_path) {
+            Result.Ok(d) => d,
+            Result.Err(e) => {
+                Io.eprintln!("sh2: failed to open db '${db_path}': ${e}")
+                return 1
+            },
+        }
+        let _ = locks.ensure_tables!(cli_conn)
+        let cli_cwd = Os.cwd!()
+        let cli_cfg = runner.load_project_config!(cli_cwd)
+        let cli_st = ShellState {
+            conn: cli_conn,
+            db_path: db_path,
+            tape_path: tape_path,
+            data_dir: data_dir,
+            tape_mode: tape.TapeMode.Off,
+            active_sandbox: Option.None,
+            web_srv: Option.None,
+            session_id: "cli",
+            author_kind: "human",
+            home: match Os.home_dir!() {
+                Option.Some(h) => h,
+                Option.None => "",
+            },
+            prev_cwd: cli_cwd,
+            last_status: 0,
+            last_dur_ms: 0,
+            dry_mode: false,
+            is_interactive: false,
+            cfg: cli_cfg,
+            aliases: Map.new(),
+            applied_cfg_root: "",
+            should_exit: false,
+            exit_code: 0,
+        }
+        let sub_toks = Array.drop(args, 1)
+        let res_st = if args[1] == "locks" {
+            _handle_locks_cmd!(cli_st)
+        } else if args[1] == "unlock" {
+            _handle_unlock_cmd!(cli_st, sub_toks)
+        } else {
+            _handle_lock_cmd!(cli_st, sub_toks)
+        }
+        return res_st.last_status
+    }
     var one_shot = ""
     var sandbox_flag = ""
     var standalone_web_port = 0
@@ -3268,7 +3585,7 @@ fn main!() -> i64 {
             return 0
         }
         if a == "--version" {
-            Io.println!("sh2 0.0.3 (Taza)")
+            Io.println!("sh2 0.0.4 (Taza)")
             return 0
         }
         if a == "--db" && i + 1 < len(args) {
@@ -3445,9 +3762,22 @@ fn main!() -> i64 {
             let (c_run, c_app, c_rdy, c_fail) = cockpit.ambient_counts!(st.conn)
             let cockpit_badge = cockpit_core.format_cockpit_badge(c_run, c_app, c_rdy, c_fail)
             let jobs_badge = jobs_core.format_jobs_badge(jobs.running_job_count!(st.conn))
+            let lroot_b = _lock_root!(st)
+            let active_lks = locks.list_locks!(st.conn, lroot_b)
+            var enf_cnt = 0
+            let now_b = Time.now_ms!()
+            for lk in active_lks {
+                if locks_core.is_enforcing(lk, now_b) {
+                    enf_cnt += 1
+                }
+            }
+            let lock_badge = if enf_cnt > 0 { "[locked: ${enf_cnt}]" } else { "" }
             var badge_parts: [str] = []
             if mode_badge != "" {
                 badge_parts = push(badge_parts, mode_badge)
+            }
+            if lock_badge != "" {
+                badge_parts = push(badge_parts, lock_badge)
             }
             if jobs_badge != "" {
                 badge_parts = push(badge_parts, jobs_badge)

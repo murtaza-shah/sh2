@@ -1,0 +1,318 @@
+import std.Array
+import std.Db
+import std.Fs
+import std.Str
+import std.Time
+import locks_core
+import sandbox_core
+
+pub table FileLock {
+    id: i64 primary_key autoincrement,
+    root_path: str,
+    rel_path: str,
+    sealed_hash: str,
+    chmod_ro: bool,
+    unlock_until_ms: i64,
+    reason: str,
+    locked_at: i64,
+    updated_at: i64,
+}
+
+const MODE_RO = 292 // 0o444
+const MODE_RW = 420 // 0o644
+
+pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS FileLock (id INTEGER PRIMARY KEY AUTOINCREMENT, root_path TEXT NOT NULL, rel_path TEXT NOT NULL, sealed_hash TEXT NOT NULL, chmod_ro INTEGER NOT NULL, unlock_until_ms INTEGER NOT NULL, reason TEXT NOT NULL, locked_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE UNIQUE INDEX IF NOT EXISTS idx_filelock_root_rel ON FileLock(root_path, rel_path)")?
+    return Result.Ok(0)
+}
+
+fn _to_record(row: FileLock) -> locks_core.LockRecord {
+    return locks_core.LockRecord {
+        id: row.id,
+        root_path: row.root_path,
+        rel_path: row.rel_path,
+        sealed_hash: row.sealed_hash,
+        chmod_ro: row.chmod_ro,
+        unlock_until_ms: row.unlock_until_ms,
+        reason: row.reason,
+        locked_at: row.locked_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn _blob_path(data_dir: str, hash: str) -> str {
+    return data_dir + "/blobs/" + hash
+}
+
+fn _store_blob!(data_dir: str, src_path: str, hash: str) -> Result<bool, str> {
+    let bdir = data_dir + "/blobs"
+    let _ = Fs.mkdir_all!(bdir)?
+    let dst = _blob_path(data_dir, hash)
+    if Fs.is_file!(dst) {
+        return Result.Ok(true)
+    }
+    let _ = Fs.copy!(src_path, dst)?
+    return Result.Ok(true)
+}
+
+fn _clean_root(p: str) -> str {
+    var out = Str.trim(p)
+    while len(out) > 1 && Str.ends_with(out, "/") {
+        out = Str.substr(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+pub fn list_locks!(conn: Db.Db, root_path_in: str) -> [locks_core.LockRecord] {
+    let _ = ensure_tables!(conn)
+    let root = _clean_root(root_path_in)
+    let rows = if root == "" {
+        sql(conn) { SELECT * FROM FileLock ORDER BY root_path ASC, rel_path ASC LIMIT 200 }
+    } else {
+        sql(conn) { SELECT * FROM FileLock WHERE root_path = $root ORDER BY rel_path ASC LIMIT 200 }
+    }
+    var out: [locks_core.LockRecord] = []
+    for r in rows {
+        out = push(out, _to_record(r))
+    }
+    return out
+}
+
+pub fn find_lock!(conn: Db.Db, root_path_in: str, rel_path_in: str) -> Option<locks_core.LockRecord> {
+    let _ = ensure_tables!(conn)
+    let root = _clean_root(root_path_in)
+    let rel = locks_core.normalize_lock_rel(rel_path_in)
+    let rows = sql(conn) { SELECT * FROM FileLock WHERE root_path = $root AND rel_path = $rel LIMIT 1 }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return Option.Some(_to_record(rows[0]))
+}
+
+// Seal & lock a file (or directory prefix) under root_path.
+// Stores the sealed hash + backup blob in sh2's out-of-repo store and optionally applies chmod 0444.
+pub fn lock_path!(conn: Db.Db, data_dir: str, root_path_in: str, cwd: str, raw_path: str, soft: bool, reason: str) -> Result<locks_core.LockRecord, str> {
+    let _ = ensure_tables!(conn)?
+    let root = _clean_root(root_path_in)
+    let rel = match locks_core.resolve_to_root_rel(root, cwd, raw_path) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("path '${raw_path}' must be inside project root '${root}'"),
+    }
+    let full = root + "/" + rel
+    if !Fs.exists!(full) {
+        return Result.Err("path not found: ${full}")
+    }
+    var hash = ""
+    let is_file = Fs.is_file!(full)
+    if is_file {
+        let data = Fs.read_file!(full)?
+        hash = sandbox_core.content_hash(data)
+        let _ = _store_blob!(data_dir, full, hash)?
+        if !soft {
+            let _ = Fs.chmod!(full, MODE_RO)
+        }
+    }
+    let now = Time.now_ms!()
+    let chmod_ro = is_file && !soft
+    let zero_until = 0
+    match find_lock!(conn, root, rel) {
+        Option.Some(existing) => {
+            let lid = existing.id
+            let eff_reason = if Str.trim(reason) != "" { Str.trim(reason) } else { existing.reason }
+            let _ = sql(conn) { UPDATE FileLock SET sealed_hash = $hash, chmod_ro = $chmod_ro, unlock_until_ms = $zero_until, reason = $eff_reason, updated_at = $now WHERE id = $lid }
+        },
+        Option.None => {
+            let clean_r = Str.trim(reason)
+            let _ = sql(conn) { INSERT INTO FileLock(root_path, rel_path, sealed_hash, chmod_ro, unlock_until_ms, reason, locked_at, updated_at) VALUES($root, $rel, $hash, $chmod_ro, $zero_until, $clean_r, $now, $now) }
+        },
+    }
+    return match find_lock!(conn, root, rel) {
+        Option.Some(rec) => Result.Ok(rec),
+        Option.None => Result.Err("failed to persist file lock for '${rel}'"),
+    }
+}
+
+// Unlock a file permanently (for_ms <= 0) or temporarily for `for_ms` milliseconds (auto-relocks when expired!).
+pub fn unlock_path!(conn: Db.Db, root_path_in: str, cwd: str, raw_path: str, for_ms: i64) -> Result<(locks_core.LockRecord, bool), str> {
+    let _ = ensure_tables!(conn)?
+    let root = _clean_root(root_path_in)
+    let rel = match locks_core.resolve_to_root_rel(root, cwd, raw_path) {
+        Option.Some(r) => r,
+        Option.None => locks_core.normalize_lock_rel(raw_path),
+    }
+    let existing = match find_lock!(conn, root, rel) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("no lock found for '${rel}'"),
+    }
+    let full = root + "/" + existing.rel_path
+    if existing.chmod_ro && Fs.is_file!(full) {
+        let _ = Fs.chmod!(full, MODE_RW)
+    }
+    let lid = existing.id
+    if for_ms > 0 {
+        let now = Time.now_ms!()
+        let until_ms = now + for_ms
+        let _ = sql(conn) { UPDATE FileLock SET unlock_until_ms = $until_ms, updated_at = $now WHERE id = $lid }
+        let updated = locks_core.LockRecord { ..existing, unlock_until_ms: until_ms, updated_at: now }
+        return Result.Ok((updated, true))
+    }
+    let _ = sql(conn) { DELETE FROM FileLock WHERE id = $lid }
+    return Result.Ok((existing, false))
+}
+
+// Auto-relock any lock whose temporary `--for` unlock window has expired (re-sealing its current hash & restoring chmod 0444).
+pub fn relock_expired!(conn: Db.Db, data_dir: str, root_path_in: str, now_ms: i64) -> [str] {
+    let locks = list_locks!(conn, root_path_in)
+    var relocked: [str] = []
+    for lk in locks {
+        match locks_core.lock_status(lk, now_ms) {
+            locks_core.LockStatus.Expired => {
+                let full = lk.root_path + "/" + lk.rel_path
+                var new_hash = lk.sealed_hash
+                if Fs.is_file!(full) {
+                    match Fs.read_file!(full) {
+                        Result.Ok(data) => {
+                            new_hash = sandbox_core.content_hash(data)
+                            let _ = _store_blob!(data_dir, full, new_hash)
+                        },
+                        Result.Err(_) => {},
+                    }
+                    if lk.chmod_ro {
+                        let _ = Fs.chmod!(full, MODE_RO)
+                    }
+                }
+                let lid = lk.id
+                let zero = 0
+                let _ = sql(conn) { UPDATE FileLock SET sealed_hash = $new_hash, unlock_until_ms = $zero, updated_at = $now_ms WHERE id = $lid }
+                relocked = push(relocked, lk.rel_path)
+            },
+            _ => {},
+        }
+    }
+    return relocked
+}
+
+// Verify all locks under root_path against their out-of-repo sealed hashes.
+pub fn verify_locks!(conn: Db.Db, data_dir: str, root_path_in: str, now_ms: i64) -> [locks_core.VerifyReport] {
+    let relocked = relock_expired!(conn, data_dir, root_path_in, now_ms)
+    let locks = list_locks!(conn, root_path_in)
+    var out: [locks_core.VerifyReport] = []
+    for lk in locks {
+        var was_relocked = false
+        for rp in relocked {
+            if rp == lk.rel_path {
+                was_relocked = true
+                break
+            }
+        }
+        if was_relocked {
+            out = push(out, locks_core.VerifyReport {
+                rel_path: lk.rel_path,
+                state: locks_core.VerifyState.Relocked,
+                expected_hash: lk.sealed_hash,
+                actual_hash: lk.sealed_hash,
+                reason: lk.reason,
+            })
+            continue
+        }
+        match locks_core.lock_status(lk, now_ms) {
+            locks_core.LockStatus.TempUnlocked(rem) => {
+                out = push(out, locks_core.VerifyReport {
+                    rel_path: lk.rel_path,
+                    state: locks_core.VerifyState.TempUnlocked(rem),
+                    expected_hash: lk.sealed_hash,
+                    actual_hash: "",
+                    reason: lk.reason,
+                })
+                continue
+            },
+            _ => {},
+        }
+        let full = lk.root_path + "/" + lk.rel_path
+        if !Fs.exists!(full) {
+            out = push(out, locks_core.VerifyReport {
+                rel_path: lk.rel_path,
+                state: locks_core.VerifyState.Missing,
+                expected_hash: lk.sealed_hash,
+                actual_hash: "",
+                reason: lk.reason,
+            })
+            continue
+        }
+        if lk.sealed_hash == "" || Fs.is_dir!(full) {
+            out = push(out, locks_core.VerifyReport {
+                rel_path: lk.rel_path,
+                state: locks_core.VerifyState.Ok,
+                expected_hash: lk.sealed_hash,
+                actual_hash: lk.sealed_hash,
+                reason: lk.reason,
+            })
+            continue
+        }
+        let actual_hash = match Fs.read_file!(full) {
+            Result.Ok(data) => sandbox_core.content_hash(data),
+            Result.Err(_) => "",
+        }
+        let st = if actual_hash == lk.sealed_hash {
+            locks_core.VerifyState.Ok
+        } else {
+            locks_core.VerifyState.Tampered
+        }
+        out = push(out, locks_core.VerifyReport {
+            rel_path: lk.rel_path,
+            state: st,
+            expected_hash: lk.sealed_hash,
+            actual_hash: actual_hash,
+            reason: lk.reason,
+        })
+    }
+    return out
+}
+
+// Restore a locked file from sh2's content-addressed blob store back to its exact sealed bytes and re-apply chmod 0444.
+pub fn restore_locked_file!(conn: Db.Db, data_dir: str, root_path_in: str, cwd: str, raw_path: str) -> Result<locks_core.LockRecord, str> {
+    let root = _clean_root(root_path_in)
+    let rel = match locks_core.resolve_to_root_rel(root, cwd, raw_path) {
+        Option.Some(r) => r,
+        Option.None => locks_core.normalize_lock_rel(raw_path),
+    }
+    let lk = match find_lock!(conn, root, rel) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("no lock found for '${rel}'"),
+    }
+    if lk.sealed_hash == "" {
+        return Result.Err("lock '${lk.rel_path}' is a directory prefix without a single sealed file blob")
+    }
+    let blob = _blob_path(data_dir, lk.sealed_hash)
+    if !Fs.is_file!(blob) {
+        return Result.Err("sealed backup blob missing for '${lk.rel_path}' (${lk.sealed_hash})")
+    }
+    let full = root + "/" + lk.rel_path
+    if Fs.is_file!(full) {
+        let _ = Fs.chmod!(full, MODE_RW)
+    }
+    let _ = Fs.copy!(blob, full)?
+    if lk.chmod_ro {
+        let _ = Fs.chmod!(full, MODE_RO)
+    }
+    return Result.Ok(lk)
+}
+
+// Fast hook check for `sh2 lock --gate <path>`: returns Ok(true) if allowed, Err(reason) if blocked by an active lock.
+pub fn gate_path!(conn: Db.Db, data_dir: str, root_path_in: str, cwd: str, raw_path: str, now_ms: i64) -> Result<bool, str> {
+    let root = _clean_root(root_path_in)
+    let _ = relock_expired!(conn, data_dir, root, now_ms)
+    let rel = match locks_core.resolve_to_root_rel(root, cwd, raw_path) {
+        Option.Some(r) => r,
+        Option.None => return Result.Ok(true),
+    }
+    let locks = list_locks!(conn, root)
+    for lk in locks {
+        if locks_core.is_enforcing(lk, now_ms) && locks_core.path_matches_lock(lk.rel_path, rel) {
+            let why = if lk.reason != "" { " (${lk.reason})" } else { "" }
+            return Result.Err("locked by sh2: '${lk.rel_path}'${why} — run ':unlock ${lk.rel_path} --for 15m' to allow edits")
+        }
+    }
+    return Result.Ok(true)
+}

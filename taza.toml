@@ -1,5 +1,5 @@
 name = "sh2"
-version = "0.0.3"
+version = "0.0.4"
 entry = "src/main.taza"
 target = "host"
 
@@ -50,3 +50,9 @@ name = "jobs-core-is-pure"
 files = "src/jobs_core.taza"
 forbid_impure = true
 message = "src/jobs_core.taza must remain pure"
+
+[[rule]]
+name = "locks-core-is-pure"
+files = "src/locks_core.taza"
+forbid_impure = true
+message = "src/locks_core.taza must remain pure"

@@ -10,6 +10,8 @@ import std.Term
 import std.Time
 import ansi
 import config
+import locks
+import locks_core
 import pipe
 import runner
 import sandbox_core
@@ -20,6 +22,7 @@ pub table SandboxSession {
     root_path: str,
     sandbox_path: str,
     origin_cwd: str,
+    backend: str,
     state_name: str,
     lifecycle_json: str,
     base_manifest_json: str,
@@ -43,6 +46,7 @@ pub struct ActiveSandbox {
     root_path: str,
     sandbox_path: str,
     origin_cwd: str,
+    backend: str,
 }
 
 pub struct PendingUndo {
@@ -84,10 +88,13 @@ pub fn default_data_dir!() -> str {
 }
 
 pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
-    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS SandboxSession (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, root_path TEXT NOT NULL, sandbox_path TEXT NOT NULL, origin_cwd TEXT NOT NULL, state_name TEXT NOT NULL, lifecycle_json TEXT NOT NULL, base_manifest_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS SandboxSession (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, root_path TEXT NOT NULL, sandbox_path TEXT NOT NULL, origin_cwd TEXT NOT NULL, backend TEXT NOT NULL DEFAULT 'copy', state_name TEXT NOT NULL, lifecycle_json TEXT NOT NULL, base_manifest_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    // Safe migration for pre-worktree sh2.db files missing the backend column
+    let _ = Db.exec!(conn, "ALTER TABLE SandboxSession ADD COLUMN backend TEXT NOT NULL DEFAULT 'copy'")
     let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_sandbox_state ON SandboxSession(state_name, updated_at DESC)")?
     let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS UndoEntry (id INTEGER PRIMARY KEY AUTOINCREMENT, root_path TEXT NOT NULL, label TEXT NOT NULL, kind TEXT NOT NULL, diff_json TEXT NOT NULL, is_undone INTEGER NOT NULL, created_at INTEGER NOT NULL)")?
     let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_undo_root ON UndoEntry(root_path, is_undone, id DESC)")?
+    let _ = locks.ensure_tables!(conn)?
     return Result.Ok(0)
 }
 
@@ -308,7 +315,110 @@ pub fn list_live_sandboxes!(conn: Db.Db) -> [SandboxSession] {
     return sql(conn) { SELECT * FROM SandboxSession WHERE state_name = $st_active OR state_name = $st_detached ORDER BY id DESC LIMIT 50 }
 }
 
-// Create a new sandbox session from root_path, persist baseline manifest + blobs, and return the ActiveSandbox handle.
+fn _strip_trailing_slash(p: str) -> str {
+    var out = Str.trim(p)
+    while len(out) > 1 && Str.ends_with(out, "/") {
+        out = Str.substr(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+// Detect whether `root_path` is a real git repo root with at least one commit (eligible for `git worktree`).
+fn _is_git_worktree_eligible!(root_path: str) -> bool {
+    let clean = _strip_trailing_slash(root_path)
+    match Os.exec!("git", ["-C", clean, "rev-parse", "--show-toplevel"]) {
+        Result.Ok(r1) => {
+            if r1.status != 0 {
+                return false
+            }
+            let top = _strip_trailing_slash(r1.stdout)
+            if top != clean {
+                return false
+            }
+        },
+        Result.Err(_) => return false,
+    }
+    match Os.exec!("git", ["-C", clean, "rev-parse", "--verify", "HEAD"]) {
+        Result.Ok(r2) => return r2.status == 0,
+        Result.Err(_) => return false,
+    }
+}
+
+// Create a real detached `git worktree`, overlay dirty/untracked files from root_path, and symlink heavy dep dirs.
+fn _create_worktree_sandbox!(root_path: str, sb_path: str, sb_cfg: config.SandboxConfig) -> Result<bool, str> {
+    let add_res = Os.exec!("git", ["-C", root_path, "worktree", "add", "--detach", sb_path, "HEAD"])?
+    if add_res.status != 0 {
+        let err_s = Str.trim(add_res.stderr)
+        return Result.Err(if err_s != "" { "git worktree add failed: ${err_s}" } else { "git worktree add failed" })
+    }
+
+    // Overlay dirty & untracked files from root_path into the new worktree so uncommitted work is visible inside the lane/sandbox
+    match Os.exec!("git", ["-C", root_path, "status", "--porcelain", "-uall"]) {
+        Result.Ok(st) => {
+            if st.status == 0 {
+                for raw_ln in Str.lines(st.stdout) {
+                    if len(raw_ln) < 4 {
+                        continue
+                    }
+                    let xy = Str.substr(raw_ln, 0, 2)
+                    var rel = Str.trim(Str.substr(raw_ln, 3, len(raw_ln) - 3))
+                    // Handle renames ("old -> new")
+                    let arrow = Str.find(rel, " -> ")
+                    if arrow >= 0 {
+                        rel = Str.substr(rel, arrow + 4, len(rel) - arrow - 4)
+                    }
+                    if len(rel) >= 2 && Str.starts_with(rel, "\"") && Str.ends_with(rel, "\"") {
+                        rel = Str.substr(rel, 1, len(rel) - 2)
+                    }
+                    if sandbox_core.should_ignore_rel(rel, false, sb_cfg.symlink_dirs, sb_cfg.ignore) {
+                        continue
+                    }
+                    let src_full = root_path + "/" + rel
+                    let dst_full = sb_path + "/" + rel
+                    if Str.contains(xy, "D") && !Fs.exists!(src_full) {
+                        if Fs.exists!(dst_full) {
+                            let _ = Fs.remove!(dst_full)
+                        }
+                    } else if Fs.is_file!(src_full) {
+                        let parent = _parent_of(dst_full)
+                        if parent != "" {
+                            let _ = Fs.mkdir_all!(parent)
+                        }
+                        let _ = Fs.copy!(src_full, dst_full)
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+
+    // Symlink heavy dependency directories (node_modules, target, .venv, .taza, etc.) when absent in the worktree
+    for dname in sb_cfg.symlink_dirs {
+        if dname == "" {
+            continue
+        }
+        let src_d = root_path + "/" + dname
+        let dst_d = sb_path + "/" + dname
+        if Fs.is_dir!(src_d) && !Fs.exists!(dst_d) {
+            let _ = Os.exec!("ln", ["-s", src_d, dst_d])
+        }
+    }
+    return Result.Ok(true)
+}
+
+fn _cleanup_sandbox_dir!(root_path: str, sb_path: str, backend: str) -> void {
+    if backend == "worktree" {
+        let _ = Os.exec!("git", ["-C", root_path, "worktree", "remove", "--force", sb_path])
+        if Fs.exists!(sb_path) {
+            let _ = Fs.remove_all!(sb_path)
+        }
+        let _ = Os.exec!("git", ["-C", root_path, "worktree", "prune"])
+        return
+    }
+    let _ = Fs.remove_all!(sb_path)
+}
+
+// Create a new sandbox session from root_path (real `git worktree` in git repos, copy fallback in non-git dirs).
 pub fn create_sandbox!(conn: Db.Db, data_dir: str, root_path: str, origin_cwd: str, home: str, raw_name: str, sb_cfg: config.SandboxConfig) -> Result<ActiveSandbox, str> {
     let _ = sandbox_core.validate_sandbox_root(root_path, home)?
     let _ = ensure_tables!(conn)?
@@ -332,13 +442,33 @@ pub fn create_sandbox!(conn: Db.Db, data_dir: str, root_path: str, origin_cwd: s
     }
     // Scan baseline manifest & cache all baseline blobs first
     let base_manifest = scan_manifest!(root_path, false, sb_cfg, true, data_dir)?
-    let clone_res = _clone_tree_rec!(root_path, sb_path, "", sb_cfg, max_bytes, 0)
-    match clone_res {
-        Result.Err(e) => {
-            let _ = Fs.remove_all!(sb_path)
-            return Result.Err(e)
-        },
-        Result.Ok(_) => {},
+    var backend = "copy"
+    if _is_git_worktree_eligible!(root_path) {
+        match _create_worktree_sandbox!(root_path, sb_path, sb_cfg) {
+            Result.Ok(_) => {
+                backend = "worktree"
+            },
+            Result.Err(_) => {
+                let _ = _cleanup_sandbox_dir!(root_path, sb_path, "worktree")
+                let clone_res = _clone_tree_rec!(root_path, sb_path, "", sb_cfg, max_bytes, 0)
+                match clone_res {
+                    Result.Err(e) => {
+                        let _ = Fs.remove_all!(sb_path)
+                        return Result.Err(e)
+                    },
+                    Result.Ok(_) => {},
+                }
+            },
+        }
+    } else {
+        let clone_res = _clone_tree_rec!(root_path, sb_path, "", sb_cfg, max_bytes, 0)
+        match clone_res {
+            Result.Err(e) => {
+                let _ = Fs.remove_all!(sb_path)
+                return Result.Err(e)
+            },
+            Result.Ok(_) => {},
+        }
     }
     let ctx = sandbox_core.SandboxLifecycleCtx {
         name: name,
@@ -350,10 +480,10 @@ pub fn create_sandbox!(conn: Db.Db, data_dir: str, root_path: str, origin_cwd: s
     let ljson = sandbox_core.SandboxLifecycle.save(m0)
     let base_json = to_json(base_manifest)
     let sname = "Active"
-    let _ = sql(conn) { INSERT INTO SandboxSession(name, root_path, sandbox_path, origin_cwd, state_name, lifecycle_json, base_manifest_json, created_at, updated_at) VALUES($name, $root_path, $sb_path, $origin_cwd, $sname, $ljson, $base_json, $now, $now) }
+    let _ = sql(conn) { INSERT INTO SandboxSession(name, root_path, sandbox_path, origin_cwd, backend, state_name, lifecycle_json, base_manifest_json, created_at, updated_at) VALUES($name, $root_path, $sb_path, $origin_cwd, $backend, $sname, $ljson, $base_json, $now, $now) }
     let rows = sql(conn) { SELECT * FROM SandboxSession ORDER BY id DESC LIMIT 1 }
     if len(rows) == 0 {
-        let _ = Fs.remove_all!(sb_path)
+        let _ = _cleanup_sandbox_dir!(root_path, sb_path, backend)
         return Result.Err("failed to persist sandbox session")
     }
     return Result.Ok(ActiveSandbox {
@@ -362,6 +492,7 @@ pub fn create_sandbox!(conn: Db.Db, data_dir: str, root_path: str, origin_cwd: s
         root_path: root_path,
         sandbox_path: sb_path,
         origin_cwd: origin_cwd,
+        backend: backend,
     })
 }
 
@@ -405,6 +536,7 @@ pub fn resume_sandbox!(conn: Db.Db, name_or_id: str) -> Result<ActiveSandbox, st
         root_path: row.root_path,
         sandbox_path: row.sandbox_path,
         origin_cwd: row.origin_cwd,
+        backend: row.backend,
     })
 }
 
@@ -527,6 +659,19 @@ pub fn commit_sandbox!(conn: Db.Db, data_dir: str, name_or_id: str, force: bool,
         return Result.Err("conflict(s) detected on real tree: ${Str.join(msgs, "; ")} — use ':sandbox commit --force' to overwrite")
     }
     let sb_diff = sandbox_core.diff_manifests(base, sb_cur)
+    // Tool-agnostic File Lock Gate: refuse committing any sandbox/lane that modified or deleted a locked file!
+    let now_ms = Time.now_ms!()
+    let _ = locks.relock_expired!(conn, data_dir, row.root_path, now_ms)
+    let active_locks = locks.list_locks!(conn, row.root_path)
+    let lock_hits = locks_core.check_diff_against_locks(active_locks, sb_diff, now_ms)
+    if len(lock_hits) > 0 && !force {
+        var lmsgs: [str] = []
+        for hit in lock_hits {
+            let why = if hit.1.reason != "" { " (${hit.1.reason})" } else { "" }
+            lmsgs = push(lmsgs, "${hit.0}${why}")
+        }
+        return Result.Err("locked file(s) modified in sandbox/lane: ${Str.join(lmsgs, ", ")} — run ':unlock <path> --for 15m' first, or discard")
+    }
     // Build exact real_before -> real_after diff for the :undo record so :undo restores exact pre-commit real state!
     var undo_changes: [sandbox_core.FileChange] = []
     var u_add = 0
@@ -613,11 +758,57 @@ pub fn commit_sandbox!(conn: Db.Db, data_dir: str, name_or_id: str, force: bool,
         Result.Ok(m1) => _update_session_lifecycle!(conn, row.id, m1),
         Result.Err(_) => {},
     }
-    let _ = Fs.remove_all!(row.sandbox_path)
+    let _ = _cleanup_sandbox_dir!(row.root_path, row.sandbox_path, row.backend)
     return Result.Ok(CommitOutcome {
         diff: real_diff,
         undo_id: undo_id,
     })
+}
+
+// Promote a worktree-backed sandbox/lane into a real git branch (with all changes committed on that branch), then clean up the worktree.
+pub fn promote_sandbox_branch!(conn: Db.Db, data_dir: str, name_or_id: str, branch_in: str, sb_cfg: config.SandboxConfig) -> Result<str, str> {
+    let row = match find_live_sandbox!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("sandbox '${name_or_id}' not found"),
+    }
+    if row.backend != "worktree" {
+        return Result.Err("sandbox '${row.name}' is copy-backed (not a git worktree); use ':sandbox commit' instead")
+    }
+    let branch = if Str.trim(branch_in) != "" {
+        Str.trim(branch_in)
+    } else {
+        "sh2/${row.name}"
+    }
+    // Enforce file locks before promoting a branch too!
+    let now_ms = Time.now_ms!()
+    let _ = locks.relock_expired!(conn, data_dir, row.root_path, now_ms)
+    let base: Map<str, sandbox_core.FileEntry> = from_json<Map<str, sandbox_core.FileEntry>>(row.base_manifest_json)?
+    let sb_cur = scan_manifest!(row.sandbox_path, false, sb_cfg, false, data_dir)?
+    let sb_diff = sandbox_core.diff_manifests(base, sb_cur)
+    let lock_hits = locks_core.check_diff_against_locks(locks.list_locks!(conn, row.root_path), sb_diff, now_ms)
+    if len(lock_hits) > 0 {
+        var lmsgs: [str] = []
+        for hit in lock_hits {
+            lmsgs = push(lmsgs, hit.0)
+        }
+        return Result.Err("locked file(s) modified in worktree: ${Str.join(lmsgs, ", ")} — unlock before creating branch")
+    }
+    let co = Os.exec!("git", ["-C", row.sandbox_path, "checkout", "-b", branch])?
+    if co.status != 0 {
+        return Result.Err("git checkout -b ${branch} failed: ${Str.trim(co.stderr)}")
+    }
+    let _ = Os.exec!("git", ["-C", row.sandbox_path, "add", "-A"])?
+    let cm = Os.exec!("git", ["-C", row.sandbox_path, "commit", "-m", "sh2 lane: ${row.name}"])?
+    if cm.status != 0 && !Str.contains(cm.stdout, "nothing to commit") {
+        return Result.Err("git commit on branch '${branch}' failed: ${Str.trim(cm.stderr)}")
+    }
+    let m0 = sandbox_core.SandboxLifecycle.load(row.lifecycle_json)?
+    match m0 |> sandbox_core.SandboxLifecycle.send(sandbox_core.SandboxLifecycleEvent.Commit(0)) {
+        Result.Ok(m1) => _update_session_lifecycle!(conn, row.id, m1),
+        Result.Err(_) => {},
+    }
+    let _ = _cleanup_sandbox_dir!(row.root_path, row.sandbox_path, row.backend)
+    return Result.Ok(branch)
 }
 
 // Discard a sandbox completely without touching the real working tree.
@@ -631,7 +822,7 @@ pub fn discard_sandbox!(conn: Db.Db, name_or_id: str) -> Result<SandboxSession, 
         Result.Ok(m1) => _update_session_lifecycle!(conn, row.id, m1),
         Result.Err(_) => {},
     }
-    let _ = Fs.remove_all!(row.sandbox_path)
+    let _ = _cleanup_sandbox_dir!(row.root_path, row.sandbox_path, row.backend)
     return Result.Ok(row)
 }
 

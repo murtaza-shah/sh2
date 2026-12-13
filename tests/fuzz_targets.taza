@@ -12,6 +12,7 @@ import entities
 import help
 import jobs_core
 import lenses
+import locks_core
 import par
 import pipe
 import sandbox_core
@@ -350,6 +351,27 @@ pub fn fuzz_actions_lenses_jobs(raw: str) -> bool {
     return true
 }
 
+pub fn fuzz_locks_core(raw: str) -> bool {
+    let _ = locks_core.parse_duration_ms(raw)
+    let toks = pipe.tokenize(raw)
+    let _ = locks_core.parse_lock_tokens(toks)
+    let _ = locks_core.parse_unlock_tokens(toks)
+    let _ = locks_core.resolve_to_root_rel("/repo", "/repo", raw)
+    let lk = locks_core.LockRecord {
+        id: 1,
+        root_path: "/repo",
+        rel_path: "dew.toml",
+        sealed_hash: "h",
+        chmod_ro: true,
+        unlock_until_ms: 0,
+        reason: "",
+        locked_at: 0,
+        updated_at: 0,
+    }
+    let _ = locks_core.check_cmd_against_locks([lk], "/repo", "/repo", raw, 1000)
+    return true
+}
+
 // Smoke test so `taza test` also validates all fuzz targets compile & pass on baseline seeds
 fn test_fuzz_targets_smoke!() -> void {
     let seeds = ["", "[flows.env]\nargs = [\"a\"]\n[[flows.env.step]]\nname = \"s1\"\ncmd = \"echo hi\"\n", "\x1b[31mred\x1b[0m\r\nhello", "split \nfoo,bar", "head -9223372036854775807\na\nb\n", "tail -9223372036854775807\na\nb\n", "par [a, b] { echo {} }", "GET / HTTP/1.1\r\nHost: localhost.evil.com\r\n\r\n", "WITH x AS (SELECT 1) DELETE\tFROM CommandRun", "999999999999999999d"]
@@ -362,6 +384,7 @@ fn test_fuzz_targets_smoke!() -> void {
         Test.assert_true!(fuzz_entities(s), "fuzz_entities smoke")
         Test.assert_true!(fuzz_cockpit_core(s), "fuzz_cockpit_core smoke")
         Test.assert_true!(fuzz_actions_lenses_jobs(s), "fuzz_actions_lenses_jobs smoke")
+        Test.assert_true!(fuzz_locks_core(s), "fuzz_locks_core smoke")
     }
     let v = fuzz_editor_mbt(Prop.tape_from_bytes("abcdefghijklmno1234567890"))
     Test.assert_true!(v == Prop.Verdict.Pass, "fuzz_editor_mbt smoke")
