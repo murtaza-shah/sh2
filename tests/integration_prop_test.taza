@@ -89,6 +89,11 @@ fn test_prop_complete_input!() -> void {
     Test.assert_eq!(r_json.candidates, [".user.name", ".user.nick"], "json key completion")
     let r_flow = complete.complete_input!(conn, ":flow start dep", 15, "/tmp", cfg, aliases)
     Test.assert_eq!(r_flow.buf, ":flow start deploy ", "flow name unique completion")
+    let _ = flow.start_flow!(conn, cfg.flows[0], cfg.tasks, [])
+    let r_flow_rm = complete.complete_input!(conn, ":flow rm ", 9, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_flow_rm.buf, ":flow rm 1 ", "flow rm completes persisted flow id")
+    let r_flow_force = complete.complete_input!(conn, ":flow rm --f", 12, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_flow_force.buf, ":flow rm --force ", "flow rm completes --force flag")
     let r_task = complete.complete_input!(conn, ":bui", 4, "/tmp", cfg, aliases)
     Test.assert_eq!(r_task.buf, ":build ", "task unique completion")
 }
@@ -157,6 +162,30 @@ fn test_runner_and_par_integration!() -> void {
             Test.assert_true!(Str.contains(ls[2], "three\t0\t") && Str.contains(ls[2], "hi_three"), "par row 2")
         },
         Option.None => Test.fail!("parse_par unexpectedly None"),
+    }
+    // 5. run_pty_with_opts_live! preserves the rolling tail on chatty (>256 KiB) output and fires heartbeat callbacks while silent
+    let empty_env: Map<str, str> = Map.new()
+    let chatty_cmd = "i=0; while [ \$i -lt 5000 ]; do printf 'heartbeat-log-line-0123456789012345678901234567890123456789 %d\\n' \$i; i=\$((i+1)); done; echo TAIL_MARKER_999"
+    match runner.run_pty_with_opts_live!(chatty_cmd, tmp, empty_env, [], 0, |_| {}) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "chatty live run exit 0")
+            Test.assert_true!(len(r.raw_out) <= 262144, "live rolling tail bounded to 256 KiB")
+            Test.assert_true!(Str.contains(r.plain_out, "TAIL_MARKER_999"), "live rolling tail retains final error/marker line")
+        },
+        Result.Err(e) => Test.fail!("chatty run_pty_with_opts_live failed: ${e}"),
+    }
+    let hb_count = cell_new!(0)
+    let hb_elapsed = cell_new!(0)
+    match runner.run_pty_with_opts_live!("sleep 0.22", tmp, empty_env, [], 60, |elapsed_ms| => {
+        cell_set!(hb_count, cell_get!(hb_count) + 1)
+        cell_set!(hb_elapsed, elapsed_ms)
+    }) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "silent heartbeat run exit 0")
+            Test.assert_true!(cell_get!(hb_count) >= 1, "heartbeat callback fired while silent")
+            Test.assert_true!(cell_get!(hb_elapsed) >= 50, "heartbeat callback received positive elapsed ms")
+        },
+        Result.Err(e) => Test.fail!("heartbeat run_pty_with_opts_live failed: ${e}"),
     }
 }
 
@@ -229,5 +258,27 @@ fn test_web_server_http_integration!() -> void {
         },
         Result.Err(e) => Test.fail!("ok /api/sql failed: ${e}"),
     }
+    // 6. /api/flow/rm guards active flows unless force=1
+    let flow_toml = "[flows.gated]\n[[flows.gated.step]]\nname = \"gate\"\nkind = \"gate\"\nprompt = \"Ship?\"\n"
+    let fcfg = config.parse_config(tmp, flow_toml)
+    let fid = match flow.start_flow!(conn, fcfg.flows[0], fcfg.tasks, []) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            Test.fail!("start_flow in web test failed: ${e}")
+            return
+        },
+    }
+    let rm_guarded = Http.request_new("POST", "${base}/api/flow/rm?id=${fid}") |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(rm_guarded) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 400, "/api/flow/rm refuses active flow without force"),
+        Result.Err(e) => Test.fail!("/api/flow/rm guarded failed: ${e}"),
+    }
+    let rm_forced = Http.request_new("POST", "${base}/api/flow/rm?id=${fid}&force=1")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(rm_forced) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 200, "/api/flow/rm with force=1 succeeds"),
+        Result.Err(e) => Test.fail!("/api/flow/rm forced failed: ${e}"),
+    }
+    Test.assert_true!(flow.load_flow_row!(conn, fid) == Option.None, "forced /api/flow/rm deleted flow row")
     Test.assert_eq!(web.client_count!(srv), 0, "0 SSE clients")
 }

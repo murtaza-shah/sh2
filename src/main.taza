@@ -684,7 +684,7 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
     }
     if sub == "status" {
         if len(toks) >= 3 {
-            match Conv.parse_i64(toks[2]) {
+            match flow.parse_flow_id(toks[2]) {
                 Result.Ok(fid) => {
                     match flow.load_flow_row!(st.conn, fid) {
                         Option.Some(r) => {
@@ -747,10 +747,10 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
                 last_status: 1,
             }
         }
-        let fid = match Conv.parse_i64(toks[2]) {
+        let fid = match flow.parse_flow_id(toks[2]) {
             Result.Ok(v) => v,
-            Result.Err(_) => {
-                Io.eprintln!("invalid flow id: ${toks[2]}")
+            Result.Err(e) => {
+                Io.eprintln!(e)
                 return ShellState {
                     ..st,
                     last_status: 1,
@@ -781,11 +781,69 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
             },
         }
     }
+    if sub == "rm" {
+        var force = false
+        var ids: [i64] = []
+        var i = 2
+        while i < len(toks) {
+            let arg = toks[i]
+            if arg == "--force" || arg == "-f" {
+                force = true
+            } else {
+                match flow.parse_flow_id(arg) {
+                    Result.Ok(v) => {
+                        ids = push(ids, v)
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!(e)
+                        return ShellState {
+                            ..st,
+                            last_status: 1,
+                        }
+                    },
+                }
+            }
+            i += 1
+        }
+        if len(ids) == 0 {
+            Io.eprintln!("usage: :flow rm [--force] <id> [id2...]")
+            return ShellState {
+                ..st,
+                last_status: 1,
+            }
+        }
+        var removed_any = false
+        var had_err = false
+        for fid in ids {
+            match flow.remove_flow!(st.conn, fid, force) {
+                Result.Ok(r) => {
+                    Io.println!("Removed flow #${r.id} (${r.name}) [${r.state_name}]")
+                    removed_any = true
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("flow rm error: ${e}")
+                    had_err = true
+                },
+            }
+        }
+        if removed_any {
+            _notify_web!(st)
+        }
+        return ShellState {
+            ..st,
+            last_status: if had_err {
+                1
+            } else {
+                0
+            },
+            last_dur_ms: 0,
+        }
+    }
     if sub == "graph" {
         var cur_state = ""
         var snap = ""
         if len(toks) >= 3 {
-            match Conv.parse_i64(toks[2]) {
+            match flow.parse_flow_id(toks[2]) {
                 Result.Ok(fid) => {
                     match flow.load_flow_row!(st.conn, fid) {
                         Option.Some(r) => {
@@ -811,7 +869,7 @@ fn _handle_flow_cmd!(st: ShellState, toks: [str]) -> ShellState {
             last_status: 0,
         }
     }
-    Io.eprintln!("usage: :flow list | start <name> [target] | status [id] | send <id> Approve|Reject | graph [id]")
+    Io.eprintln!("usage: :flow list | start <name> [target] | status [id] | send <id> Approve|Reject | rm [--force] <id>... | graph [id]")
     return ShellState {
         ..st,
         last_status: 1,
@@ -4305,7 +4363,7 @@ fn main!() -> i64 {
             return 0
         }
         if a == "--version" {
-            Io.println!("sh2 0.0.7 (Taza)")
+            Io.println!("sh2 0.0.8 (Taza)")
             return 0
         }
         if a == "--db" && i + 1 < len(args) {

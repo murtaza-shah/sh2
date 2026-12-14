@@ -13,6 +13,7 @@ import cockpit
 import config
 import db
 import entities
+import flow
 import pipe
 import sandbox
 
@@ -753,7 +754,7 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
             }
         }
     } else if before_trim == ":flow" {
-        for sub in ["graph", "list", "send", "start", "status"] {
+        for sub in ["graph", "list", "rm", "send", "start", "status"] {
             if Str.starts_with(sub, token) {
                 cands = push(cands, sub)
             }
@@ -762,6 +763,16 @@ pub fn complete_input!(conn: Db.Db, buf: str, cursor: i64, home: str, cfg: confi
         for f in cfg.flows {
             if Str.starts_with(f.name, token) {
                 cands = push(cands, f.name)
+            }
+        }
+    } else if before_trim == ":flow rm" || before_trim == ":flow rm --force" || before_trim == ":flow rm -f" || before_trim == ":flow status" || before_trim == ":flow graph" || before_trim == ":flow send" {
+        if before_trim == ":flow rm" && Str.starts_with(token, "-") && Str.starts_with("--force", token) {
+            cands = push(cands, "--force")
+        }
+        for r in flow.recent_flows!(conn, 30) {
+            let id_s = Conv.i64_to_str(r.id)
+            if Str.starts_with(id_s, token) {
+                cands = push(cands, id_s)
             }
         }
     } else {

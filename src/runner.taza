@@ -262,13 +262,20 @@ pub fn run_captured!(cmd: str) -> Result<RunResult, str> {
     })
 }
 
-// Run a command in a non-interactive PTY with isolated per-step env vars, optional cwd, and positional args ($1..$N).
-pub fn run_pty_with_opts!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args: [str]) -> Result<RunResult, str> {
+fn _run_pty_with_opts!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args: [str], stream_output: bool, heartbeat_ms: i64, on_heartbeat: fn(i64) => void) -> Result<RunResult, str> {
     let started = Time.now_ms!()
     let sh = backing_shell!()
     var opts = Pty.default_options()
         |> Pty.with_env("PAGER", "cat")
         |> Pty.with_env("GIT_PAGER", "cat")
+    if stream_output && Term.is_tty!() {
+        match Term.size!() {
+            Result.Ok(sz) => {
+                opts = Pty.with_size(opts, sz.cols, sz.rows)
+            },
+            Result.Err(_) => {},
+        }
+    }
     if cwd != "" {
         opts = Pty.with_cwd(opts, cwd)
     }
@@ -291,20 +298,66 @@ pub fn run_pty_with_opts!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args
     defer Pty.close!(p)
     var chunks: [str] = []
     var captured_bytes = 0
+    var last_activity = Time.now_ms!()
+    var output_line_open = false
+    let timeout_ms = if stream_output && heartbeat_ms > 0 {
+        if heartbeat_ms < 20 {
+            20
+        } else if heartbeat_ms < 1000 {
+            heartbeat_ms
+        } else {
+            1000
+        }
+    } else {
+        -1
+    }
     while true {
-        match Pty.read!(p, 4096)? {
-            Option.Some(chunk) => {
-                if captured_bytes < 262144 {
+        match Pty.poll_read!(p, 4096, timeout_ms)? {
+            Pty.ReadEvent.Data(chunk) => {
+                if stream_output {
+                    Io.print!(chunk)
+                    Io.flush!()
+                    last_activity = Time.now_ms!()
+                    output_line_open = ansi.chunk_leaves_line_open(output_line_open, chunk)
+                    chunks = push(chunks, chunk)
+                    captured_bytes += len(chunk)
+                    if captured_bytes > 524288 {
+                        let tail = ansi.cap_tail_bytes(Str.join(chunks, ""), 262144)
+                        chunks = [tail]
+                        captured_bytes = len(tail)
+                    }
+                } else if captured_bytes < 262144 {
                     let take = ansi.cap_bytes(chunk, 262144 - captured_bytes)
                     chunks = push(chunks, take)
                     captured_bytes += len(take)
                 }
             },
-            Option.None => break,
+            Pty.ReadEvent.Timeout => {
+                let now = Time.now_ms!()
+                if stream_output && heartbeat_ms > 0 && now - last_activity >= heartbeat_ms {
+                    if output_line_open {
+                        Io.println!("")
+                    }
+                    on_heartbeat(now - started)
+                    Io.flush!()
+                    last_activity = now
+                    output_line_open = false
+                }
+            },
+            Pty.ReadEvent.Eof => break,
         }
     }
+    if stream_output && output_line_open {
+        Io.println!("")
+        Io.flush!()
+    }
     let code = Pty.wait_code!(p)?
-    let raw = Str.join(chunks, "")
+    let joined = Str.join(chunks, "")
+    let raw = if stream_output {
+        ansi.cap_tail_bytes(joined, 262144)
+    } else {
+        joined
+    }
     let plain = ansi.strip_ansi(raw)
     return Result.Ok(RunResult {
         exit_code: code,
@@ -313,6 +366,16 @@ pub fn run_pty_with_opts!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args
         plain_out: plain,
         from_cache: false,
     })
+}
+
+// Run a command in a non-interactive PTY with isolated per-step env vars, optional cwd, and positional args ($1..$N).
+pub fn run_pty_with_opts!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args: [str]) -> Result<RunResult, str> {
+    return _run_pty_with_opts!(cmd, cwd, extra_env, pos_args, false, 0, |_| {})
+}
+
+// As run_pty_with_opts!, but stream all output live (retaining a 256 KiB rolling tail) and invoke on_heartbeat(elapsed_ms) while silent.
+pub fn run_pty_with_opts_live!(cmd: str, cwd: str, extra_env: Map<str, str>, pos_args: [str], heartbeat_ms: i64, on_heartbeat: fn(i64) => void) -> Result<RunResult, str> {
+    return _run_pty_with_opts!(cmd, cwd, extra_env, pos_args, true, heartbeat_ms, on_heartbeat)
 }
 
 // Run a command through std.Replay's SQLite TTL/LRU cache with automatic secret scrubbing.

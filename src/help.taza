@@ -135,6 +135,7 @@ pub fn render_help(topic_raw: str) -> str {
         lines = push(lines, "  :flow graph 1                     " + Term.styled("# render live step & branch diagram", d))
         lines = push(lines, "  :flow send 1 Approve              " + Term.styled("# approve gate & resume", d))
         lines = push(lines, "  :flow send 1 Reject \"hold\"        " + Term.styled("# reject gate (or trigger on_reject)", d))
+        lines = push(lines, "  :flow rm [--force] 1              " + Term.styled("# remove finished flow run(s) (--force for active)", d))
         return Str.join(lines, "\n")
     }
     if topic == "par" {

@@ -10,6 +10,8 @@ import ansi
 import config
 import runner
 
+const FLOW_HEARTBEAT_MS = 30000
+
 pub table FlowRun {
     id: i64 primary_key autoincrement,
     name: str,
@@ -48,34 +50,23 @@ fn _run_step_cmd!(label: str, cmd: str, step_cwd: str, vars: Map<str, str>, pos_
     let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
     let err_s = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
     let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
-    let r = runner.run_pty_with_opts!(cmd, step_cwd, vars, pos_args)?
+    Io.println!("  ${Term.styled("[${label}]", cyan)} ${cmd}")
+    Io.flush!()
+    let r = runner.run_pty_with_opts_live!(cmd, step_cwd, vars, pos_args, FLOW_HEARTBEAT_MS, |elapsed_ms| => {
+        Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("… still running (${ansi.format_duration(elapsed_ms)})", dim)}")
+    })?
     let dur = ansi.format_duration(r.duration_ms)
     if r.exit_code == 0 {
-        Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✓", ok_s)} ${cmd} ${Term.styled("(${dur})", dim)}")
+        Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✓", ok_s)} ${Term.styled("completed in ${dur}", dim)}")
         let trimmed = Str.trim(r.plain_out)
-        if trimmed != "" {
-            let lines = Str.split(trimmed, "\n")
-            let show_n = if len(lines) > 15 {
-                15
-            } else {
-                len(lines)
-            }
-            var i = 0
-            while i < show_n {
-                Io.println!("    ${Term.styled(lines[i], dim)}")
-                i += 1
-            }
-            if len(lines) > 15 {
-                Io.println!("    ${Term.styled("... (+${len(lines) - 15} more lines)", dim)}")
-            }
-        }
         Io.flush!()
         return Result.Ok(trimmed)
     }
-    Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✗ exit ${r.exit_code}", err_s)} ${cmd} ${Term.styled("(${dur})", dim)}")
+    Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✗ exit ${r.exit_code}", err_s)} ${Term.styled("(${dur})", dim)}")
+    Io.flush!()
     let err_detail = Str.trim(r.plain_out)
     let msg = if err_detail != "" {
-        "${label} exited ${r.exit_code}: ${ansi.cap_bytes(err_detail, 200)}"
+        "${label} exited ${r.exit_code}: ${ansi.tail_preview(err_detail, 200)}"
     } else {
         "${label} exited ${r.exit_code}"
     }
@@ -323,6 +314,34 @@ pub fn recent_flows!(conn: Db.Db, limit: i64) -> [FlowRun] {
     return sql(conn) { SELECT * FROM FlowRun ORDER BY id DESC LIMIT $limit }
 }
 
+pub fn parse_flow_id(raw: str) -> Result<i64, str> {
+    var s = Str.trim(raw)
+    if Str.starts_with(s, "#") && len(s) > 1 {
+        s = Str.substr(s, 1, len(s) - 1)
+    }
+    let id = match Conv.parse_i64(s) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Result.Err("invalid flow id: ${raw}"),
+    }
+    if id < 1 {
+        return Result.Err("invalid flow id: ${raw}")
+    }
+    return Result.Ok(id)
+}
+
+// Remove a persisted flow run from sh2.db. Refuses unfinished (paused/running) flows unless force is true.
+pub fn remove_flow!(conn: Db.Db, flow_id: i64, force: bool) -> Result<FlowRun, str> {
+    let row = match load_flow_row!(conn, flow_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("flow #${flow_id} not found"),
+    }
+    if !row.is_done && !force {
+        return Result.Err("flow #${flow_id} (${row.name}) is not finished [${row.state_name}] — reject it first or pass --force")
+    }
+    let _ = sql(conn) { DELETE FROM FlowRun WHERE id = $flow_id }
+    return Result.Ok(row)
+}
+
 pub fn format_flow_vars(snapshot_json: str) -> str {
     match FlowMachine.load(snapshot_json) {
         Result.Ok(m) => {
@@ -449,3 +468,9 @@ pub fn render_flow_graph(snapshot_json: str, fallback_state: str) -> str {
         },
     }
 }
+
+expect parse_flow_id("1") == Result.Ok(1)
+expect parse_flow_id("#42") == Result.Ok(42)
+expect parse_flow_id("0") == Result.Err("invalid flow id: 0")
+expect parse_flow_id("-3") == Result.Err("invalid flow id: -3")
+expect parse_flow_id("abc") == Result.Err("invalid flow id: abc")

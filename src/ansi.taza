@@ -90,6 +90,88 @@ pub fn cap_bytes(s: str, max_len: i64) -> str {
     return Str.substr(s, 0, max_len)
 }
 
+// Keep the trailing max_len bytes of s so long/chatty output retains its most recent lines.
+pub fn cap_tail_bytes(s: str, max_len: i64) -> str {
+    if max_len <= 0 || len(s) <= max_len {
+        return s
+    }
+    return Str.substr(s, len(s) - max_len, max_len)
+}
+
+// Return a bounded preview of the tail of s, prefixing "..." when truncated from the front.
+pub fn tail_preview(s: str, max_len: i64) -> str {
+    if max_len <= 0 || len(s) <= max_len {
+        return s
+    }
+    if max_len <= 3 {
+        return cap_tail_bytes(s, max_len)
+    }
+    return "..." + Str.substr(s, len(s) - (max_len - 3), max_len - 3)
+}
+
+// Track whether a streamed raw PTY chunk leaves the terminal cursor on a non-empty open line.
+// Ignores ANSI CSI/OSC/ESC sequences; '\n' closes the line, '\r' preserves open state, any other byte opens it.
+pub fn chunk_leaves_line_open(prev_open: bool, chunk: str) -> bool {
+    let n = len(chunk)
+    var open = prev_open
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(chunk, i)
+        if b == 27 {
+            if i + 1 >= n {
+                break
+            }
+            let b1 = Str.byte_at(chunk, i + 1)
+            if b1 == 91 {
+                var j = i + 2
+                while j < n {
+                    let c = Str.byte_at(chunk, j)
+                    j += 1
+                    if c >= 64 && c <= 126 {
+                        break
+                    }
+                }
+                i = j
+                continue
+            }
+            if b1 == 93 {
+                var j = i + 2
+                while j < n {
+                    let c = Str.byte_at(chunk, j)
+                    if c == 7 {
+                        j += 1
+                        break
+                    }
+                    if c == 27 && j + 1 < n && Str.byte_at(chunk, j + 1) == 92 {
+                        j += 2
+                        break
+                    }
+                    j += 1
+                }
+                i = j
+                continue
+            }
+            if b1 == 40 || b1 == 41 {
+                i = if i + 3 <= n {
+                    i + 3
+                } else {
+                    n
+                }
+            } else {
+                i += 2
+            }
+            continue
+        }
+        if b == 10 {
+            open = false
+        } else if b != 13 {
+            open = true
+        }
+        i += 1
+    }
+    return open
+}
+
 // Format a duration in milliseconds as a human-friendly badge ("14ms", "1.8s", "2m 05s").
 pub fn format_duration(ms: i64) -> str {
     if ms < 1000 {
@@ -262,3 +344,13 @@ expect is_grid_ls_cmd("ls -a src") == true
 expect is_grid_ls_cmd("ls -la") == false
 expect is_grid_ls_cmd("ls -1") == false
 expect uncolumn_grid("AGENTS.md   My File.txt\tsrc   taza.toml\n") == "AGENTS.md\nMy File.txt\nsrc\ntaza.toml\n"
+expect cap_tail_bytes("abcdef", 3) == "def"
+expect cap_tail_bytes("abc", 5) == "abc"
+expect tail_preview("abcdefghi", 6) == "...ghi"
+expect tail_preview("abc", 6) == "abc"
+expect chunk_leaves_line_open(false, "hello\r\n") == false
+expect chunk_leaves_line_open(false, "hello\n\x1b[0m") == false
+expect chunk_leaves_line_open(false, "progress 42%\r") == true
+expect chunk_leaves_line_open(true, "\x1b[0m") == true
+expect chunk_leaves_line_open(false, "\r") == false
+expect chunk_leaves_line_open(true, "\n") == false

@@ -400,6 +400,7 @@ struct ModelFlow {
     kind: str,
     state: str,
     is_done: bool,
+    removed: bool,
 }
 
 struct FlowModel {
@@ -419,6 +420,8 @@ enum FlowCmd {
     SendApprove(i64),
     SendReject(i64),
     SendBadEvent(i64),
+    RemoveFlow(i64),
+    ForceRemoveFlow(i64),
     VerifySnapshotAndGraph(i64),
 }
 
@@ -452,7 +455,7 @@ fn _flow_gen_cmd(m: FlowModel) -> Prop.Gen<FlowCmd> {
         return Prop.one_of_vals([FlowCmd.StartGateOk, FlowCmd.StartGateThenFailWithRollback, FlowCmd.StartGateRejectToStep, FlowCmd.StartCycle])
     }
     let idx_g = Prop.nat(n - 1)
-    return Prop.frequency([(2, Prop.one_of_vals([FlowCmd.StartGateOk, FlowCmd.StartGateThenFailWithRollback, FlowCmd.StartGateRejectToStep, FlowCmd.StartCycle])), (3, idx_g |> Prop.map(|i| FlowCmd.SendApprove(i))), (3, idx_g |> Prop.map(|i| FlowCmd.SendReject(i))), (1, idx_g |> Prop.map(|i| FlowCmd.SendBadEvent(i))), (3, idx_g |> Prop.map(|i| FlowCmd.VerifySnapshotAndGraph(i)))])
+    return Prop.frequency([(2, Prop.one_of_vals([FlowCmd.StartGateOk, FlowCmd.StartGateThenFailWithRollback, FlowCmd.StartGateRejectToStep, FlowCmd.StartCycle])), (3, idx_g |> Prop.map(|i| FlowCmd.SendApprove(i))), (3, idx_g |> Prop.map(|i| FlowCmd.SendReject(i))), (1, idx_g |> Prop.map(|i| FlowCmd.SendBadEvent(i))), (2, idx_g |> Prop.map(|i| FlowCmd.RemoveFlow(i))), (1, idx_g |> Prop.map(|i| FlowCmd.ForceRemoveFlow(i))), (2, idx_g |> Prop.map(|i| FlowCmd.VerifySnapshotAndGraph(i)))])
 }
 
 fn test_mbt_flow_machine!() -> void {
@@ -476,6 +479,8 @@ fn test_mbt_flow_machine!() -> void {
                 FlowCmd.SendApprove(i) => i >= 0 && i < len(m.flows),
                 FlowCmd.SendReject(i) => i >= 0 && i < len(m.flows),
                 FlowCmd.SendBadEvent(i) => i >= 0 && i < len(m.flows),
+                FlowCmd.RemoveFlow(i) => i >= 0 && i < len(m.flows),
+                FlowCmd.ForceRemoveFlow(i) => i >= 0 && i < len(m.flows),
                 FlowCmd.VerifySnapshotAndGraph(i) => i >= 0 && i < len(m.flows),
                 _ => true,
             }
@@ -488,6 +493,7 @@ fn test_mbt_flow_machine!() -> void {
                         kind: "ok",
                         state: "AwaitApproval",
                         is_done: false,
+                        removed: false,
                     }),
                 },
                 FlowCmd.StartGateThenFailWithRollback => FlowModel {
@@ -496,6 +502,7 @@ fn test_mbt_flow_machine!() -> void {
                         kind: "rb",
                         state: "AwaitApproval",
                         is_done: false,
+                        removed: false,
                     }),
                 },
                 FlowCmd.StartGateRejectToStep => FlowModel {
@@ -504,6 +511,7 @@ fn test_mbt_flow_machine!() -> void {
                         kind: "br",
                         state: "AwaitApproval",
                         is_done: false,
+                        removed: false,
                     }),
                 },
                 FlowCmd.StartCycle => FlowModel {
@@ -512,11 +520,12 @@ fn test_mbt_flow_machine!() -> void {
                         kind: "cyc",
                         state: "Failed",
                         is_done: true,
+                        removed: false,
                     }),
                 },
                 FlowCmd.SendApprove(i) => {
                     let f = m.flows[i]
-                    if f.state != "AwaitApproval" {
+                    if f.removed || f.state != "AwaitApproval" {
                         m
                     } else {
                         let next_st = if f.kind == "rb" {
@@ -535,7 +544,7 @@ fn test_mbt_flow_machine!() -> void {
                 },
                 FlowCmd.SendReject(i) => {
                     let f = m.flows[i]
-                    if f.state != "AwaitApproval" {
+                    if f.removed || f.state != "AwaitApproval" {
                         m
                     } else {
                         let next_st = if f.kind == "br" {
@@ -548,6 +557,32 @@ fn test_mbt_flow_machine!() -> void {
                                 ..f,
                                 state: next_st,
                                 is_done: true,
+                            }),
+                        }
+                    }
+                },
+                FlowCmd.RemoveFlow(i) => {
+                    let f = m.flows[i]
+                    if f.removed || !f.is_done {
+                        m
+                    } else {
+                        FlowModel {
+                            flows: Array.set(m.flows, i, ModelFlow {
+                                ..f,
+                                removed: true,
+                            }),
+                        }
+                    }
+                },
+                FlowCmd.ForceRemoveFlow(i) => {
+                    let f = m.flows[i]
+                    if f.removed {
+                        m
+                    } else {
+                        FlowModel {
+                            flows: Array.set(m.flows, i, ModelFlow {
+                                ..f,
+                                removed: true,
                             }),
                         }
                     }
@@ -635,6 +670,14 @@ fn test_mbt_flow_machine!() -> void {
                     let _ = flow.send_flow_event!(s.conn, s.flow_ids[i], "BogusEvent", "")
                     s
                 },
+                FlowCmd.RemoveFlow(i) => {
+                    let _ = flow.remove_flow!(s.conn, s.flow_ids[i], false)
+                    s
+                },
+                FlowCmd.ForceRemoveFlow(i) => {
+                    let _ = flow.remove_flow!(s.conn, s.flow_ids[i], true)
+                    s
+                },
                 FlowCmd.VerifySnapshotAndGraph(_) => s,
             }
         },
@@ -642,11 +685,21 @@ fn test_mbt_flow_machine!() -> void {
             if len(m.flows) != len(s.flow_ids) {
                 return Prop.Verdict.Fail("flow count mismatch")
             }
-            // Verify every persisted flow matches model AND passes snapshot save/load round-trip!
+            // Verify every persisted flow matches model (including removal guard) AND passes snapshot round-trip!
+            var live_expected = 0
             var idx = 0
             while idx < len(m.flows) {
                 let mf = m.flows[idx]
                 let fid = s.flow_ids[idx]
+                if mf.removed {
+                    match flow.load_flow_row!(s.conn, fid) {
+                        Option.Some(_) => return Prop.Verdict.Fail("removed flow #${fid} still present in DB"),
+                        Option.None => {},
+                    }
+                    idx += 1
+                    continue
+                }
+                live_expected += 1
                 match flow.load_flow_row!(s.conn, fid) {
                     Option.None => return Prop.Verdict.Fail("flow #${fid} missing from DB"),
                     Option.Some(row) => {
@@ -675,6 +728,9 @@ fn test_mbt_flow_machine!() -> void {
                     },
                 }
                 idx += 1
+            }
+            if len(flow.recent_flows!(s.conn, 100)) != live_expected {
+                return Prop.Verdict.Fail("persisted flow count mismatch after removal")
             }
             let _ = cmd
             return Prop.Verdict.Pass
