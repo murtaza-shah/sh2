@@ -40,7 +40,7 @@ import sandbox_core
 import tape
 import web
 
-const SH2_VERSION = "0.0.12"
+const SH2_VERSION = "0.0.13"
 
 struct ShellState {
     conn: Db.Db,
@@ -3176,7 +3176,8 @@ fn _run_single_task!(st: ShellState, tname: str, extra_args: [str], fresh: bool)
             }
             if drv_core.has_derivation_inputs(td) {
                 let root_p = _effective_root!(st)
-                match drv.run_derivation_full!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, tname, full_cmd, td.inputs, td.semantic_inputs, td.symbol_inputs, td.outputs, td.env_keys, prof_opt, fresh, true, td.platform_independent, td.version_cmds) {
+                let task_ignore = drv_core.merge_ignore_lists(st.cfg.drv.ignore, td.ignore)
+                match drv.run_derivation_full_with_ignore!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, tname, full_cmd, td.inputs, td.semantic_inputs, td.symbol_inputs, td.outputs, td.env_keys, prof_opt, fresh, true, td.platform_independent, td.version_cmds, task_ignore) {
                     Result.Ok(out) => {
                         let sh = drv_core.short_drv_hash(out.drv_hash)
                         let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
@@ -4172,7 +4173,8 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                             Option.Some(mc) => Option.Some(mc.profile),
                             Option.None => Option.None,
                         }
-                        match drv.run_derivation_full!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, "", spec.cmd, spec.inputs, spec.semantic_inputs, spec.symbol_inputs, spec.outputs, spec.env_keys, prof_opt, spec.fresh, !has_stages, spec.platform_independent, []) {
+                        let adhoc_ignore = drv_core.merge_ignore_lists(st.cfg.drv.ignore, spec.ignore)
+                        match drv.run_derivation_full_with_ignore!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, "", spec.cmd, spec.inputs, spec.semantic_inputs, spec.symbol_inputs, spec.outputs, spec.env_keys, prof_opt, spec.fresh, !has_stages, spec.platform_independent, [], adhoc_ignore) {
                             Result.Ok(out) => {
                                 base_res = out.run_res
                                 let sh = drv_core.short_drv_hash(out.drv_hash)

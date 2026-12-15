@@ -4,6 +4,7 @@ import std.Db
 import std.Fs
 import std.Map
 import std.Os
+import std.Set
 import std.Storage
 import std.Str
 import std.Time
@@ -59,11 +60,7 @@ pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
     return Result.Ok(0)
 }
 
-fn _skip_walk_dir(name: str) -> bool {
-    return name == ".git" || name == ".sh2" || name == "node_modules" || name == "target" || name == ".venv" || name == "venv" || name == "__pycache__" || name == ".cache"
-}
-
-fn _walk_files_rec!(root: str, rel_dir: str, out_in: [str], limit: i64) -> [str] {
+fn _walk_files_rec!(root: str, rel_dir: str, extra_ignore: [str], out_in: [str], limit: i64) -> [str] {
     if len(out_in) >= limit {
         return out_in
     }
@@ -80,14 +77,122 @@ fn _walk_files_rec!(root: str, rel_dir: str, out_in: [str], limit: i64) -> [str]
         let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
         let full = "${root}/${rel}"
         if Fs.is_dir!(full) {
-            if !_skip_walk_dir(name) {
-                out = _walk_files_rec!(root, rel, out, limit)
+            if !drv_core.should_skip_dir(name, rel, extra_ignore) {
+                out = _walk_files_rec!(root, rel, extra_ignore, out, limit)
             }
         } else if Fs.is_file!(full) {
+            if !drv_core.is_path_ignored(rel, extra_ignore) {
+                out = push(out, rel)
+            }
+        }
+    }
+    return out
+}
+
+fn _list_dir_files!(root: str, rel_dir: str, extra_ignore: [str]) -> [str] {
+    let dir_path = if rel_dir == "" { root } else { "${root}/${rel_dir}" }
+    let entries = match Fs.read_dir!(dir_path) {
+        Result.Ok(es) => Array.sort_str(es),
+        Result.Err(_) => return [],
+    }
+    var out: [str] = []
+    for name in entries {
+        let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
+        let full = "${root}/${rel}"
+        if Fs.is_file!(full) && !drv_core.is_path_ignored(rel, extra_ignore) {
             out = push(out, rel)
         }
     }
     return out
+}
+
+fn _effective_ignore!(extra_ignore: [str]) -> [str] {
+    let env_raw = Str.trim(Os.env!("SH2_DRV_IGNORE"))
+    if env_raw == "" {
+        return drv_core.merge_ignore_lists(extra_ignore, [])
+    }
+    return drv_core.merge_ignore_lists(extra_ignore, drv_core.split_csv_patterns(env_raw))
+}
+
+// Expand input patterns by stat'ing literal files directly, listing shallow globs non-recursively,
+// and walking only each recursive glob's static directory prefix (avoiding full-repo "." walks).
+pub fn collect_input_files!(root: str, patterns: [str], extra_ignore: [str]) -> [str] {
+    let eff_ignore = _effective_ignore!(extra_ignore)
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    var walk_cache: Map<str, [str]> = Map.new()
+    var shallow_cache: Map<str, [str]> = Map.new()
+
+    for raw_pat in patterns {
+        let pat = locks_core.normalize_lock_rel(raw_pat)
+        if pat == "" {
+            continue
+        }
+        if !drv_core.pattern_has_glob(pat) {
+            let full = "${root}/${pat}"
+            if Fs.is_file!(full) {
+                if !Set.has(seen, pat) {
+                    seen = Set.add(seen, pat)
+                    out = push(out, pat)
+                }
+                continue
+            }
+            if Fs.is_dir!(full) {
+                let files = match Map.get(walk_cache, pat) {
+                    Option.Some(cached) => cached,
+                    Option.None => {
+                        let walked = _walk_files_rec!(root, pat, eff_ignore, [], 12000)
+                        walk_cache = Map.set(walk_cache, pat, walked)
+                        walked
+                    },
+                }
+                for rel in files {
+                    if !Set.has(seen, rel) {
+                        seen = Set.add(seen, rel)
+                        out = push(out, rel)
+                    }
+                }
+            }
+            continue
+        }
+        let prefix = drv_core.glob_static_prefix(pat)
+        if drv_core.glob_is_shallow(pat) {
+            let files = match Map.get(shallow_cache, prefix) {
+                Option.Some(cached) => cached,
+                Option.None => {
+                    let listed = _list_dir_files!(root, prefix, eff_ignore)
+                    shallow_cache = Map.set(shallow_cache, prefix, listed)
+                    listed
+                },
+            }
+            for rel in files {
+                if !Set.has(seen, rel) && (closure_core.glob_match(pat, rel) || locks_core.path_matches_lock(pat, rel)) {
+                    seen = Set.add(seen, rel)
+                    out = push(out, rel)
+                }
+            }
+            continue
+        }
+        let prefix_dir = if prefix == "" { root } else { "${root}/${prefix}" }
+        if prefix != "" && !Fs.is_dir!(prefix_dir) {
+            continue
+        }
+        let files = match Map.get(walk_cache, prefix) {
+            Option.Some(cached) => cached,
+            Option.None => {
+                let walked = _walk_files_rec!(root, prefix, eff_ignore, [], 12000)
+                walk_cache = Map.set(walk_cache, prefix, walked)
+                walked
+            },
+        }
+        for rel in files {
+            if !Set.has(seen, rel) && (closure_core.glob_match(pat, rel) || locks_core.path_matches_lock(pat, rel)) {
+                seen = Set.add(seen, rel)
+                out = push(out, rel)
+            }
+        }
+    }
+    return Array.sort_str(out)
 }
 
 fn _parent_of(path: str) -> str {
@@ -143,10 +248,29 @@ fn _remote_caches_from_env!() -> [_DrvRemote] {
 
     let urls = _env_first!("SH2_CACHE_URL", "TAZA_CACHE_URL")
     if urls != "" {
+        let http_push = push_raw == "1" || push_raw == "true" || push_raw == "yes"
+        let http_token = _env_first!("SH2_CACHE_HTTP_TOKEN", "TAZA_CACHE_HTTP_TOKEN")
+        let http_user = _env_first!("SH2_CACHE_HTTP_USER", "TAZA_CACHE_HTTP_USER")
+        let http_pass = _env_first!("SH2_CACHE_HTTP_PASS", "TAZA_CACHE_HTTP_PASS")
+        let http_hdr = _env_first!("SH2_CACHE_HTTP_HEADER", "TAZA_CACHE_HTTP_HEADER")
         for raw_u in Str.split(urls, ",") {
             let u = Str.trim(raw_u)
             if u != "" {
-                out = push(out, _DrvRemote { store: Storage.http(u), push: false, hmac_key: hmac })
+                var hcfg = Storage.http_config(u) |> Storage.http_writable(http_push)
+                if http_token != "" {
+                    hcfg = Storage.http_with_bearer(hcfg, http_token)
+                } else if http_user != "" || http_pass != "" {
+                    hcfg = Storage.http_with_basic(hcfg, http_user, http_pass)
+                }
+                if http_hdr != "" {
+                    let colon = Str.find(http_hdr, ":")
+                    if colon > 0 {
+                        let hk = Str.trim(Str.substr(http_hdr, 0, colon))
+                        let hv = Str.trim(Str.substr(http_hdr, colon + 1, len(http_hdr) - colon - 1))
+                        hcfg = Storage.http_with_header(hcfg, hk, hv)
+                    }
+                }
+                out = push(out, _DrvRemote { store: Storage.http_with_config(hcfg), push: http_push, hmac_key: hmac })
             }
         }
     }
@@ -374,8 +498,8 @@ fn _run_dew_hash!(root_path: str, args: [str]) -> Result<str, str> {
     return Result.Ok(h)
 }
 
-// Compute the current derivation hash + matched input count for a task or ad-hoc spec.
-pub fn compute_current_drv_full!(
+// Compute the current derivation hash + matched input count for a task or ad-hoc spec (with configurable ignore list).
+pub fn compute_current_drv_full_with_ignore!(
     root_path: str,
     cmd: str,
     inputs: [str],
@@ -386,11 +510,12 @@ pub fn compute_current_drv_full!(
     profile_opt: Option<config.ProfileDef>,
     platform_independent: bool,
     version_cmds: [str],
+    extra_ignore: [str],
 ) -> Result<(str, i64), str> {
+    let eff_ignore = _effective_ignore!(extra_ignore)
     var input_entries: [(str, str)] = []
     if len(inputs) > 0 {
-        let all_rels = _walk_files_rec!(root_path, "", [], 12000)
-        let matched = drv_core.match_input_files(all_rels, inputs)
+        let matched = collect_input_files!(root_path, inputs, eff_ignore)
         for rel in matched {
             let full = "${root_path}/${rel}"
             match Fs.hash_file!(full) {
@@ -402,7 +527,13 @@ pub fn compute_current_drv_full!(
         }
     }
     if len(semantic_inputs) > 0 {
-        let sh = _run_dew_hash!(root_path, semantic_inputs)?
+        var dew_args: [str] = []
+        if len(eff_ignore) > 0 {
+            dew_args = push(dew_args, "--ignore")
+            dew_args = push(dew_args, Str.join(eff_ignore, ","))
+        }
+        dew_args = dew_args + semantic_inputs
+        let sh = _run_dew_hash!(root_path, dew_args)?
         input_entries = push(input_entries, ("__sem:files", sh))
     }
     if len(symbol_inputs) > 0 {
@@ -435,6 +566,22 @@ pub fn compute_current_drv_full!(
     return Result.Ok((h, len(input_entries)))
 }
 
+// Compute the current derivation hash + matched input count for a task or ad-hoc spec.
+pub fn compute_current_drv_full!(
+    root_path: str,
+    cmd: str,
+    inputs: [str],
+    semantic_inputs: [str],
+    symbol_inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+    platform_independent: bool,
+    version_cmds: [str],
+) -> Result<(str, i64), str> {
+    return compute_current_drv_full_with_ignore!(root_path, cmd, inputs, semantic_inputs, symbol_inputs, outputs, env_keys, profile_opt, platform_independent, version_cmds, [])
+}
+
 pub fn compute_current_drv_with_opts!(
     root_path: str,
     cmd: str,
@@ -459,8 +606,8 @@ pub fn compute_current_drv!(
     return compute_current_drv_with_opts!(root_path, cmd, inputs, outputs, env_keys, profile_opt, false, [])
 }
 
-// Execute a command/task with input-addressed & semantic AST derivation caching (files, directory trees, local + remote).
-pub fn run_derivation_full!(
+// Execute a command/task with input-addressed & semantic AST derivation caching (with configurable ignore list).
+pub fn run_derivation_full_with_ignore!(
     conn: Db.Db,
     data_dir: str,
     root_path: str,
@@ -478,9 +625,10 @@ pub fn run_derivation_full!(
     stream_to_stdout: bool,
     platform_independent: bool,
     version_cmds: [str],
+    extra_ignore: [str],
 ) -> Result<DrvOutcome, str> {
     let _ = ensure_tables!(conn)?
-    let (drv_hash, input_count) = compute_current_drv_full!(root_path, cmd, inputs, semantic_inputs, symbol_inputs, outputs, env_keys, profile_opt, platform_independent, version_cmds)?
+    let (drv_hash, input_count) = compute_current_drv_full_with_ignore!(root_path, cmd, inputs, semantic_inputs, symbol_inputs, outputs, env_keys, profile_opt, platform_independent, version_cmds, extra_ignore)?
     let remotes = _remote_caches_from_env!()
 
     if !fresh {
@@ -613,6 +761,29 @@ pub fn run_derivation_full!(
         restored_outputs: 0,
         run_res: run_res,
     })
+}
+
+// Execute a command/task with input-addressed & semantic AST derivation caching (files, directory trees, local + remote).
+pub fn run_derivation_full!(
+    conn: Db.Db,
+    data_dir: str,
+    root_path: str,
+    cwd: str,
+    host_home: str,
+    task_name: str,
+    cmd: str,
+    inputs: [str],
+    semantic_inputs: [str],
+    symbol_inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+    fresh: bool,
+    stream_to_stdout: bool,
+    platform_independent: bool,
+    version_cmds: [str],
+) -> Result<DrvOutcome, str> {
+    return run_derivation_full_with_ignore!(conn, data_dir, root_path, cwd, host_home, task_name, cmd, inputs, semantic_inputs, symbol_inputs, outputs, env_keys, profile_opt, fresh, stream_to_stdout, platform_independent, version_cmds, [])
 }
 
 pub fn run_derivation_with_opts!(

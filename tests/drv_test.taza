@@ -461,3 +461,160 @@ fn test_drv_semantic_and_symbol_inputs_e2e!() -> void {
         Result.Err(e) => Test.fail!("sym 3: ${e}"),
     }
 }
+
+fn test_multiline_toml_arrays_and_drv_ignore!() -> void {
+    let toml = "[drv]\nignore = [\n  \"build\", # Gradle outputs\n  \".gradle\",\n  \"module-a/generated\",\n]\n\n[profiles.ci]\npure_env = true\nallow_write = [\n  \"dist\",\n  \"build/reports\",\n]\n\n[tasks.test-a]\ninputs = [\n  \"settings.gradle*\", # root gradle files\n  \"module-a/src/**\",\n  \"routes/[id].ts\",\n]\nsemantic_inputs = [\n  \"module-a/src/**/*.java\",\n]\nignore = [\n  \"*.generated.java\",\n]\noutputs = [\n  \"module-a/build/libs/**\",\n]\nversion_cmds = [\n  \"java -version\",\n]\ndepends_on = [\n  \"gen\",\n]\ncmd = \"./gradlew :module-a:test\"\n"
+    let cfg = config.parse_config("/repo", toml)
+    Test.assert_eq!(cfg.drv.ignore, ["build", ".gradle", "module-a/generated"], "multiline [drv].ignore parsed with comments")
+    match Map.get(cfg.profiles, "ci") {
+        Option.Some(p) => Test.assert_eq!(p.allow_write, ["dist", "build/reports"], "multiline profile allow_write parsed"),
+        Option.None => Test.fail!("expected profile ci"),
+    }
+    match Map.get(cfg.task_defs, "test-a") {
+        Option.Some(td) => {
+            Test.assert_eq!(td.inputs, ["settings.gradle*", "module-a/src/**", "routes/[id].ts"], "multiline task inputs (including bracket inside string) parsed")
+            Test.assert_eq!(td.semantic_inputs, ["module-a/src/**/*.java"], "multiline semantic_inputs parsed")
+            Test.assert_eq!(td.ignore, ["*.generated.java"], "multiline task ignore parsed")
+            Test.assert_eq!(td.outputs, ["module-a/build/libs/**"], "multiline outputs parsed")
+            Test.assert_eq!(td.version_cmds, ["java -version"], "multiline version_cmds parsed")
+            Test.assert_eq!(td.depends_on, ["gen"], "multiline depends_on parsed")
+            Test.assert_eq!(td.cmd, "./gradlew :module-a:test", "cmd parsed after multiline arrays")
+        },
+        Option.None => Test.fail!("expected task_defs['test-a']"),
+    }
+}
+
+fn test_prefix_walk_literal_stat_and_configurable_skip_list!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-prefix-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let prev_env = Os.env!("SH2_DRV_IGNORE")
+    defer {
+        if prev_env == "" {
+            let _ = Os.unset_env!("SH2_DRV_IGNORE")
+        } else {
+            let _ = Os.set_env!("SH2_DRV_IGNORE", prev_env)
+        }
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let _ = Fs.mkdir_all!("${tmp}/module-a/src/main")
+    let _ = Fs.mkdir_all!("${tmp}/module-a/build/classes")
+    let _ = Fs.mkdir_all!("${tmp}/module-b/build/classes")
+    let _ = Fs.mkdir_all!("${tmp}/huge-unrelated/sub")
+    let _ = Fs.write_file!("${tmp}/settings.gradle", "rootProject.name = 'demo'\n")
+    let _ = Fs.write_file!("${tmp}/module-a/settings.gradle.bak", "nested should not match root shallow glob\n")
+    let _ = Fs.write_file!("${tmp}/module-a/src/main/App.java", "class App {}\n")
+    let _ = Fs.write_file!("${tmp}/module-a/src/main/Gen.generated.java", "class Gen {}\n")
+    let _ = Fs.write_file!("${tmp}/module-a/build/classes/App.class", "bin\n")
+    let _ = Fs.write_file!("${tmp}/module-b/build/classes/B.class", "bin\n")
+    let _ = Fs.write_file!("${tmp}/module-a/build/version.txt", "1.0.0\n")
+    let _ = Fs.write_file!("${tmp}/huge-unrelated/sub/junk.txt", "junk\n")
+
+    // 1. Shallow glob (`settings.gradle*`), static-prefix glob (`module-a/**`), literal stat (`module-a/build/version.txt`),
+    //    and configurable ignore (`build`, `*.generated.java`) work together accurately.
+    let matched = drv.collect_input_files!(
+        tmp,
+        ["settings.gradle*", "module-a/**", "module-a/build/version.txt"],
+        ["build", "*.generated.java"],
+    )
+    Test.assert_eq!(matched, ["module-a/build/version.txt", "module-a/settings.gradle.bak", "module-a/src/main/App.java", "settings.gradle"], "prefix walk + shallow glob + literal stat + configurable ignore")
+
+    // 2. Scoped relative ignore (`module-a/build`) skips module-a/build while keeping module-b/build
+    let scoped = drv.collect_input_files!(tmp, ["module-a/**", "module-b/**"], ["module-a/build", "*.generated.java"])
+    Test.assert_eq!(scoped, ["module-a/settings.gradle.bak", "module-a/src/main/App.java", "module-b/build/classes/B.class"], "scoped ignore skips only module-a/build")
+
+    // 3. SH2_DRV_IGNORE env var extends skip list dynamically
+    let _ = Os.set_env!("SH2_DRV_IGNORE", "build")
+    let via_env = drv.collect_input_files!(tmp, ["module-b/**"], [])
+    Test.assert_eq!(via_env, [], "SH2_DRV_IGNORE skips module-b/build")
+    let _ = Os.unset_env!("SH2_DRV_IGNORE")
+
+    // 4. Derivation hash stability: changing an ignored file under build/ does NOT invalidate the hash!
+    let h1 = match drv.compute_current_drv_full_with_ignore!(tmp, "echo ok", ["module-a/**"], [], [], [], [], Option.None, true, [], ["build"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(e) => { Test.fail!("h1: ${e}"); return },
+    }
+    let _ = Fs.write_file!("${tmp}/module-a/build/classes/App.class", "changed-bytes\n")
+    let h2 = match drv.compute_current_drv_full_with_ignore!(tmp, "echo ok", ["module-a/**"], [], [], [], [], Option.None, true, [], ["build"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(e) => { Test.fail!("h2: ${e}"); return },
+    }
+    Test.assert_eq!(h1, h2, "editing file inside configured ignore dir keeps drv hash identical")
+}
+
+fn test_drv_authenticated_http_artifactory_cache!() -> void {
+    let py_bin = match Os.which!("python3") {
+        Option.Some(p) => p,
+        Option.None => return,
+    }
+    let tmp = match Fs.temp_dir!("sh2-drv-artifactory-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let srv_dir = "${tmp}/artifactory"
+    let port_file = "${tmp}/port"
+    let srv_py = "${tmp}/mock_artifactory.py"
+    let _ = Fs.mkdir_all!(srv_dir)
+    let py_code = "import http.server, os, sys\nROOT, PORT_FILE = sys.argv[1], sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def _auth(self):\n        return self.headers.get('Authorization') == 'Bearer jfrog-tok'\n    def _path(self):\n        return os.path.join(ROOT, self.path.lstrip('/'))\n    def do_HEAD(self):\n        if not self._auth(): self.send_response(401); self.end_headers(); return\n        fp = self._path()\n        if os.path.isfile(fp):\n            self.send_response(200); self.send_header('Content-Length', str(os.path.getsize(fp))); self.end_headers()\n        else:\n            self.send_response(404); self.end_headers()\n    def do_GET(self):\n        if not self._auth(): self.send_response(401); self.end_headers(); return\n        fp = self._path()\n        if os.path.isfile(fp):\n            data = open(fp, 'rb').read()\n            self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)\n        else:\n            self.send_response(404); self.end_headers()\n    def do_PUT(self):\n        if not self._auth(): self.send_response(401); self.end_headers(); return\n        n = int(self.headers.get('Content-Length', '0'))\n        data = self.rfile.read(n)\n        fp = self._path()\n        os.makedirs(os.path.dirname(fp), exist_ok=True)\n        open(fp, 'wb').write(data)\n        self.send_response(201); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'ok')\nsrv = http.server.HTTPServer(('127.0.0.1', 0), H)\nopen(PORT_FILE, 'w').write(str(srv.server_address[1]))\nsrv.serve_forever()\n"
+    let _ = Fs.write_file!(srv_py, py_code)
+    let srv_proc = match Os.spawn_proc_with!(Os.cmd(py_bin, [srv_py, srv_dir, port_file])) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("spawn mock artifactory: ${e}"); return },
+    }
+    defer {
+        Os.proc_kill!(srv_proc)
+        let _ = Os.unset_env!("SH2_CACHE_URL")
+        let _ = Os.unset_env!("SH2_CACHE_PUSH")
+        let _ = Os.unset_env!("SH2_CACHE_HTTP_TOKEN")
+        let _ = Os.unset_env!("SH2_CACHE_HMAC_KEY")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    var port_s = ""
+    var tries = 0
+    while port_s == "" && tries < 60 {
+        match Fs.read_file!(port_file) {
+            Result.Ok(s) if Str.trim(s) != "" => { port_s = Str.trim(s) },
+            _ => { let _ = Os.cmd("sh", ["-c", "sleep 0.05"]) |> Os.exec_with! },
+        }
+        tries += 1
+    }
+    Test.assert_true!(port_s != "", "mock artifactory started")
+    let repo1 = "${tmp}/ci"
+    let repo2 = "${tmp}/laptop"
+    let data1 = "${tmp}/data1"
+    let data2 = "${tmp}/data2"
+    let _ = Fs.mkdir_all!("${repo1}/src")
+    let _ = Fs.mkdir_all!("${repo2}/src")
+    let _ = Fs.mkdir_all!(data1)
+    let _ = Fs.mkdir_all!(data2)
+    let _ = Fs.write_file!("${repo1}/src/App.java", "class App {}\n")
+    let _ = Fs.write_file!("${repo2}/src/App.java", "class App {}\n")
+
+    let conn1 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db1: ${e}"); return } }
+    let conn2 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db2: ${e}"); return } }
+    let _ = drv.ensure_tables!(conn1)
+    let _ = drv.ensure_tables!(conn2)
+
+    let _ = Os.set_env!("SH2_CACHE_URL", "http://127.0.0.1:${port_s}/artifactory/gradle-generic")
+    let _ = Os.set_env!("SH2_CACHE_HTTP_TOKEN", "jfrog-tok")
+    let _ = Os.set_env!("SH2_CACHE_HMAC_KEY", "ci-signing-key")
+    let _ = Os.set_env!("SH2_CACHE_PUSH", "1")
+
+    let cmd = "mkdir -p build/libs && printf 'JAR-PAYLOAD-V1' > build/libs/app.jar"
+    match drv.run_derivation_with_opts!(conn1, data1, repo1, repo1, "", "jar", cmd, ["src/**"], ["build/libs/**"], [], Option.None, false, false, true, []) {
+        Result.Ok(o1) => Test.assert_true!(!o1.hit, "ci initial jar build missed and pushed to artifactory"),
+        Result.Err(e) => Test.fail!("ci jar build: ${e}"),
+    }
+
+    // Laptop pulls read-only (SH2_CACHE_PUSH=0) with Bearer auth and restores build/libs/app.jar!
+    let _ = Os.set_env!("SH2_CACHE_PUSH", "0")
+    match drv.run_derivation_with_opts!(conn2, data2, repo2, repo2, "", "jar", cmd, ["src/**"], ["build/libs/**"], [], Option.None, false, false, true, []) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit && o2.from_remote, "laptop hit authenticated Artifactory HTTP cache")
+            Test.assert_eq!(Fs.read_file!("${repo2}/build/libs/app.jar"), Result.Ok("JAR-PAYLOAD-V1"), "restored jar from Artifactory")
+        },
+        Result.Err(e) => Test.fail!("laptop jar restore: ${e}"),
+    }
+}

@@ -21,6 +21,7 @@ pub struct CacheInputsSpec {
     symbol_inputs: [str],
     outputs: [str],
     env_keys: [str],
+    ignore: [str],
     cmd: str,
     fresh: bool,
     platform_independent: bool,
@@ -35,6 +36,129 @@ pub fn normalize_output_path(raw: str) -> str {
         s = Str.substr(s, 0, len(s) - 2)
     }
     return locks_core.normalize_lock_rel(s)
+}
+
+pub fn pattern_has_glob(pat: str) -> bool {
+    return Str.contains(pat, "*") || Str.contains(pat, "?")
+}
+
+// Return the longest leading directory path of a pattern containing no wildcard characters.
+// Examples: "module-a/src/**/*.java" -> "module-a/src", "gradle/**" -> "gradle", "settings.gradle*" -> "".
+pub fn glob_static_prefix(pat_raw: str) -> str {
+    let pat = locks_core.normalize_lock_rel(pat_raw)
+    if pat == "" {
+        return ""
+    }
+    let segs = Str.split(pat, "/")
+    var pre: [str] = []
+    for seg in segs {
+        if pattern_has_glob(seg) {
+            break
+        }
+        pre = push(pre, seg)
+    }
+    return Str.join(pre, "/")
+}
+
+// True when a glob pattern only matches direct children of its static directory prefix
+// (i.e. contains wildcards, no "**", and no "/" after the first wildcard segment).
+// Examples: "settings.gradle*" -> true, "module-a/*.gradle" -> true, "module-a/**/*.java" -> false.
+pub fn glob_is_shallow(pat_raw: str) -> bool {
+    let pat = locks_core.normalize_lock_rel(pat_raw)
+    if pat == "" || !pattern_has_glob(pat) || Str.contains(pat, "**") {
+        return false
+    }
+    let segs = Str.split(pat, "/")
+    var seen_wild = false
+    for seg in segs {
+        if seen_wild {
+            return false
+        }
+        if pattern_has_glob(seg) {
+            seen_wild = true
+        }
+    }
+    return seen_wild
+}
+
+pub fn default_skip_dir_name(name: str) -> bool {
+    return name == ".git" || name == ".sh2" || name == "node_modules" || name == "target" || name == ".venv" || name == "venv" || name == "__pycache__" || name == ".cache"
+}
+
+pub fn merge_ignore_lists(a: [str], b: [str]) -> [str] {
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    for x in a + b {
+        let clean = locks_core.normalize_lock_rel(x)
+        if clean != "" && !Set.has(seen, clean) {
+            seen = Set.add(seen, clean)
+            out = push(out, clean)
+        }
+    }
+    return out
+}
+
+pub fn should_skip_dir(name: str, rel: str, extra_ignore: [str]) -> bool {
+    if default_skip_dir_name(name) {
+        return true
+    }
+    let clean_rel = locks_core.normalize_lock_rel(rel)
+    for raw_ig in extra_ignore {
+        let ig = locks_core.normalize_lock_rel(raw_ig)
+        if ig == "" {
+            continue
+        }
+        if !Str.contains(ig, "/") {
+            if pattern_has_glob(ig) {
+                if closure_core.glob_match(ig, name) {
+                    return true
+                }
+            } else if name == ig {
+                return true
+            }
+        } else {
+            if clean_rel == ig || Str.starts_with(clean_rel, ig + "/") || closure_core.glob_match(ig, clean_rel) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fn is_path_ignored(rel: str, extra_ignore: [str]) -> bool {
+    if len(extra_ignore) == 0 {
+        return false
+    }
+    let clean_rel = locks_core.normalize_lock_rel(rel)
+    if clean_rel == "" {
+        return false
+    }
+    let segs = Str.split(clean_rel, "/")
+    let base = if len(segs) > 0 { segs[len(segs) - 1] } else { clean_rel }
+    for raw_ig in extra_ignore {
+        let ig = locks_core.normalize_lock_rel(raw_ig)
+        if ig == "" {
+            continue
+        }
+        if !Str.contains(ig, "/") {
+            if pattern_has_glob(ig) {
+                if closure_core.glob_match(ig, base) || closure_core.glob_match(ig, clean_rel) {
+                    return true
+                }
+            } else {
+                for s in segs {
+                    if s == ig {
+                        return true
+                    }
+                }
+            }
+        } else {
+            if clean_rel == ig || Str.starts_with(clean_rel, ig + "/") || closure_core.glob_match(ig, clean_rel) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // Match candidate relative paths against a list of input glob/prefix patterns, returning sorted unique paths.
@@ -153,6 +277,7 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
     var symbol_inputs: [str] = []
     var outputs: [str] = []
     var env_keys: [str] = []
+    var ignore: [str] = []
     var fresh = false
     var platform_independent = false
     var i = 1
@@ -198,6 +323,16 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
             env_keys = env_keys + split_csv_patterns(toks[i])
         } else if Str.starts_with(t, "--env=") {
             env_keys = env_keys + split_csv_patterns(Str.substr(t, 6, len(t) - 6))
+        } else if t == "--ignore" || t == "--skip" {
+            if i + 1 >= len(toks) {
+                return Result.Err("cache --ignore requires comma-separated dir/glob pattern(s)")
+            }
+            i += 1
+            ignore = ignore + split_csv_patterns(toks[i])
+        } else if Str.starts_with(t, "--ignore=") {
+            ignore = ignore + split_csv_patterns(Str.substr(t, 9, len(t) - 9))
+        } else if Str.starts_with(t, "--skip=") {
+            ignore = ignore + split_csv_patterns(Str.substr(t, 7, len(t) - 7))
         } else if t == "--fresh" || t == "--no-cache" {
             fresh = true
         } else if t == "--any-platform" || t == "--platform-independent" {
@@ -229,6 +364,7 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
         symbol_inputs: symbol_inputs,
         outputs: outputs,
         env_keys: env_keys,
+        ignore: ignore,
         cmd: Str.join(Array.drop(toks, i), " "),
         fresh: fresh,
         platform_independent: platform_independent,
@@ -327,3 +463,17 @@ expect {
         Result.Err(_) => false,
     }
 }
+
+expect glob_static_prefix("module-a/src/**/*.java") == "module-a/src"
+expect glob_static_prefix("gradle/**") == "gradle"
+expect glob_static_prefix("settings.gradle*") == ""
+expect glob_static_prefix("./module-a/build.gradle") == "module-a/build.gradle"
+expect glob_is_shallow("settings.gradle*") == true
+expect glob_is_shallow("module-a/*.gradle") == true
+expect glob_is_shallow("module-a/src/**/*.java") == false
+expect glob_is_shallow("module-a/*/src/*.java") == false
+expect should_skip_dir("build", "module-a/build", ["build", ".gradle"]) == true
+expect should_skip_dir("build", "module-b/build", ["module-a/build"]) == false
+expect should_skip_dir("build", "module-a/build", ["module-a/build"]) == true
+expect is_path_ignored("module-a/src/Gen.generated.java", ["*.generated.java"]) == true
+expect is_path_ignored("module-a/src/App.java", ["*.generated.java"]) == false

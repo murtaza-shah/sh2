@@ -76,6 +76,11 @@ pub struct TaskDef {
     platform_independent: bool,
     version_cmds: [str],
     depends_on: [str],
+    ignore: [str],
+}
+
+pub struct DrvConfig {
+    ignore: [str],
 }
 
 pub struct ToolDef {
@@ -97,6 +102,7 @@ pub struct ProjectConfig {
     guards: [Guard],
     flows: [FlowDef],
     sandbox: SandboxConfig,
+    drv: DrvConfig,
     profiles: Map<str, ProfileDef>,
     tools: Map<str, ToolDef>,
 }
@@ -143,6 +149,13 @@ pub fn empty_profile(name: str) -> ProfileDef {
     }
 }
 
+pub fn default_drv_config() -> DrvConfig {
+    let empty_ig: [str] = []
+    return DrvConfig {
+        ignore: empty_ig,
+    }
+}
+
 pub fn empty_task_def(name: str) -> TaskDef {
     let empty_s: [str] = []
     return TaskDef {
@@ -157,6 +170,7 @@ pub fn empty_task_def(name: str) -> TaskDef {
         platform_independent: false,
         version_cmds: empty_s,
         depends_on: empty_s,
+        ignore: empty_s,
     }
 }
 
@@ -224,6 +238,7 @@ pub fn empty_config() -> ProjectConfig {
         guards: empty_guards,
         flows: empty_flows,
         sandbox: default_sandbox_config(),
+        drv: default_drv_config(),
         profiles: empty_profiles,
         tools: empty_tools,
     }
@@ -340,6 +355,40 @@ fn _finalize_step(st: FlowStep) -> FlowStep {
     }
 }
 
+fn _array_is_closed(raw: str) -> bool {
+    let n = len(raw)
+    var in_dq = false
+    var in_sq = false
+    var esc = false
+    var depth = 0
+    var saw_open = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(raw, i)
+        if esc {
+            esc = false
+        } else if b == 92 && in_dq {
+            esc = true
+        } else if b == 34 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if !in_dq && !in_sq {
+            if b == 91 {
+                depth += 1
+                saw_open = true
+            } else if b == 93 {
+                depth -= 1
+                if saw_open && depth <= 0 {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
 fn _parse_toml_str_array(raw: str) -> [str] {
     var out: [str] = []
     let n = len(raw)
@@ -362,7 +411,10 @@ fn _parse_toml_str_array(raw: str) -> [str] {
                 }
                 i += 1
             }
-            let item = Str.substr(raw, start, i - start)
+            var item = Str.substr(raw, start, i - start)
+            if q == 34 {
+                item = Str.replace(Str.replace(item, "\\\"", "\""), "\\\\", "\\")
+            }
             if item != "" {
                 out = push(out, item)
             }
@@ -443,7 +495,7 @@ fn _ensure_flow(flows_in: [FlowDef], index_in: Map<str, i64>, fname: str) -> ([F
     }
 }
 
-// Parse sh2.toml: [env], [tasks], [tasks.<name>], [tools.<name>], [profiles.<name>], [sandbox], [[guard]], [flows.<name>], [[flows.<name>.step]].
+// Parse sh2.toml: [env], [tasks], [tasks.<name>], [drv], [tools.<name>], [profiles.<name>], [sandbox], [[guard]], [flows.<name>], [[flows.<name>.step]].
 pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var env: Map<str, str> = Map.new()
     var tasks: Map<str, str> = Map.new()
@@ -454,6 +506,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var profiles: Map<str, ProfileDef> = Map.new()
     var tools: Map<str, ToolDef> = Map.new()
     var sb_cfg = default_sandbox_config()
+    var drv_cfg = default_drv_config()
     var section = ""
     var active_flow_idx = -1
     var active_profile = ""
@@ -463,8 +516,9 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var cur_guard = _empty_guard()
     var has_step = false
     var cur_step = _empty_step(0)
-    var in_args_array = false
-    var args_buf = ""
+    var in_array = false
+    var arr_key = ""
+    var arr_buf = ""
     var in_multiline = false
     var ml_delim = ""
     var ml_key = ""
@@ -516,238 +570,254 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
         if line == "" {
             continue
         }
-        if in_args_array {
-            args_buf = args_buf + " " + line
-            if Str.contains(line, "]") {
-                if active_flow_idx >= 0 && active_flow_idx < len(flows) {
+        var key = ""
+        var raw_val = ""
+        if in_array {
+            arr_buf = arr_buf + " " + line
+            if !_array_is_closed(arr_buf) {
+                continue
+            }
+            key = arr_key
+            raw_val = arr_buf
+            in_array = false
+            arr_key = ""
+            arr_buf = ""
+        } else {
+            // Section headers
+            if Str.starts_with(line, "[") && Str.ends_with(line, "]") {
+                if has_guard {
+                    guards = push(guards, cur_guard)
+                    has_guard = false
+                }
+                if has_step && active_flow_idx >= 0 && active_flow_idx < len(flows) {
                     let f = flows[active_flow_idx]
-                    let items = _parse_toml_str_array(args_buf)
                     flows = Array.set(flows, active_flow_idx, FlowDef {
                         ..f,
-                        args: items,
+                        steps: push(f.steps, _finalize_step(cur_step)),
                     })
+                    has_step = false
                 }
-                in_args_array = false
-                args_buf = ""
-            }
-            continue
-        }
-        // Section headers
-        if Str.starts_with(line, "[") && Str.ends_with(line, "]") {
-            if has_guard {
-                guards = push(guards, cur_guard)
-                has_guard = false
-            }
-            if has_step && active_flow_idx >= 0 && active_flow_idx < len(flows) {
-                let f = flows[active_flow_idx]
-                flows = Array.set(flows, active_flow_idx, FlowDef {
-                    ..f,
-                    steps: push(f.steps, _finalize_step(cur_step)),
-                })
-                has_step = false
-            }
-            if line == "[env]" {
-                section = "env"
-                active_flow_idx = -1
-                continue
-            }
-            if line == "[tasks]" {
-                section = "tasks"
-                active_flow_idx = -1
-                active_task = ""
-                continue
-            }
-            // [tasks.<name>] derivation task definition
-            if Str.starts_with(line, "[tasks.") && !Str.starts_with(line, "[[") && len(line) > 8 {
-                let tname = Str.trim(Str.substr(line, 7, len(line) - 8))
-                if tname != "" && !Str.contains(tname, ".") {
-                    match Map.get(task_defs, tname) {
-                        Option.Some(_) => {},
-                        Option.None => {
-                            task_defs = Map.set(task_defs, tname, empty_task_def(tname))
-                        },
+                if line == "[env]" {
+                    section = "env"
+                    active_flow_idx = -1
+                    continue
+                }
+                if line == "[tasks]" {
+                    section = "tasks"
+                    active_flow_idx = -1
+                    active_task = ""
+                    continue
+                }
+                if line == "[drv]" {
+                    section = "drv"
+                    active_flow_idx = -1
+                    continue
+                }
+                // [tasks.<name>] derivation task definition
+                if Str.starts_with(line, "[tasks.") && !Str.starts_with(line, "[[") && len(line) > 8 {
+                    let tname = Str.trim(Str.substr(line, 7, len(line) - 8))
+                    if tname != "" && !Str.contains(tname, ".") {
+                        match Map.get(task_defs, tname) {
+                            Option.Some(_) => {},
+                            Option.None => {
+                                task_defs = Map.set(task_defs, tname, empty_task_def(tname))
+                            },
+                        }
+                        active_task = tname
+                        active_flow_idx = -1
+                        section = "task.def"
+                        continue
                     }
-                    active_task = tname
+                }
+                if line == "[sandbox]" {
+                    section = "sandbox"
                     active_flow_idx = -1
-                    section = "task.def"
                     continue
                 }
-            }
-            if line == "[sandbox]" {
-                section = "sandbox"
+                if line == "[[guard]]" {
+                    cur_guard = _empty_guard()
+                    has_guard = true
+                    section = "guard"
+                    active_flow_idx = -1
+                    continue
+                }
+                // [[flows.<name>.step]]
+                if Str.starts_with(line, "[[flows.") && Str.ends_with(line, ".step]]") && len(line) > 15 {
+                    let fname = Str.trim(Str.substr(line, 8, len(line) - 15))
+                    if fname != "" {
+                        let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                        flows = nf
+                        flow_idx_map = ni
+                        active_flow_idx = idx
+                        cur_step = _empty_step(len(flows[idx].steps))
+                        has_step = true
+                        section = "flow.step"
+                        continue
+                    }
+                }
+                // [flows.<name>.defaults]
+                if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".defaults]") && len(line) > 17 {
+                    let fname = Str.trim(Str.substr(line, 7, len(line) - 17))
+                    if fname != "" {
+                        let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                        flows = nf
+                        flow_idx_map = ni
+                        active_flow_idx = idx
+                        section = "flow.defaults"
+                        continue
+                    }
+                }
+                // [flows.<name>.env]
+                if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".env]") && len(line) > 12 {
+                    let fname = Str.trim(Str.substr(line, 7, len(line) - 12))
+                    if fname != "" {
+                        let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                        flows = nf
+                        flow_idx_map = ni
+                        active_flow_idx = idx
+                        section = "flow.env"
+                        continue
+                    }
+                }
+                // [tools.<name>.targets]
+                if Str.starts_with(line, "[tools.") && Str.ends_with(line, ".targets]") && !Str.starts_with(line, "[[") && len(line) > 16 {
+                    let tname = Str.trim(Str.substr(line, 7, len(line) - 16))
+                    if tname != "" {
+                        match Map.get(tools, tname) {
+                            Option.Some(_) => {},
+                            Option.None => {
+                                tools = Map.set(tools, tname, empty_tool_def(tname))
+                            },
+                        }
+                        active_tool = tname
+                        active_flow_idx = -1
+                        section = "tool.targets"
+                        continue
+                    }
+                }
+                // [tools.<name>]
+                if Str.starts_with(line, "[tools.") && !Str.starts_with(line, "[[") && len(line) > 8 {
+                    let tname = Str.trim(Str.substr(line, 7, len(line) - 8))
+                    if tname != "" && !Str.contains(tname, ".") {
+                        match Map.get(tools, tname) {
+                            Option.Some(_) => {},
+                            Option.None => {
+                                tools = Map.set(tools, tname, empty_tool_def(tname))
+                            },
+                        }
+                        active_tool = tname
+                        active_flow_idx = -1
+                        section = "tool"
+                        continue
+                    }
+                }
+                // [profiles.<name>.env]
+                if Str.starts_with(line, "[profiles.") && Str.ends_with(line, ".env]") && len(line) > 15 {
+                    let pname = Str.trim(Str.substr(line, 10, len(line) - 15))
+                    if pname != "" {
+                        profiles = _ensure_profile(profiles, pname)
+                        active_profile = pname
+                        active_flow_idx = -1
+                        section = "profile.env"
+                        continue
+                    }
+                }
+                // [profiles.<name>]
+                if Str.starts_with(line, "[profiles.") && !Str.starts_with(line, "[[") && len(line) > 11 {
+                    let pname = Str.trim(Str.substr(line, 10, len(line) - 11))
+                    if pname != "" && !Str.contains(pname, ".") {
+                        profiles = _ensure_profile(profiles, pname)
+                        active_profile = pname
+                        active_flow_idx = -1
+                        section = "profile"
+                        continue
+                    }
+                }
+                // [flows.<name>] (also accept [[flows.<name>]] gracefully)
+                if (Str.starts_with(line, "[flows.") && !Str.starts_with(line, "[[")) || (Str.starts_with(line, "[[flows.") && Str.ends_with(line, "]]")) {
+                    let is_double = Str.starts_with(line, "[[")
+                    let fname = if is_double {
+                        Str.trim(Str.substr(line, 8, len(line) - 10))
+                    } else {
+                        Str.trim(Str.substr(line, 7, len(line) - 8))
+                    }
+                    if fname != "" && !Str.contains(fname, ".") {
+                        let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
+                        flows = nf
+                        flow_idx_map = ni
+                        active_flow_idx = idx
+                        section = "flow"
+                        continue
+                    }
+                }
+                section = ""
                 active_flow_idx = -1
                 continue
             }
-            if line == "[[guard]]" {
-                cur_guard = _empty_guard()
-                has_guard = true
-                section = "guard"
-                active_flow_idx = -1
+            let eq = Str.find(line, "=")
+            if eq <= 0 {
                 continue
             }
-            // [[flows.<name>.step]]
-            if Str.starts_with(line, "[[flows.") && Str.ends_with(line, ".step]]") && len(line) > 15 {
-                let fname = Str.trim(Str.substr(line, 8, len(line) - 15))
-                if fname != "" {
-                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
-                    flows = nf
-                    flow_idx_map = ni
-                    active_flow_idx = idx
-                    cur_step = _empty_step(len(flows[idx].steps))
-                    has_step = true
-                    section = "flow.step"
-                    continue
-                }
-            }
-            // [flows.<name>.defaults]
-            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".defaults]") && len(line) > 17 {
-                let fname = Str.trim(Str.substr(line, 7, len(line) - 17))
-                if fname != "" {
-                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
-                    flows = nf
-                    flow_idx_map = ni
-                    active_flow_idx = idx
-                    section = "flow.defaults"
-                    continue
-                }
-            }
-            // [flows.<name>.env]
-            if Str.starts_with(line, "[flows.") && Str.ends_with(line, ".env]") && len(line) > 12 {
-                let fname = Str.trim(Str.substr(line, 7, len(line) - 12))
-                if fname != "" {
-                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
-                    flows = nf
-                    flow_idx_map = ni
-                    active_flow_idx = idx
-                    section = "flow.env"
-                    continue
-                }
-            }
-            // [tools.<name>.targets]
-            if Str.starts_with(line, "[tools.") && Str.ends_with(line, ".targets]") && !Str.starts_with(line, "[[") && len(line) > 16 {
-                let tname = Str.trim(Str.substr(line, 7, len(line) - 16))
-                if tname != "" {
-                    match Map.get(tools, tname) {
-                        Option.Some(_) => {},
-                        Option.None => {
-                            tools = Map.set(tools, tname, empty_tool_def(tname))
-                        },
+            key = Str.trim(Str.substr(line, 0, eq))
+            // Check raw_line after '=' BEFORE comment stripping for triple-quoted multi-line strings ("""...""" / '''...''')!
+            let raw_eq = Str.find(raw_line, "=")
+            let raw_after_eq = if raw_eq > 0 { Str.trim(Str.substr(raw_line, raw_eq + 1, len(raw_line) - raw_eq - 1)) } else { "" }
+            let is_ml_dq = Str.starts_with(raw_after_eq, "\"\"\"")
+            let is_ml_sq = Str.starts_with(raw_after_eq, "'''")
+            if is_ml_dq || is_ml_sq {
+                let delim = if is_ml_dq { "\"\"\"" } else { "'''" }
+                let rest = Str.substr(raw_after_eq, 3, len(raw_after_eq) - 3)
+                let close_i = Str.find(rest, delim)
+                if close_i >= 0 {
+                    var single_val = Str.substr(rest, 0, close_i)
+                    if is_ml_dq {
+                        single_val = Str.replace(Str.replace(single_val, "\\\"", "\""), "\\\\", "\\")
                     }
-                    active_tool = tname
-                    active_flow_idx = -1
-                    section = "tool.targets"
-                    continue
-                }
-            }
-            // [tools.<name>]
-            if Str.starts_with(line, "[tools.") && !Str.starts_with(line, "[[") && len(line) > 8 {
-                let tname = Str.trim(Str.substr(line, 7, len(line) - 8))
-                if tname != "" && !Str.contains(tname, ".") {
-                    match Map.get(tools, tname) {
-                        Option.Some(_) => {},
-                        Option.None => {
-                            tools = Map.set(tools, tname, empty_tool_def(tname))
-                        },
+                    if section == "tasks" {
+                        tasks = Map.set(tasks, key, single_val)
+                    } else if section == "task.def" && active_task != "" && (key == "cmd" || key == "script") {
+                        let td = Map.get_or(task_defs, active_task, empty_task_def(active_task))
+                        tasks = Map.set(tasks, active_task, single_val)
+                        task_defs = Map.set(task_defs, active_task, TaskDef { ..td, cmd: single_val })
+                    } else if section == "flow.step" && has_step && active_flow_idx >= 0 && (key == "cmd" || key == "script") {
+                        cur_step = FlowStep { ..cur_step, cmd: single_val }
+                    } else if section == "flow" && active_flow_idx >= 0 && key == "rollback" {
+                        let f = flows[active_flow_idx]
+                        flows = Array.set(flows, active_flow_idx, FlowDef { ..f, rollback_cmd: single_val })
+                    } else if section == "env" {
+                        env = Map.set(env, key, single_val)
                     }
-                    active_tool = tname
-                    active_flow_idx = -1
-                    section = "tool"
-                    continue
-                }
-            }
-            // [profiles.<name>.env]
-            if Str.starts_with(line, "[profiles.") && Str.ends_with(line, ".env]") && len(line) > 15 {
-                let pname = Str.trim(Str.substr(line, 10, len(line) - 15))
-                if pname != "" {
-                    profiles = _ensure_profile(profiles, pname)
-                    active_profile = pname
-                    active_flow_idx = -1
-                    section = "profile.env"
-                    continue
-                }
-            }
-            // [profiles.<name>]
-            if Str.starts_with(line, "[profiles.") && !Str.starts_with(line, "[[") && len(line) > 11 {
-                let pname = Str.trim(Str.substr(line, 10, len(line) - 11))
-                if pname != "" && !Str.contains(pname, ".") {
-                    profiles = _ensure_profile(profiles, pname)
-                    active_profile = pname
-                    active_flow_idx = -1
-                    section = "profile"
-                    continue
-                }
-            }
-            // [flows.<name>] (also accept [[flows.<name>]] gracefully)
-            if (Str.starts_with(line, "[flows.") && !Str.starts_with(line, "[[")) || (Str.starts_with(line, "[[flows.") && Str.ends_with(line, "]]")) {
-                let is_double = Str.starts_with(line, "[[")
-                let fname = if is_double {
-                    Str.trim(Str.substr(line, 8, len(line) - 10))
                 } else {
-                    Str.trim(Str.substr(line, 7, len(line) - 8))
+                    in_multiline = true
+                    ml_delim = delim
+                    ml_key = key
+                    ml_lines = []
+                    if rest != "" {
+                        ml_lines = push(ml_lines, rest)
+                    }
                 }
-                if fname != "" && !Str.contains(fname, ".") {
-                    let (nf, ni, idx) = _ensure_flow(flows, flow_idx_map, fname)
-                    flows = nf
-                    flow_idx_map = ni
-                    active_flow_idx = idx
-                    section = "flow"
-                    continue
-                }
+                continue
             }
-            section = ""
-            active_flow_idx = -1
-            continue
-        }
-        let eq = Str.find(line, "=")
-        if eq <= 0 {
-            continue
-        }
-        let key = Str.trim(Str.substr(line, 0, eq))
-        // Check raw_line after '=' BEFORE comment stripping for triple-quoted multi-line strings ("""...""" / '''...''')!
-        let raw_eq = Str.find(raw_line, "=")
-        let raw_after_eq = if raw_eq > 0 { Str.trim(Str.substr(raw_line, raw_eq + 1, len(raw_line) - raw_eq - 1)) } else { "" }
-        let is_ml_dq = Str.starts_with(raw_after_eq, "\"\"\"")
-        let is_ml_sq = Str.starts_with(raw_after_eq, "'''")
-        if is_ml_dq || is_ml_sq {
-            let delim = if is_ml_dq { "\"\"\"" } else { "'''" }
-            let rest = Str.substr(raw_after_eq, 3, len(raw_after_eq) - 3)
-            let close_i = Str.find(rest, delim)
-            if close_i >= 0 {
-                var single_val = Str.substr(rest, 0, close_i)
-                if is_ml_dq {
-                    single_val = Str.replace(Str.replace(single_val, "\\\"", "\""), "\\\\", "\\")
-                }
-                if section == "tasks" {
-                    tasks = Map.set(tasks, key, single_val)
-                } else if section == "task.def" && active_task != "" && (key == "cmd" || key == "script") {
-                    let td = Map.get_or(task_defs, active_task, empty_task_def(active_task))
-                    tasks = Map.set(tasks, active_task, single_val)
-                    task_defs = Map.set(task_defs, active_task, TaskDef { ..td, cmd: single_val })
-                } else if section == "flow.step" && has_step && active_flow_idx >= 0 && (key == "cmd" || key == "script") {
-                    cur_step = FlowStep { ..cur_step, cmd: single_val }
-                } else if section == "flow" && active_flow_idx >= 0 && key == "rollback" {
-                    let f = flows[active_flow_idx]
-                    flows = Array.set(flows, active_flow_idx, FlowDef { ..f, rollback_cmd: single_val })
-                } else if section == "env" {
-                    env = Map.set(env, key, single_val)
-                }
-            } else {
-                in_multiline = true
-                ml_delim = delim
-                ml_key = key
-                ml_lines = []
-                if rest != "" {
-                    ml_lines = push(ml_lines, rest)
-                }
+            raw_val = Str.trim(Str.substr(line, eq + 1, len(line) - eq - 1))
+            if Str.starts_with(raw_val, "[") && !_array_is_closed(raw_val) {
+                in_array = true
+                arr_key = key
+                arr_buf = raw_val
+                continue
             }
-            continue
         }
-        let raw_val = Str.trim(Str.substr(line, eq + 1, len(line) - eq - 1))
         let val = _unquote(raw_val)
         if section == "env" {
             env = Map.set(env, key, val)
         } else if section == "tasks" {
             tasks = Map.set(tasks, key, val)
+        } else if section == "drv" {
+            if key == "ignore" || key == "skip_dirs" {
+                drv_cfg = DrvConfig {
+                    ..drv_cfg,
+                    ignore: _parse_toml_str_array(raw_val),
+                }
+            }
         } else if section == "sandbox" {
             if key == "symlink_dirs" {
                 sb_cfg = SandboxConfig {
@@ -815,15 +885,10 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                     rollback_cmd: val,
                 })
             } else if key == "args" {
-                if Str.contains(raw_val, "]") {
-                    flows = Array.set(flows, active_flow_idx, FlowDef {
-                        ..f,
-                        args: _parse_toml_str_array(raw_val),
-                    })
-                } else {
-                    in_args_array = true
-                    args_buf = raw_val
-                }
+                flows = Array.set(flows, active_flow_idx, FlowDef {
+                    ..f,
+                    args: _parse_toml_str_array(raw_val),
+                })
             }
         } else if section == "flow.defaults" && active_flow_idx >= 0 {
             let f = flows[active_flow_idx]
@@ -967,6 +1032,8 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                 TaskDef { ..td, version_cmds: _parse_toml_str_array(raw_val) }
             } else if key == "depends_on" {
                 TaskDef { ..td, depends_on: _parse_toml_str_array(raw_val) }
+            } else if key == "ignore" || key == "skip_dirs" {
+                TaskDef { ..td, ignore: _parse_toml_str_array(raw_val) }
             } else {
                 td
             }
@@ -1029,6 +1096,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
         guards: guards,
         flows: flows,
         sandbox: sb_cfg,
+        drv: drv_cfg,
         profiles: profiles,
         tools: tools,
     }
