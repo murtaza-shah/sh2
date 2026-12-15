@@ -1,5 +1,6 @@
 import std.Conv
 import std.Db
+import std.Fs
 import std.Io
 import std.Map
 import std.Os
@@ -42,9 +43,26 @@ fn _contains_str(xs: [str], needle: str) -> bool {
     return false
 }
 
-fn _run_step_cmd!(label: str, cmd: str, step_cwd: str, vars: Map<str, str>, pos_args: [str]) -> Result<str, str> {
+fn _run_step_cmd!(label: str, cmd: str, step_cwd: str, vars: Map<str, str>, pos_args: [str]) -> Result<(str, Map<str, str>), str> {
+    let empty_updates: Map<str, str> = Map.new()
     if cmd == "" {
-        return Result.Ok("(skipped)")
+        return Result.Ok(("(skipped)", empty_updates))
+    }
+    var step_vars = vars
+    var env_dir = ""
+    var env_file = ""
+    match Fs.temp_dir!("sh2-flow-env-") {
+        Result.Ok(d) => {
+            env_dir = d
+            env_file = d + "/env"
+            step_vars = Map.set(step_vars, "SH2_FLOW_ENV", env_file)
+        },
+        Result.Err(_) => {},
+    }
+    defer {
+        if env_dir != "" {
+            let _ = Fs.remove_all!(env_dir)
+        }
     }
     let cyan = Term.style() |> Term.fg(Term.Color.Cyan) |> Term.bold
     let ok_s = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
@@ -52,15 +70,24 @@ fn _run_step_cmd!(label: str, cmd: str, step_cwd: str, vars: Map<str, str>, pos_
     let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
     Io.println!("  ${Term.styled("[${label}]", cyan)} ${cmd}")
     Io.flush!()
-    let r = runner.run_pty_with_opts_live!(cmd, step_cwd, vars, pos_args, FLOW_HEARTBEAT_MS, |elapsed_ms| => {
+    let r = runner.run_pty_with_opts_live!(cmd, step_cwd, step_vars, pos_args, FLOW_HEARTBEAT_MS, |elapsed_ms| => {
         Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("… still running (${ansi.format_duration(elapsed_ms)})", dim)}")
     })?
     let dur = ansi.format_duration(r.duration_ms)
     if r.exit_code == 0 {
         Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✓", ok_s)} ${Term.styled("completed in ${dur}", dim)}")
         let trimmed = Str.trim(r.plain_out)
+        var updates = empty_updates
+        if env_file != "" && Fs.is_file!(env_file) {
+            match Fs.read_file!(env_file) {
+                Result.Ok(raw_env) => {
+                    updates = config.parse_flow_env_file(raw_env)
+                },
+                Result.Err(_) => {},
+            }
+        }
         Io.flush!()
-        return Result.Ok(trimmed)
+        return Result.Ok((trimmed, updates))
     }
     Io.println!("  ${Term.styled("[${label}]", cyan)} ${Term.styled("✗ exit ${r.exit_code}", err_s)} ${Term.styled("(${dur})", dim)}")
     Io.flush!()
@@ -128,7 +155,13 @@ pub machine! FlowMachine {
             return AwaitApproval(idx, st.name, pmsg)
         }
         match _run_step_cmd!(st.name, st.cmd, st.cwd, ctx.vars, ctx.pos_args) {
-            Result.Ok(_) => {
+            Result.Ok(res) => {
+                for kv in Map.entries(res.1) {
+                    ctx.vars = Map.set(ctx.vars, kv.0, kv.1)
+                }
+                if st.capture != "" {
+                    ctx.vars = Map.set(ctx.vars, st.capture, res.0)
+                }
                 if !_contains_str(ctx.completed_names, st.name) {
                     ctx.completed_names = push(ctx.completed_names, st.name)
                 }
@@ -430,6 +463,9 @@ pub fn render_flow_graph(snapshot_json: str, fallback_state: str) -> str {
                     st.cmd
                 }
                 var edges: [str] = []
+                if st.capture != "" {
+                    edges = push(edges, "capture->${st.capture}")
+                }
                 if st.next != "" {
                     edges = push(edges, "next->${st.next}")
                 }

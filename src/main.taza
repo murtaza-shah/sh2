@@ -67,9 +67,20 @@ struct ShellState {
 fn _apply_project_env!(st: ShellState) -> ShellState {
     let cwd = Os.cwd!()
     let cfg = runner.load_project_config!(cwd)
-    if cfg.root != "" && cfg.root != st.applied_cfg_root {
-        for kv in Map.entries(cfg.env) {
-            let _ = Os.set_env!(kv.0, kv.1)
+    if cfg.root != "" {
+        if cfg.root != st.applied_cfg_root {
+            for kv in Map.entries(cfg.env) {
+                let _ = Os.set_env!(kv.0, kv.1)
+            }
+        } else {
+            for kv in Map.entries(cfg.env) {
+                match Map.get(st.cfg.env, kv.0) {
+                    Option.Some(prev) if prev == kv.1 => {},
+                    _ => {
+                        let _ = Os.set_env!(kv.0, kv.1)
+                    },
+                }
+            }
         }
         return ShellState {
             ..st,
@@ -80,6 +91,7 @@ fn _apply_project_env!(st: ShellState) -> ShellState {
     return ShellState {
         ..st,
         cfg: cfg,
+        applied_cfg_root: "",
     }
 }
 
@@ -3133,7 +3145,7 @@ fn _record!(st: ShellState, cmd: str, res: runner.RunResult) -> ShellState {
 }
 
 fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
-    var st = st_in
+    var st = _apply_project_env!(st_in)
     let line = Str.trim(raw_line)
     if line == "" || Str.starts_with(line, "#") {
         return st
@@ -4490,6 +4502,7 @@ fn main!() -> i64 {
     }
     // REPL loop: inline raw-mode editor when attached to a TTY, clean line-mode fallback when piped.
     while !st.should_exit {
+        st = _apply_project_env!(st)
         if interactive {
             let mode_badge = match st.active_sandbox {
                 Option.Some(sb) => {

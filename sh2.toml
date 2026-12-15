@@ -1,0 +1,26 @@
+[flows.release]
+
+[[flows.release.step]]
+name = "check-working-tree"
+cmd = "./sh2-workflows/check-worktree.sh"
+on_fail = "dirty"
+
+[[flows.release.step]]
+name = "get-tag"
+cmd = "./sh2-workflows/get-tag.sh"
+capture = "next_tag"
+
+[[flows.release.step]]
+name = "confirm"
+kind = "gate"
+prompt = "Tag and push $next_tag?"
+
+[[flows.release.step]]
+name = "tag-and-ship"
+cmd = "git tag -a \"$next_tag\" -m \"$next_tag\" && git push origin \"$next_tag\""
+next = "Done"
+
+[[flows.release.step]]
+name = "dirty"
+cmd = "echo working tree was dirty, commit first"
+next = "Failed"

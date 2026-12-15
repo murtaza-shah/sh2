@@ -20,6 +20,7 @@ pub struct FlowStep {
     cmd: str,
     task: str,
     cwd: str,
+    capture: str,
     prompt: str,
     next: str,
     on_fail: str,
@@ -230,6 +231,7 @@ fn _empty_step(idx: i64) -> FlowStep {
         cmd: "",
         task: "",
         cwd: "",
+        capture: "",
         prompt: "",
         next: "",
         on_fail: "",
@@ -661,6 +663,11 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                     ..cur_step,
                     cwd: val,
                 }
+            } else if key == "capture" {
+                cur_step = FlowStep {
+                    ..cur_step,
+                    capture: val,
+                }
             } else if key == "prompt" {
                 cur_step = FlowStep {
                     ..cur_step,
@@ -784,7 +791,78 @@ pub fn is_terminal_target(target: str) -> bool {
     return target == "Done" || target == "Failed" || target == "Cancelled"
 }
 
-// Statically validate a FlowDef's step names, kinds, task references, and explicit transition targets.
+pub fn is_valid_var_name(name: str) -> bool {
+    let n = len(name)
+    if n == 0 {
+        return false
+    }
+    let b0 = Str.byte_at(name, 0)
+    if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95) {
+        return false
+    }
+    var i = 1
+    while i < n {
+        if !_is_var_char(Str.byte_at(name, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Parse $SH2_FLOW_ENV file written by a flow step (supports KEY=VALUE and multiline KEY<<DELIM ... DELIM).
+pub fn parse_flow_env_file(raw: str) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    let lines = Str.split(raw, "\n")
+    let n = len(lines)
+    var i = 0
+    while i < n {
+        var line = lines[i]
+        if Str.ends_with(line, "\r") {
+            line = Str.substr(line, 0, len(line) - 1)
+        }
+        let trimmed = Str.trim(line)
+        if trimmed == "" || Str.starts_with(trimmed, "#") {
+            i += 1
+            continue
+        }
+        let eq = Str.find(line, "=")
+        let hd = Str.find(line, "<<")
+        if hd > 0 && (eq < 0 || hd < eq) {
+            let k = Str.trim(Str.substr(line, 0, hd))
+            let delim = Str.trim(Str.substr(line, hd + 2, len(line) - hd - 2))
+            if is_valid_var_name(k) && delim != "" {
+                var body: [str] = []
+                i += 1
+                while i < n {
+                    var bl = lines[i]
+                    if Str.ends_with(bl, "\r") {
+                        bl = Str.substr(bl, 0, len(bl) - 1)
+                    }
+                    if bl == delim {
+                        break
+                    }
+                    body = push(body, bl)
+                    i += 1
+                }
+                out = Map.set(out, k, Str.join(body, "\n"))
+            }
+            i += 1
+            continue
+        }
+        if eq > 0 {
+            let k = Str.trim(Str.substr(line, 0, eq))
+            let v = Str.substr(line, eq + 1, len(line) - eq - 1)
+            if is_valid_var_name(k) {
+                out = Map.set(out, k, v)
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+// Statically validate a FlowDef's step names, kinds, task references, capture vars, and explicit transition targets.
 pub fn validate_flow(def: FlowDef, tasks: Map<str, str>) -> [str] {
     var errs: [str] = []
     if len(def.steps) == 0 {
@@ -804,6 +882,13 @@ pub fn validate_flow(def: FlowDef, tasks: Map<str, str>) -> [str] {
         }
         if st.task != "" && !Map.has(tasks, st.task) {
             errs = push(errs, "flow '${def.name}' step '${st.name}': unknown task '${st.task}' in [tasks]")
+        }
+        if st.capture != "" {
+            if st.kind != "run" {
+                errs = push(errs, "flow '${def.name}' step '${st.name}': capture is only supported on kind=\"run\" steps")
+            } else if !is_valid_var_name(st.capture) {
+                errs = push(errs, "flow '${def.name}' step '${st.name}': invalid capture variable name '${st.capture}'")
+            }
         }
     }
     for st in def.steps {
@@ -991,4 +1076,27 @@ expect {
         Option.Some(f) => len(validate_flow(f, cfg.tasks)) == 2,
         Option.None => false,
     }
+}
+
+expect {
+    // Capture field parsing and validation
+    let good = "[flows.rel]\n[[flows.rel.step]]\nname = \"calc\"\ncmd = \"echo v1.2.3\"\ncapture = \"next_tag\"\n[[flows.rel.step]]\nname = \"confirm\"\nkind = \"gate\"\nprompt = \"Ship $next_tag?\"\n"
+    let cfg_ok = parse_config("/repo", good)
+    let ok1 = match find_flow(cfg_ok, "rel") {
+        Option.Some(f) => len(validate_flow(f, cfg_ok.tasks)) == 0 && f.steps[0].capture == "next_tag",
+        Option.None => false,
+    }
+    let bad = "[flows.badcap]\n[[flows.badcap.step]]\nname = \"g\"\nkind = \"gate\"\ncapture = \"x\"\n[[flows.badcap.step]]\nname = \"r\"\ncmd = \"true\"\ncapture = \"1bad\"\n"
+    let cfg_bad = parse_config("/repo", bad)
+    let ok2 = match find_flow(cfg_bad, "badcap") {
+        Option.Some(f) => len(validate_flow(f, cfg_bad.tasks)) == 2,
+        Option.None => false,
+    }
+    ok1 && ok2
+}
+
+expect {
+    let raw = "# comment\nTAG=v1.2.3\nMSG=hello=world\nNOTES<<EOF\nline 1\nline 2\nEOF\n1BAD=nope\n"
+    let m = parse_flow_env_file(raw)
+    Map.get(m, "TAG") == Option.Some("v1.2.3") && Map.get(m, "MSG") == Option.Some("hello=world") && Map.get(m, "NOTES") == Option.Some("line 1\nline 2") && Map.get(m, "1BAD") == Option.None
 }

@@ -282,3 +282,84 @@ fn test_web_server_http_integration!() -> void {
     Test.assert_true!(flow.load_flow_row!(conn, fid) == Option.None, "forced /api/flow/rm deleted flow row")
     Test.assert_eq!(web.client_count!(srv), 0, "0 SSE clients")
 }
+
+fn test_flow_capture_and_env_passing!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-flow-vars-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let conn = match db.open_db!(tmp + "/sh2.db") {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("open_db failed: ${e}")
+            return
+        },
+    }
+    let out_file = tmp + "/shipped.txt"
+    let flow_toml = Str.join([
+        "[flows.release]",
+        "[[flows.release.step]]",
+        "name = \"calc\"",
+        "cmd = \"echo EXTRA=from_env >> \\\"$SH2_FLOW_ENV\\\" && echo v2.5.0\"",
+        "capture = \"next_tag\"",
+        "[[flows.release.step]]",
+        "name = \"confirm\"",
+        "kind = \"gate\"",
+        "prompt = \"Tag $next_tag ($EXTRA)?\"",
+        "[[flows.release.step]]",
+        "name = \"ship\"",
+        "cmd = \"printf '%s:%s' \\\"$next_tag\\\" \\\"$EXTRA\\\" > ${out_file}\"",
+        "next = \"Done\"",
+    ], "\n")
+    let cfg = config.parse_config(tmp, flow_toml)
+    Test.assert_eq!(len(cfg.flows), 1, "release flow parsed")
+    let fid = match flow.start_flow!(conn, cfg.flows[0], cfg.tasks, []) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            Test.fail!("start_flow failed: ${e}")
+            return
+        },
+    }
+    // Paused at gate with both captured stdout and $SH2_FLOW_ENV expanded in prompt & saved in vars
+    match flow.load_flow_row!(conn, fid) {
+        Option.Some(row) => {
+            Test.assert_eq!(row.state_name, "AwaitApproval", "flow paused at gate")
+            let graph = flow.render_flow_graph(row.snapshot_json, row.state_name)
+            Test.assert_true!(Str.contains(graph, "Tag v2.5.0 (from_env)?"), "gate prompt expands capture & SH2_FLOW_ENV")
+            Test.assert_true!(Str.contains(graph, "capture->next_tag"), "graph displays capture edge")
+            let vars_s = flow.format_flow_vars(row.snapshot_json)
+            Test.assert_true!(Str.contains(vars_s, "next_tag=v2.5.0"), "captured var persisted")
+            Test.assert_true!(Str.contains(vars_s, "EXTRA=from_env"), "SH2_FLOW_ENV var persisted")
+            Test.assert_true!(!Str.contains(vars_s, "SH2_FLOW_ENV="), "SH2_FLOW_ENV temp path not leaked into persisted vars")
+        },
+        Option.None => {
+            Test.fail!("flow row missing")
+            return
+        },
+    }
+    // Approving resumes into ship step with both vars exported
+    match flow.send_flow_event!(conn, fid, "Approve", "") {
+        Result.Ok(_) => {},
+        Result.Err(e) => {
+            Test.fail!("send_flow_event failed: ${e}")
+            return
+        },
+    }
+    match flow.load_flow_row!(conn, fid) {
+        Option.Some(row) => {
+            Test.assert_eq!(row.state_name, "Done", "flow completed")
+            Test.assert_true!(row.is_done, "flow marked done")
+        },
+        Option.None => Test.fail!("completed flow row missing"),
+    }
+    match Fs.read_file!(out_file) {
+        Result.Ok(txt) => Test.assert_eq!(txt, "v2.5.0:from_env", "ship step received captured & env vars"),
+        Result.Err(e) => Test.fail!("shipped.txt missing: ${e}"),
+    }
+}
