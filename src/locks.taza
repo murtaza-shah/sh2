@@ -106,8 +106,7 @@ pub fn lock_path!(conn: Db.Db, data_dir: str, root_path_in: str, cwd: str, raw_p
     var hash = ""
     let is_file = Fs.is_file!(full)
     if is_file {
-        let data = Fs.read_file!(full)?
-        hash = sandbox_core.content_hash(data)
+        hash = Fs.hash_file!(full)?
         let _ = _store_blob!(data_dir, full, hash)?
         if !soft {
             let _ = Fs.chmod!(full, MODE_RO)
@@ -171,9 +170,9 @@ pub fn relock_expired!(conn: Db.Db, data_dir: str, root_path_in: str, now_ms: i6
                 let full = lk.root_path + "/" + lk.rel_path
                 var new_hash = lk.sealed_hash
                 if Fs.is_file!(full) {
-                    match Fs.read_file!(full) {
-                        Result.Ok(data) => {
-                            new_hash = sandbox_core.content_hash(data)
+                    match Fs.hash_file!(full) {
+                        Result.Ok(h) => {
+                            new_hash = h
                             let _ = _store_blob!(data_dir, full, new_hash)
                         },
                         Result.Err(_) => {},
@@ -250,8 +249,8 @@ pub fn verify_locks!(conn: Db.Db, data_dir: str, root_path_in: str, now_ms: i64)
             })
             continue
         }
-        let actual_hash = match Fs.read_file!(full) {
-            Result.Ok(data) => sandbox_core.content_hash(data),
+        let actual_hash = match Fs.hash_file!(full) {
+            Result.Ok(h) => h,
             Result.Err(_) => "",
         }
         let st = if actual_hash == lk.sealed_hash {

@@ -136,15 +136,12 @@ fn _store_blob_file!(data_dir: str, src_path: str, hash: str) -> Result<bool, st
 }
 
 fn _hash_file!(full_path: str, rel_path: str) -> Result<sandbox_core.FileEntry, str> {
-    let data = Fs.read_file!(full_path)?
-    let sz = match Fs.size!(full_path) {
-        Result.Ok(s) => s,
-        Result.Err(_) => len(data),
-    }
+    let st = Fs.stat!(full_path)?
+    let h = Fs.hash_file!(full_path)?
     return Result.Ok(sandbox_core.FileEntry {
         rel_path: rel_path,
-        size: sz,
-        hash: sandbox_core.content_hash(data),
+        size: st.size,
+        hash: h,
     })
 }
 
@@ -245,7 +242,7 @@ fn _clone_tree_rec!(src_root: str, dst_root: str, rel_dir: str, sb_cfg: config.S
         let dst_full = dst_root + "/" + rel
         // Symlink heavy dependency directories into the sandbox so cloning is instant and tools still resolve deps.
         if Fs.is_dir!(src_full) && sandbox_core.should_symlink_dir(name, sb_cfg.symlink_dirs) {
-            let _ = Os.exec!("ln", ["-s", src_full, dst_full])
+            let _ = Fs.symlink!(src_full, dst_full)
             continue
         }
         // Copy .git via cp -a so git status/diff/log work inside the sandbox without affecting real .git.
@@ -400,7 +397,7 @@ fn _create_worktree_sandbox!(root_path: str, sb_path: str, sb_cfg: config.Sandbo
         let src_d = root_path + "/" + dname
         let dst_d = sb_path + "/" + dname
         if Fs.is_dir!(src_d) && !Fs.exists!(dst_d) {
-            let _ = Os.exec!("ln", ["-s", src_d, dst_d])
+            let _ = Fs.symlink!(src_d, dst_d)
         }
     }
     return Result.Ok(true)
@@ -410,12 +407,12 @@ fn _cleanup_sandbox_dir!(root_path: str, sb_path: str, backend: str) -> void {
     if backend == "worktree" {
         let _ = Os.exec!("git", ["-C", root_path, "worktree", "remove", "--force", sb_path])
         if Fs.exists!(sb_path) {
-            let _ = Fs.remove_all!(sb_path)
+            let _ = Fs.remove_tree_force!(sb_path)
         }
         let _ = Os.exec!("git", ["-C", root_path, "worktree", "prune"])
         return
     }
-    let _ = Fs.remove_all!(sb_path)
+    let _ = Fs.remove_tree_force!(sb_path)
 }
 
 // Create a new sandbox session from root_path (real `git worktree` in git repos, copy fallback in non-git dirs).

@@ -31,13 +31,6 @@ pub struct GateResult {
 
 const MODE_EXEC = 493 // 0o755
 
-fn _capture_host_env!() -> Map<str, str> {
-    match Os.exec!("env", []) {
-        Result.Ok(r) if r.status == 0 => return closure_core.parse_env_output(r.stdout),
-        _ => return Map.new(),
-    }
-}
-
 fn _parent_of(path: str) -> str {
     var i = len(path) - 1
     while i >= 0 {
@@ -73,7 +66,7 @@ fn _build_bin_closure!(data_dir: str, p: config.ProfileDef) -> Result<(str, [str
                 match Os.which!(b) {
                     Option.Some(target) => {
                         let link = "${dir}/${b}"
-                        let _ = Os.exec!("ln", ["-sf", target, link])
+                        let _ = Fs.atomic_symlink!(target, link)
                     },
                     Option.None => {
                         missing = push(missing, b)
@@ -99,7 +92,7 @@ fn _build_bin_closure!(data_dir: str, p: config.ProfileDef) -> Result<(str, [str
 // Materialize a profile's runtime closure (symlink/blocker bin dir, sanitized env, optional isolated HOME/TMPDIR).
 pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str) -> Result<MaterializedClosure, str> {
     let (bin_dir, missing) = _build_bin_closure!(data_dir, p)?
-    let host_env = _capture_host_env!()
+    let host_env = Os.env_all!()
     var final_env = closure_core.filter_env(p, host_env)
 
     // Configure PATH according to binary policy
@@ -147,7 +140,7 @@ pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str)
                     if par != "" {
                         let _ = Fs.mkdir_all!(par)
                     }
-                    let _ = Os.exec!("ln", ["-s", src, dst])
+                    let _ = Fs.symlink!(src, dst)
                 }
             }
         }
@@ -178,7 +171,7 @@ pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str)
 
 pub fn cleanup_closure!(mc: MaterializedClosure) -> void {
     if mc.ephemeral_root != "" && Fs.is_dir!(mc.ephemeral_root) {
-        let _ = Fs.remove_all!(mc.ephemeral_root)
+        let _ = Fs.remove_tree_force!(mc.ephemeral_root)
     }
 }
 
@@ -369,7 +362,7 @@ pub fn render_profile_show!(p: config.ProfileDef, data_dir: str, host_home: str)
         lines = push(lines, "  max_duration: ${p.max_duration}")
     }
     // Show count of effective host env vars that survive filtering (without printing secret values!)
-    let host_env = _capture_host_env!()
+    let host_env = Os.env_all!()
     let kept = closure_core.filter_env(p, host_env)
     let _ = data_dir
     let _ = host_home

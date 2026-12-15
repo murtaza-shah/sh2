@@ -3,6 +3,7 @@ import std.Db
 import std.Fs
 import std.Map
 import std.Os
+import std.Storage
 import std.Str
 import std.Time
 import closure
@@ -12,6 +13,12 @@ import drv_core
 import locks_core
 import runner
 import sandbox_core
+
+struct _RemoteDrvMeta {
+    exit_code: i64,
+    stdout_plain: str,
+    outputs: [drv_core.OutputArtifact],
+}
 
 pub table DrvCache {
     id: i64 primary_key autoincrement,
@@ -100,10 +107,86 @@ fn _store_blob!(data_dir: str, src: str, hash: str) -> Result<bool, str> {
 }
 
 fn _is_executable!(path: str) -> bool {
-    match Os.exec!("test", ["-x", path]) {
-        Result.Ok(r) => return r.status == 0,
-        Result.Err(_) => return false,
+    return match Fs.lstat!(path) {
+        Result.Ok(st) => st.executable,
+        Result.Err(_) => false,
     }
+}
+
+fn _remote_cache_from_env!() -> Option<(Storage.Store, bool)> {
+    let dir = Str.trim(Os.env!("SH2_CACHE_DIR"))
+    if dir != "" {
+        return Option.Some((Storage.local(dir), true))
+    }
+    let url = Str.trim(Os.env!("SH2_CACHE_URL"))
+    if url != "" {
+        return Option.Some((Storage.http(url), false))
+    }
+    return Option.None
+}
+
+fn _try_fetch_remote_drv!(
+    remote: Storage.Store,
+    data_dir: str,
+    drv_hash: str,
+) -> Option<_RemoteDrvMeta> {
+    let raw = match Storage.get!(remote, "drv/${drv_hash}.json") {
+        Result.Ok(s) => s,
+        Result.Err(_) => return Option.None,
+    }
+    let meta = match from_json<_RemoteDrvMeta>(raw) {
+        Result.Ok(m) => m,
+        Result.Err(_) => return Option.None,
+    }
+    let _ = Fs.mkdir_all!("${data_dir}/blobs")
+    for art in meta.outputs {
+        if !sandbox_core.is_safe_rel_path(art.rel_path) || len(art.hash) != 64 {
+            return Option.None
+        }
+        let dst = _blob_path(data_dir, art.hash)
+        if !Fs.is_file!(dst) {
+            match Storage.get_file!(remote, "blobs/${art.hash}", dst) {
+                Result.Ok(_) => {
+                    let verified = match Fs.hash_file!(dst) {
+                        Result.Ok(got) => got == art.hash,
+                        Result.Err(_) => false,
+                    }
+                    if !verified {
+                        let _ = Fs.remove!(dst)
+                        return Option.None
+                    }
+                },
+                Result.Err(_) => return Option.None,
+            }
+        }
+    }
+    return Option.Some(meta)
+}
+
+fn _push_remote_drv!(
+    remote: Storage.Store,
+    data_dir: str,
+    drv_hash: str,
+    exit_code: i64,
+    stdout_plain: str,
+    arts: [drv_core.OutputArtifact],
+) -> void {
+    for art in arts {
+        let key = "blobs/${art.hash}"
+        let already = match Storage.exists!(remote, key) {
+            Result.Ok(b) => b,
+            Result.Err(_) => false,
+        }
+        if !already {
+            let _ = Storage.put_file!(remote, key, _blob_path(data_dir, art.hash))
+        }
+    }
+    let meta = _RemoteDrvMeta {
+        exit_code: exit_code,
+        stdout_plain: stdout_plain,
+        outputs: arts,
+    }
+    let _ = Storage.put!(remote, "drv/${drv_hash}.json", to_json(meta))
 }
 
 fn _restore_artifacts!(data_dir: str, root_path: str, artifacts: [drv_core.OutputArtifact]) -> Result<i64, str> {
@@ -141,18 +224,14 @@ fn _capture_artifacts!(data_dir: str, root_path: str, output_pats: [str]) -> Res
         }
         let full = "${root_path}/${rel}"
         if Fs.is_file!(full) {
-            let data = Fs.read_file!(full)?
-            let sz = match Fs.size!(full) {
-                Result.Ok(s) => s,
-                Result.Err(_) => len(data),
-            }
-            let h = sandbox_core.content_hash(data)
+            let st = Fs.lstat!(full)?
+            let h = Fs.hash_file!(full)?
             let _ = _store_blob!(data_dir, full, h)?
             out = push(out, drv_core.OutputArtifact {
                 rel_path: rel,
                 hash: h,
-                size: sz,
-                is_exec: _is_executable!(full),
+                size: st.size,
+                is_exec: st.executable,
             })
         }
     }
@@ -173,9 +252,9 @@ pub fn compute_current_drv!(
     var input_entries: [(str, str)] = []
     for rel in matched {
         let full = "${root_path}/${rel}"
-        match Fs.read_file!(full) {
-            Result.Ok(data) => {
-                input_entries = push(input_entries, (rel, sandbox_core.content_hash(data)))
+        match Fs.hash_file!(full) {
+            Result.Ok(h) => {
+                input_entries = push(input_entries, (rel, h))
             },
             Result.Err(_) => {},
         }
@@ -236,9 +315,47 @@ pub fn run_derivation!(
                     })
                 },
                 Result.Err(_) => {
-                    // Output blob was GC'd or missing -> fall through and rebuild cleanly!
+                    // Output blob was GC'd or missing -> fall through and check remote / rebuild cleanly!
                 },
             }
+        }
+
+        // Check optional remote binary cache (SH2_CACHE_DIR / SH2_CACHE_URL via std.Storage)
+        match _remote_cache_from_env!() {
+            Option.Some(rc) => {
+                let remote = rc.0
+                match _try_fetch_remote_drv!(remote, data_dir, drv_hash) {
+                    Option.Some(meta) => {
+                        match _restore_artifacts!(data_dir, root_path, meta.outputs) {
+                            Result.Ok(restored) => {
+                                let ojson = to_json(meta.outputs)
+                                let now = Time.now_ms!()
+                                let code = meta.exit_code
+                                let plain = meta.stdout_plain
+                                let zero = 0
+                                let _ = sql(conn) { DELETE FROM DrvCache WHERE drv_hash = $drv_hash }
+                                let _ = sql(conn) { INSERT INTO DrvCache(drv_hash, task_name, cmd, root_path, exit_code, stdout_plain, outputs_json, input_count, duration_ms, created_at) VALUES($drv_hash, $task_name, $cmd, $root_path, $code, $plain, $ojson, $input_count, $zero, $now) }
+                                return Result.Ok(DrvOutcome {
+                                    hit: true,
+                                    drv_hash: drv_hash,
+                                    input_count: input_count,
+                                    restored_outputs: restored,
+                                    run_res: runner.RunResult {
+                                        exit_code: meta.exit_code,
+                                        duration_ms: 0,
+                                        raw_out: meta.stdout_plain,
+                                        plain_out: meta.stdout_plain,
+                                        from_cache: true,
+                                    },
+                                })
+                            },
+                            Result.Err(_) => {},
+                        }
+                    },
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
         }
     }
 
@@ -279,6 +396,14 @@ pub fn run_derivation!(
         let dur = run_res.duration_ms
         let _ = sql(conn) { DELETE FROM DrvCache WHERE drv_hash = $drv_hash }
         let _ = sql(conn) { INSERT INTO DrvCache(drv_hash, task_name, cmd, root_path, exit_code, stdout_plain, outputs_json, input_count, duration_ms, created_at) VALUES($drv_hash, $task_name, $cmd, $root_path, $code, $plain, $ojson, $input_count, $dur, $now) }
+        match _remote_cache_from_env!() {
+            Option.Some(rc) => {
+                if rc.1 {
+                    _push_remote_drv!(rc.0, data_dir, drv_hash, code, plain, arts)
+                }
+            },
+            Option.None => {},
+        }
     }
 
     return Result.Ok(DrvOutcome {

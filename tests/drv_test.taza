@@ -224,3 +224,61 @@ fn test_drv_e2e_outputs_and_env_invalidation!() -> void {
         Result.Err(e) => Test.fail!("run 3 failed: ${e}"),
     }
 }
+
+fn test_drv_remote_binary_cache!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-remote-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Os.unset_env!("SH2_CACHE_DIR")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let remote_dir = "${tmp}/team_cache"
+    let repo1 = "${tmp}/ci_repo"
+    let data1 = "${tmp}/ci_data"
+    let repo2 = "${tmp}/dev_repo"
+    let data2 = "${tmp}/dev_data"
+    let _ = Fs.mkdir_all!("${repo1}/src")
+    let _ = Fs.mkdir_all!(data1)
+    let _ = Fs.mkdir_all!("${repo2}/src")
+    let _ = Fs.mkdir_all!(data2)
+    let _ = Fs.write_file!("${repo1}/src/a.txt", "same-input")
+    let _ = Fs.write_file!("${repo2}/src/a.txt", "same-input")
+    let _ = Os.set_env!("SH2_CACHE_DIR", remote_dir)
+
+    let conn1 = match db.open_db!(":memory:") {
+        Result.Ok(c) => c,
+        Result.Err(e) => { Test.fail!("db1: ${e}"); return },
+    }
+    let conn2 = match db.open_db!(":memory:") {
+        Result.Ok(c) => c,
+        Result.Err(e) => { Test.fail!("db2: ${e}"); return },
+    }
+    let _ = drv.ensure_tables!(conn1)
+    let _ = drv.ensure_tables!(conn2)
+
+    let cmd = "mkdir -p dist && printf 'built:%s' \"$(cat src/a.txt)\" > dist/out.txt"
+    // Machine 1 (CI) builds and publishes to SH2_CACHE_DIR
+    match drv.run_derivation!(conn1, data1, repo1, repo1, "", "build", cmd, ["src/**"], ["dist/out.txt"], [], Option.None, false, false) {
+        Result.Ok(o1) => {
+            Test.assert_true!(!o1.hit, "ci run is initial build")
+            Test.assert_eq!(Fs.read_file!("${repo1}/dist/out.txt"), Result.Ok("built:same-input"), "ci output created")
+        },
+        Result.Err(e) => Test.fail!("ci build failed: ${e}"),
+    }
+
+    // Machine 2 (fresh local DB + empty blobs/) pulls from SH2_CACHE_DIR with SHA-256 verification!
+    match drv.run_derivation!(conn2, data2, repo2, repo2, "", "build", cmd, ["src/**"], ["dist/out.txt"], [], Option.None, false, false) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit, "dev machine hit remote binary cache")
+            Test.assert_eq!(o2.restored_outputs, 1, "dev machine restored 1 output from remote cache")
+            Test.assert_eq!(Fs.read_file!("${repo2}/dist/out.txt"), Result.Ok("built:same-input"), "dev output matches ci output")
+        },
+        Result.Err(e) => Test.fail!("dev remote hit failed: ${e}"),
+    }
+}

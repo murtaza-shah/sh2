@@ -234,7 +234,7 @@ pub fn review_lane!(
                 }
             }
             if rep.session.backend == "worktree" {
-                match Os.exec!("sh", ["-c", "cd ${closure_core.sh_quote(sb_path)} && ${closure_core.sh_quote(dew_bin)} review HEAD"]) {
+                match Os.cmd(dew_bin, ["review", "HEAD"]) |> Os.with_cwd(sb_path) |> Os.exec_with! {
                     Result.Ok(rr) => {
                         let rtxt = Str.trim(rr.stdout)
                         if rr.status == 0 && rtxt != "" {

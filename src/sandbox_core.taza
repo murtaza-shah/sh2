@@ -1,5 +1,6 @@
 import std.Array
 import std.Conv
+import std.Crypto
 import std.Map
 import std.Set
 import std.Str
@@ -71,32 +72,9 @@ pub strict machine SandboxLifecycle {
     on Active | Detached, Discard -> Discarded
 }
 
-// Deterministic two-lane 53-bit-safe polynomial + FNV-style content hash (pure, zero overflow).
+// Deterministic cryptographic SHA-256 content hash (pure, matches Fs.hash_file!).
 pub fn content_hash(data: str) -> str {
-    let n = len(data)
-    var h1 = 2166136261
-    var h2 = 33554467
-    let mod1 = 4294967291
-    let mod2 = 4294967279
-    var i = 0
-    while i < n {
-        let b = Str.byte_at(data, i)
-        let ub = if b < 0 {
-            b + 256
-        } else {
-            b
-        }
-        h1 = (h1 * 16777619 + ub + 1) % mod1
-        if h1 < 0 {
-            h1 += mod1
-        }
-        h2 = (h2 * 1315423911 + ub * 31 + i + 7) % mod2
-        if h2 < 0 {
-            h2 += mod2
-        }
-        i += 1
-    }
-    return "${Conv.i64_to_hex(h1)}_${Conv.i64_to_hex(h2)}_${Conv.i64_to_hex(n)}"
+    return Crypto.sha256(data)
 }
 
 // Validate that a relative manifest path cannot escape its root directory.
