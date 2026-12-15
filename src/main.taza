@@ -40,6 +40,8 @@ import sandbox_core
 import tape
 import web
 
+const SH2_VERSION = "0.0.10"
+
 struct ShellState {
     conn: Db.Db,
     db_path: str,
@@ -4375,7 +4377,7 @@ fn main!() -> i64 {
             return 0
         }
         if a == "--version" {
-            Io.println!("sh2 0.0.8 (Taza)")
+            Io.println!("sh2 ${SH2_VERSION} (Taza)")
             return 0
         }
         if a == "--db" && i + 1 < len(args) {

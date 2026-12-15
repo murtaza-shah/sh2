@@ -53,6 +53,7 @@ pub struct ProfileDef {
     set_env: Map<str, str>,
     allow_bins: [str],
     deny_bins: [str],
+    packages: [str],
     isolate_home: bool,
     home_links: [str],
     allow_write: [str],
@@ -111,6 +112,7 @@ pub fn empty_profile(name: str) -> ProfileDef {
         set_env: empty_m,
         allow_bins: empty_s,
         deny_bins: empty_s,
+        packages: empty_s,
         isolate_home: false,
         home_links: empty_s,
         allow_write: empty_s,
@@ -715,6 +717,8 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                 ProfileDef { ..p, allow_bins: _parse_toml_str_array(raw_val) }
             } else if key == "deny_bins" {
                 ProfileDef { ..p, deny_bins: _parse_toml_str_array(raw_val) }
+            } else if key == "packages" {
+                ProfileDef { ..p, packages: _parse_toml_str_array(raw_val) }
             } else if key == "isolate_home" {
                 ProfileDef { ..p, isolate_home: low_v == "true" || low_v == "1" }
             } else if key == "home_links" {

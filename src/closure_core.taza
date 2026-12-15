@@ -175,6 +175,7 @@ pub fn resolve_profile(profiles: Map<str, config.ProfileDef>, name: str) -> Resu
             set_env: merged_env,
             allow_bins: _dedupe_concat(acc.allow_bins, cur.allow_bins),
             deny_bins: _dedupe_concat(acc.deny_bins, cur.deny_bins),
+            packages: _dedupe_concat(acc.packages, cur.packages),
             isolate_home: acc.isolate_home || cur.isolate_home,
             home_links: _dedupe_concat(acc.home_links, cur.home_links),
             allow_write: _dedupe_concat(acc.allow_write, cur.allow_write),

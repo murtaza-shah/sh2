@@ -3,6 +3,8 @@ import std.Fs
 import std.Map
 import std.Os
 import std.Prop
+import std.Storage
+import std.Store
 import std.Str
 import std.Test
 import closure
@@ -273,5 +275,69 @@ fn test_hermetic_closure_and_lane_gates_e2e!() -> void {
             }
         },
         Result.Err(e) => Test.fail!("spawn good-lane failed: ${e}"),
+    }
+}
+
+fn test_profile_store_packages_e2e!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-store-pkg-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer {
+        let _ = Os.unset_env!("TAZA_STORE")
+        let _ = Os.unset_env!("TAZA_CACHE_DIR")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    // 1. Publish a mock native package (bin/ + include/ + lib/) into a shared TAZA_CACHE_DIR
+    let pkg_src = "${tmp}/pkg_src"
+    let _ = Fs.mkdir_all!("${pkg_src}/bin")
+    let _ = Fs.mkdir_all!("${pkg_src}/include")
+    let _ = Fs.mkdir_all!("${pkg_src}/lib")
+    let _ = Fs.write_file!("${pkg_src}/bin/my-store-tool", "#!/bin/sh\necho from-taza-store\n")
+    let _ = Fs.chmod!("${pkg_src}/bin/my-store-tool", 493)
+    let _ = Fs.write_file!("${pkg_src}/include/mylib.h", "int mylib_ver(void);\n")
+    let _ = Fs.write_file!("${pkg_src}/lib/libmylib.a", "stub")
+
+    let shared_cache = "${tmp}/shared_cache"
+    let _ = Os.set_env!("TAZA_CACHE_DIR", shared_cache)
+    let _ = Os.set_env!("TAZA_STORE", "${tmp}/builder_store")
+    let bstore = match Store.open_default!() {
+        Result.Ok(s) => s,
+        Result.Err(e) => { Test.fail!("open builder store: ${e}"); return },
+    }
+    let art = match bstore |> Store.import_path!("mytool", pkg_src) {
+        Result.Ok(a) => a,
+        Result.Err(e) => { Test.fail!("import_path: ${e}"); return },
+    }
+    let _ = Store.push_artifact!(bstore, art)
+
+    // 2. Switch to a brand-new empty local store -> sh2 profile fetches mytool=<sha256> from TAZA_CACHE_DIR!
+    let _ = Os.set_env!("TAZA_STORE", "${tmp}/dev_store")
+    let data_dir = "${tmp}/sh2_data"
+    let repo = "${tmp}/repo"
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.mkdir_all!(repo)
+
+    let dev_p = config.ProfileDef {
+        ..config.empty_profile("dev-tools"),
+        pure_env: true,
+        packages: ["mytool=${art.tree_hash}"],
+    }
+    let mc = match closure.materialize_closure!(data_dir, dev_p, "") {
+        Result.Ok(m) => m,
+        Result.Err(e) => { Test.fail!("materialize store profile: ${e}"); return },
+    }
+    defer closure.cleanup_closure!(mc)
+
+    let probe = "printf '%s|%s|%s' \"$(my-store-tool)\" \"$CPATH\" \"$LIBRARY_PATH\""
+    match closure.run_in_closure!(probe, repo, mc, Map.new()) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "store package tool ran cleanly in pure_env profile")
+            Test.assert_contains!(r.plain_out, "from-taza-store|", "store package bin executed from PATH")
+            Test.assert_contains!(r.plain_out, "/include|", "CPATH wired automatically")
+            Test.assert_contains!(r.plain_out, "/lib", "LIBRARY_PATH wired automatically")
+        },
+        Result.Err(e) => Test.fail!("run_in_closure store pkg: ${e}"),
     }
 }

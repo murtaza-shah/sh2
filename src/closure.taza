@@ -2,6 +2,7 @@ import std.Array
 import std.Fs
 import std.Map
 import std.Os
+import std.Store
 import std.Str
 import std.Term
 import std.Time
@@ -89,9 +90,69 @@ fn _build_bin_closure!(data_dir: str, p: config.ProfileDef) -> Result<(str, [str
     }
 }
 
-// Materialize a profile's runtime closure (symlink/blocker bin dir, sanitized env, optional isolated HOME/TMPDIR).
+fn _prepend_path_var(env: Map<str, str>, key: str, dirs: [str]) -> Map<str, str> {
+    if len(dirs) == 0 {
+        return env
+    }
+    let joined = Str.join(dirs, ":")
+    let cur = Map.get_or(env, key, "")
+    let val = if cur != "" { "${joined}:${cur}" } else { joined }
+    return Map.set(env, key, val)
+}
+
+fn _resolve_profile_packages!(p: config.ProfileDef) -> Result<([str], [str], [str], [str]), str> {
+    var bin_dirs: [str] = []
+    var inc_dirs: [str] = []
+    var lib_dirs: [str] = []
+    var pkg_dirs: [str] = []
+    if len(p.packages) == 0 {
+        return Result.Ok((bin_dirs, inc_dirs, lib_dirs, pkg_dirs))
+    }
+    let store = Store.open_default!()?
+    for raw_spec in p.packages {
+        let spec = Str.trim(raw_spec)
+        if spec == "" {
+            continue
+        }
+        let eq = Str.find(spec, "=")
+        let pkg_root = if eq > 0 {
+            let pname = Str.trim(Str.substr(spec, 0, eq))
+            let phash = Str.trim(Str.substr(spec, eq + 1, len(spec) - eq - 1))
+            let art = store |> Store.fetch!(pname, phash)?
+            art.path
+        } else if Fs.is_dir!(spec) {
+            match Fs.realpath!(spec) {
+                Result.Ok(rp) => rp,
+                Result.Err(_) => spec,
+            }
+        } else if Fs.is_dir!(".taza/artifacts/${spec}") {
+            match Fs.realpath!(".taza/artifacts/${spec}") {
+                Result.Ok(rp) => rp,
+                Result.Err(_) => ".taza/artifacts/${spec}",
+            }
+        } else {
+            return Result.Err("profile '${p.name}': package '${spec}' not found (expected 'name=<sha256>', directory, or .taza/artifacts/<name>)")
+        }
+        if Fs.is_dir!("${pkg_root}/bin") {
+            bin_dirs = push(bin_dirs, "${pkg_root}/bin")
+        }
+        if Fs.is_dir!("${pkg_root}/include") {
+            inc_dirs = push(inc_dirs, "${pkg_root}/include")
+        }
+        if Fs.is_dir!("${pkg_root}/lib") {
+            lib_dirs = push(lib_dirs, "${pkg_root}/lib")
+            if Fs.is_dir!("${pkg_root}/lib/pkgconfig") {
+                pkg_dirs = push(pkg_dirs, "${pkg_root}/lib/pkgconfig")
+            }
+        }
+    }
+    return Result.Ok((bin_dirs, inc_dirs, lib_dirs, pkg_dirs))
+}
+
+// Materialize a profile's runtime closure (symlink/blocker bin dir, store packages, sanitized env, optional isolated HOME/TMPDIR).
 pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str) -> Result<MaterializedClosure, str> {
     let (bin_dir, missing) = _build_bin_closure!(data_dir, p)?
+    let (pkg_bins, pkg_incs, pkg_libs, pkg_cfgs) = _resolve_profile_packages!(p)?
     let host_env = Os.env_all!()
     var final_env = closure_core.filter_env(p, host_env)
 
@@ -112,6 +173,11 @@ pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str)
             }
         },
     }
+    // Prepend store package bin/include/lib/pkgconfig dirs automatically (Nix devShell-style!)
+    final_env = _prepend_path_var(final_env, "PATH", pkg_bins)
+    final_env = _prepend_path_var(final_env, "CPATH", pkg_incs)
+    final_env = _prepend_path_var(final_env, "LIBRARY_PATH", pkg_libs)
+    final_env = _prepend_path_var(final_env, "PKG_CONFIG_PATH", pkg_cfgs)
 
     // Optional ephemeral isolated HOME & TMPDIR (hiding ~/.ssh, ~/.aws, ~/.config/gh unless explicitly listed in home_links!)
     var iso_home = ""
