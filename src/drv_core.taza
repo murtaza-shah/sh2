@@ -17,6 +17,8 @@ pub struct OutputArtifact {
 
 pub struct CacheInputsSpec {
     inputs: [str],
+    semantic_inputs: [str],
+    symbol_inputs: [str],
     outputs: [str],
     env_keys: [str],
     cmd: str,
@@ -147,6 +149,8 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
         return Result.Ok(Option.None)
     }
     var inputs: [str] = []
+    var semantic_inputs: [str] = []
+    var symbol_inputs: [str] = []
     var outputs: [str] = []
     var env_keys: [str] = []
     var fresh = false
@@ -162,6 +166,22 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
             inputs = inputs + split_csv_patterns(toks[i])
         } else if Str.starts_with(t, "--inputs=") {
             inputs = inputs + split_csv_patterns(Str.substr(t, 9, len(t) - 9))
+        } else if t == "--semantic" || t == "--semantic-inputs" {
+            if i + 1 >= len(toks) {
+                return Result.Err("cache --semantic requires comma-separated glob pattern(s)")
+            }
+            i += 1
+            semantic_inputs = semantic_inputs + split_csv_patterns(toks[i])
+        } else if Str.starts_with(t, "--semantic=") {
+            semantic_inputs = semantic_inputs + split_csv_patterns(Str.substr(t, 11, len(t) - 11))
+        } else if t == "--symbols" || t == "--symbol-inputs" {
+            if i + 1 >= len(toks) {
+                return Result.Err("cache --symbols requires comma-separated symbol spec(s)")
+            }
+            i += 1
+            symbol_inputs = symbol_inputs + split_csv_patterns(toks[i])
+        } else if Str.starts_with(t, "--symbols=") {
+            symbol_inputs = symbol_inputs + split_csv_patterns(Str.substr(t, 10, len(t) - 10))
         } else if t == "--outputs" || t == "-o" {
             if i + 1 >= len(toks) {
                 return Result.Err("cache --outputs requires comma-separated output path(s)")
@@ -192,8 +212,8 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
         }
         i += 1
     }
-    if len(inputs) == 0 {
-        return Result.Err("cache derivation requires --inputs \"<glob,...>\" <cmd>")
+    if len(inputs) == 0 && len(semantic_inputs) == 0 && len(symbol_inputs) == 0 {
+        return Result.Err("cache derivation requires --inputs, --semantic, or --symbols <...>")
     }
     if i >= len(toks) {
         return Result.Err("missing command after cache --inputs flags")
@@ -205,6 +225,8 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
     }
     return Result.Ok(Option.Some(CacheInputsSpec {
         inputs: inputs,
+        semantic_inputs: semantic_inputs,
+        symbol_inputs: symbol_inputs,
         outputs: outputs,
         env_keys: env_keys,
         cmd: Str.join(Array.drop(toks, i), " "),
@@ -214,7 +236,7 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
 }
 
 pub fn has_derivation_inputs(td: config.TaskDef) -> bool {
-    return len(td.inputs) > 0
+    return len(td.inputs) > 0 || len(td.semantic_inputs) > 0 || len(td.symbol_inputs) > 0
 }
 
 fn _dag_visit(

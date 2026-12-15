@@ -182,6 +182,8 @@ pub fn resolve_profile(profiles: Map<str, config.ProfileDef>, name: str) -> Resu
             read_only: _dedupe_concat(acc.read_only, cur.read_only),
             require: _dedupe_concat(acc.require, cur.require),
             max_duration: if cur.max_duration != "" { cur.max_duration } else { acc.max_duration },
+            no_net: acc.no_net || cur.no_net,
+            sandbox_fs: acc.sandbox_fs || cur.sandbox_fs,
         }
         idx -= 1
     }

@@ -348,28 +348,67 @@ fn _capture_artifacts!(data_dir: str, root_path: str, output_pats: [str]) -> Res
     return Result.Ok(out)
 }
 
+fn _find_dew_bin!() -> Option<str> {
+    let env_b = Str.trim(Os.env!("DEW_BIN"))
+    if env_b != "" {
+        return Option.Some(env_b)
+    }
+    return Os.which!("dew")
+}
+
+fn _run_dew_hash!(root_path: str, args: [str]) -> Result<str, str> {
+    let dew_bin = match _find_dew_bin!() {
+        Option.Some(p) => p,
+        Option.None => return Result.Err("semantic_inputs/symbol_inputs require 'dew' binary (install dew or set DEW_BIN)"),
+    }
+    let full_args = ["hash", "--root", root_path] + args
+    let out = Os.cmd(dew_bin, full_args) |> Os.with_cwd(root_path) |> Os.exec_with!?
+    if out.status != 0 {
+        let detail = Str.trim(if out.stderr != "" { out.stderr } else { out.stdout })
+        return Result.Err("dew hash failed (exit ${out.status}): ${detail}")
+    }
+    let h = Str.trim(out.stdout)
+    if len(h) != 64 {
+        return Result.Err("dew hash returned unexpected digest '${h}'")
+    }
+    return Result.Ok(h)
+}
+
 // Compute the current derivation hash + matched input count for a task or ad-hoc spec.
-pub fn compute_current_drv_with_opts!(
+pub fn compute_current_drv_full!(
     root_path: str,
     cmd: str,
     inputs: [str],
+    semantic_inputs: [str],
+    symbol_inputs: [str],
     outputs: [str],
     env_keys: [str],
     profile_opt: Option<config.ProfileDef>,
     platform_independent: bool,
     version_cmds: [str],
 ) -> Result<(str, i64), str> {
-    let all_rels = _walk_files_rec!(root_path, "", [], 12000)
-    let matched = drv_core.match_input_files(all_rels, inputs)
     var input_entries: [(str, str)] = []
-    for rel in matched {
-        let full = "${root_path}/${rel}"
-        match Fs.hash_file!(full) {
-            Result.Ok(h) => {
-                input_entries = push(input_entries, (rel, h))
-            },
-            Result.Err(_) => {},
+    if len(inputs) > 0 {
+        let all_rels = _walk_files_rec!(root_path, "", [], 12000)
+        let matched = drv_core.match_input_files(all_rels, inputs)
+        for rel in matched {
+            let full = "${root_path}/${rel}"
+            match Fs.hash_file!(full) {
+                Result.Ok(h) => {
+                    input_entries = push(input_entries, (rel, h))
+                },
+                Result.Err(_) => {},
+            }
         }
+    }
+    if len(semantic_inputs) > 0 {
+        let sh = _run_dew_hash!(root_path, semantic_inputs)?
+        input_entries = push(input_entries, ("__sem:files", sh))
+    }
+    if len(symbol_inputs) > 0 {
+        let syms_csv = Str.join(symbol_inputs, ",")
+        let sh = _run_dew_hash!(root_path, ["--symbols", syms_csv])?
+        input_entries = push(input_entries, ("__sem:symbols", sh))
     }
     var env_pairs: [(str, str)] = []
     for k in env_keys {
@@ -396,6 +435,19 @@ pub fn compute_current_drv_with_opts!(
     return Result.Ok((h, len(input_entries)))
 }
 
+pub fn compute_current_drv_with_opts!(
+    root_path: str,
+    cmd: str,
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+    platform_independent: bool,
+    version_cmds: [str],
+) -> Result<(str, i64), str> {
+    return compute_current_drv_full!(root_path, cmd, inputs, [], [], outputs, env_keys, profile_opt, platform_independent, version_cmds)
+}
+
 pub fn compute_current_drv!(
     root_path: str,
     cmd: str,
@@ -407,8 +459,8 @@ pub fn compute_current_drv!(
     return compute_current_drv_with_opts!(root_path, cmd, inputs, outputs, env_keys, profile_opt, false, [])
 }
 
-// Execute a command/task with input-addressed derivation caching (files & full directory trees, local + multi-tier remote caches).
-pub fn run_derivation_with_opts!(
+// Execute a command/task with input-addressed & semantic AST derivation caching (files, directory trees, local + remote).
+pub fn run_derivation_full!(
     conn: Db.Db,
     data_dir: str,
     root_path: str,
@@ -417,6 +469,8 @@ pub fn run_derivation_with_opts!(
     task_name: str,
     cmd: str,
     inputs: [str],
+    semantic_inputs: [str],
+    symbol_inputs: [str],
     outputs: [str],
     env_keys: [str],
     profile_opt: Option<config.ProfileDef>,
@@ -426,7 +480,7 @@ pub fn run_derivation_with_opts!(
     version_cmds: [str],
 ) -> Result<DrvOutcome, str> {
     let _ = ensure_tables!(conn)?
-    let (drv_hash, input_count) = compute_current_drv_with_opts!(root_path, cmd, inputs, outputs, env_keys, profile_opt, platform_independent, version_cmds)?
+    let (drv_hash, input_count) = compute_current_drv_full!(root_path, cmd, inputs, semantic_inputs, symbol_inputs, outputs, env_keys, profile_opt, platform_independent, version_cmds)?
     let remotes = _remote_caches_from_env!()
 
     if !fresh {
@@ -510,12 +564,16 @@ pub fn run_derivation_with_opts!(
             }
             let mc = closure.materialize_closure_with_tools!(data_dir, prof, host_home, proj_tools, root_path)?
             defer closure.cleanup_closure!(mc)
-            let wrapped = closure.build_hermetic_cmd!(cmd, mc, Map.new())
-            if stream_to_stdout {
-                runner.run_pty!(wrapped, true)?
+            if prof.no_net || prof.sandbox_fs {
+                closure.run_in_closure!(cmd, cwd, mc, Map.new())?
             } else {
-                let empty_env: Map<str, str> = Map.new()
-                runner.run_pty_with_opts!(wrapped, cwd, empty_env, [])?
+                let wrapped = closure.build_hermetic_cmd!(cmd, mc, Map.new())
+                if stream_to_stdout {
+                    runner.run_pty!(wrapped, true)?
+                } else {
+                    let empty_env: Map<str, str> = Map.new()
+                    runner.run_pty_with_opts!(wrapped, cwd, empty_env, [])?
+                }
             }
         },
         Option.None => {
@@ -555,6 +613,26 @@ pub fn run_derivation_with_opts!(
         restored_outputs: 0,
         run_res: run_res,
     })
+}
+
+pub fn run_derivation_with_opts!(
+    conn: Db.Db,
+    data_dir: str,
+    root_path: str,
+    cwd: str,
+    host_home: str,
+    task_name: str,
+    cmd: str,
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+    fresh: bool,
+    stream_to_stdout: bool,
+    platform_independent: bool,
+    version_cmds: [str],
+) -> Result<DrvOutcome, str> {
+    return run_derivation_full!(conn, data_dir, root_path, cwd, host_home, task_name, cmd, inputs, [], [], outputs, env_keys, profile_opt, fresh, stream_to_stdout, platform_independent, version_cmds)
 }
 
 pub fn run_derivation!(

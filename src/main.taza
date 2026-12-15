@@ -40,7 +40,7 @@ import sandbox_core
 import tape
 import web
 
-const SH2_VERSION = "0.0.11"
+const SH2_VERSION = "0.0.12"
 
 struct ShellState {
     conn: Db.Db,
@@ -2505,9 +2505,17 @@ fn _handle_with_cmd!(st: ShellState, head_raw: str) -> ShellState {
         },
     }
     defer closure.cleanup_closure!(mc)
-    let wrapped = closure.build_hermetic_cmd!(cmd, mc, Map.new())
-    match runner.run_pty!(wrapped, true) {
+    let run_res_opt = if resolved.no_net || resolved.sandbox_fs {
+        closure.run_in_closure!(cmd, Os.cwd!(), mc, Map.new())
+    } else {
+        let wrapped = closure.build_hermetic_cmd!(cmd, mc, Map.new())
+        runner.run_pty!(wrapped, true)
+    }
+    match run_res_opt {
         Result.Ok(r) => {
+            if (resolved.no_net || resolved.sandbox_fs) && r.plain_out != "" {
+                Io.print!(r.plain_out)
+            }
             let _ = db.record_run!(st.conn, st.session_id, st.author_kind, Os.cwd!(), "", ":with ${pname} -- ${cmd}", r.exit_code, r.duration_ms, ansi.is_mutating_cmd(cmd), r.raw_out, r.plain_out)
             return ShellState {
                 ..st,
@@ -3168,7 +3176,7 @@ fn _run_single_task!(st: ShellState, tname: str, extra_args: [str], fresh: bool)
             }
             if drv_core.has_derivation_inputs(td) {
                 let root_p = _effective_root!(st)
-                match drv.run_derivation_with_opts!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, tname, full_cmd, td.inputs, td.outputs, td.env_keys, prof_opt, fresh, true, td.platform_independent, td.version_cmds) {
+                match drv.run_derivation_full!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, tname, full_cmd, td.inputs, td.semantic_inputs, td.symbol_inputs, td.outputs, td.env_keys, prof_opt, fresh, true, td.platform_independent, td.version_cmds) {
                     Result.Ok(out) => {
                         let sh = drv_core.short_drv_hash(out.drv_hash)
                         let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
@@ -4164,7 +4172,7 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                             Option.Some(mc) => Option.Some(mc.profile),
                             Option.None => Option.None,
                         }
-                        match drv.run_derivation_with_opts!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, "", spec.cmd, spec.inputs, spec.outputs, spec.env_keys, prof_opt, spec.fresh, !has_stages, spec.platform_independent, []) {
+                        match drv.run_derivation_full!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, "", spec.cmd, spec.inputs, spec.semantic_inputs, spec.symbol_inputs, spec.outputs, spec.env_keys, prof_opt, spec.fresh, !has_stages, spec.platform_independent, []) {
                             Result.Ok(out) => {
                                 base_res = out.run_res
                                 let sh = drv_core.short_drv_hash(out.drv_hash)

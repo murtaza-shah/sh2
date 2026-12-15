@@ -326,6 +326,14 @@ pub fn materialize_closure_with_tools!(
         final_env = Map.set(final_env, "TMPDIR", iso_tmp)
         final_env = Map.set(final_env, "XDG_CONFIG_HOME", "${iso_home}/.config")
         final_env = Map.set(final_env, "XDG_CACHE_HOME", "${iso_home}/.cache")
+    } else if p.sandbox_fs {
+        let now = Time.now_ms!()
+        let base_eph = "${data_dir}/closures/ephemeral"
+        let _ = Fs.mkdir_all!(base_eph)?
+        eph_root = "${base_eph}/${sandbox_core.sanitize_sandbox_name(p.name)}-tmp-${now}"
+        iso_tmp = "${eph_root}/tmp"
+        let _ = Fs.mkdir_all!(iso_tmp)?
+        final_env = Map.set(final_env, "TMPDIR", iso_tmp)
     }
 
     final_env = Map.set(final_env, "SH2_PROFILE", p.name)
@@ -415,8 +423,79 @@ pub fn build_hermetic_cmd!(cmd: str, mc: MaterializedClosure, extra_env: Map<str
     return Str.join(parts, " ")
 }
 
-// Execute `cmd` inside `mc` at `cwd` (optionally streaming live output in interactive one-shots).
+fn _sandbox_writable_paths(cwd: str, mc: MaterializedClosure) -> [str] {
+    var out: [str] = []
+    if len(mc.profile.allow_write) == 0 {
+        if cwd != "" {
+            out = push(out, cwd)
+        }
+    } else {
+        for raw_p in mc.profile.allow_write {
+            var p = Str.trim(raw_p)
+            if p == "" {
+                continue
+            }
+            if Str.ends_with(p, "/**") {
+                p = Str.substr(p, 0, len(p) - 3)
+            } else if Str.ends_with(p, "/*") {
+                p = Str.substr(p, 0, len(p) - 2)
+            }
+            while len(p) > 1 && Str.ends_with(p, "/") {
+                p = Str.substr(p, 0, len(p) - 1)
+            }
+            if Str.starts_with(p, "/") {
+                out = push(out, p)
+            } else if cwd != "" {
+                out = push(out, "${cwd}/${p}")
+            } else {
+                out = push(out, p)
+            }
+        }
+    }
+    if mc.home_dir != "" {
+        out = push(out, mc.home_dir)
+    }
+    if mc.tmp_dir != "" {
+        out = push(out, mc.tmp_dir)
+    }
+    return out
+}
+
+// Execute `cmd` inside `mc` at `cwd` (enforces kernel-level no_net / Landlock / Seatbelt when enabled on profile).
 pub fn run_in_closure!(cmd: str, cwd: str, mc: MaterializedClosure, extra_env: Map<str, str>) -> Result<runner.RunResult, str> {
+    if mc.profile.no_net || mc.profile.sandbox_fs {
+        let sh_bin = runner.backing_shell!()
+        var merged = mc.env_map
+        for kv in Map.entries(extra_env) {
+            merged = Map.set(merged, kv.0, kv.1)
+        }
+        let sb = Os.SandboxSpec {
+            ..Os.no_sandbox(),
+            no_net: mc.profile.no_net,
+            read_only_fs: mc.profile.sandbox_fs,
+            writable_paths: if mc.profile.sandbox_fs { _sandbox_writable_paths(cwd, mc) } else { [] },
+        }
+        let t0 = Time.now_ms!()
+        let out = Os.cmd(sh_bin, ["-c", cmd])
+            |> Os.with_cwd(cwd)
+            |> Os.with_clean_env
+            |> Os.with_envs(merged)
+            |> Os.with_sandbox(sb)
+            |> Os.exec_with!?
+        let dur = Time.now_ms!() - t0
+        let combined = if out.stderr != "" {
+            if out.stdout != "" { out.stdout + out.stderr } else { out.stderr }
+        } else {
+            out.stdout
+        }
+        return Result.Ok(runner.RunResult {
+            exit_code: out.status,
+            duration_ms: dur,
+            raw_out: combined,
+            plain_out: combined,
+            from_cache: false,
+        })
+    }
     let wrapped = build_hermetic_cmd!(cmd, mc, extra_env)
     let empty_env: Map<str, str> = Map.new()
     return runner.run_pty_with_opts!(wrapped, cwd, empty_env, [])

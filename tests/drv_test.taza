@@ -376,3 +376,88 @@ fn test_drv_dir_tree_hmac_and_version_cmds!() -> void {
         Result.Err(e) => Test.fail!("carol tamper rebuild failed: ${e}"),
     }
 }
+
+fn test_drv_semantic_and_symbol_inputs_e2e!() -> void {
+    // Only run live semantic AST cache test when a `dew` binary supporting `dew hash` is available via DEW_BIN or PATH.
+    let dew_bin = if Str.trim(Os.env!("DEW_BIN")) != "" {
+        Str.trim(Os.env!("DEW_BIN"))
+    } else if Fs.is_file!("/home/exedev/code/dew/dew") {
+        "/home/exedev/code/dew/dew"
+    } else {
+        match Os.which!("dew") {
+            Option.Some(p) => p,
+            Option.None => "",
+        }
+    }
+    if dew_bin == "" {
+        return
+    }
+    let help_probe = Os.cmd(dew_bin, ["hash", "--help"]) |> Os.exec_with!
+    let supports_hash = match help_probe {
+        Result.Ok(r) => r.status == 0 && Str.contains(r.stdout, "dew hash"),
+        Result.Err(_) => false,
+    }
+    if !supports_hash {
+        return
+    }
+
+    let tmp = match Fs.temp_dir!("sh2-drv-sem-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let prev_dew = Os.env!("DEW_BIN")
+    let _ = Os.set_env!("DEW_BIN", dew_bin)
+    defer {
+        if prev_dew == "" {
+            let _ = Os.unset_env!("DEW_BIN")
+        } else {
+            let _ = Os.set_env!("DEW_BIN", prev_dew)
+        }
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let repo = "${tmp}/repo"
+    let data_dir = "${tmp}/data"
+    let _ = Fs.mkdir_all!("${repo}/src")
+    let _ = Fs.mkdir_all!(data_dir)
+
+    let conn = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db: ${e}"); return } }
+    let _ = drv.ensure_tables!(conn)
+
+    let v1 = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn unrelated() -> i64 {\n    return 1\n}\n"
+    let v_reformatted = "// doc comment added!\npub fn add(a: i64,    b: i64) -> i64 {\n    // inline comment\n    return a  +  b\n}\npub fn unrelated() -> i64 {\n    return   1\n}\n"
+    let v_unrelated_edit = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn unrelated() -> i64 {\n    return 9999\n}\n"
+    let v_add_edit = "pub fn add(a: i64, b: i64) -> i64 {\n    return a * b\n}\npub fn unrelated() -> i64 {\n    return 9999\n}\n"
+
+    let _ = Fs.write_file!("${repo}/src/calc.taza", v1)
+    let cmd = "echo built-ok"
+
+    // 1. semantic_inputs: initial run -> miss; comment/reformat -> HIT!
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sem", cmd, [], ["src/calc.taza"], [], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o1) => Test.assert_true!(!o1.hit, "semantic initial miss"),
+        Result.Err(e) => Test.fail!("sem 1: ${e}"),
+    }
+    let _ = Fs.write_file!("${repo}/src/calc.taza", v_reformatted)
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sem", cmd, [], ["src/calc.taza"], [], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o2) => Test.assert_true!(o2.hit, "reformatting + comments still HITS semantic derivation cache!"),
+        Result.Err(e) => Test.fail!("sem 2: ${e}"),
+    }
+
+    // 2. symbol_inputs: initial run on `src/calc.taza::add` -> miss; editing unrelated() -> HIT; editing add() -> MISS!
+    let _ = Fs.write_file!("${repo}/src/calc.taza", v1)
+    let sym_cmd = "echo sym-add-ok"
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sym", sym_cmd, [], [], ["src/calc.taza::add"], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o1) => Test.assert_true!(!o1.hit, "symbol initial miss"),
+        Result.Err(e) => Test.fail!("sym 1: ${e}"),
+    }
+    let _ = Fs.write_file!("${repo}/src/calc.taza", v_unrelated_edit)
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sym", sym_cmd, [], [], ["src/calc.taza::add"], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o2) => Test.assert_true!(o2.hit, "editing unrelated() in same file STILL HITS symbol_inputs cache!"),
+        Result.Err(e) => Test.fail!("sym 2: ${e}"),
+    }
+    let _ = Fs.write_file!("${repo}/src/calc.taza", v_add_edit)
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sym", sym_cmd, [], [], ["src/calc.taza::add"], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o3) => Test.assert_true!(!o3.hit, "editing add() invalidates symbol_inputs cache!"),
+        Result.Err(e) => Test.fail!("sym 3: ${e}"),
+    }
+}

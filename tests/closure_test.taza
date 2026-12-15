@@ -1,6 +1,8 @@
+import std.Conv
 import std.Db
 import std.Fs
 import std.Map
+import std.Net
 import std.Os
 import std.Prop
 import std.Storage
@@ -440,5 +442,73 @@ fn test_tools_table_and_multiline_script_dsl!() -> void {
             Test.fail!("expected sha256 mismatch error for tampered tool")
         },
         Result.Err(e) => Test.assert_contains!(e, "sha256 mismatch", "bad tool sha256 rejected"),
+    }
+}
+
+fn test_profile_kernel_sandbox_no_net_and_fs!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-kern-sb-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let data_dir = "${tmp}/data"
+    let repo = "${tmp}/repo"
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.mkdir_all!("${repo}/allowed")
+    let _ = Fs.mkdir_all!("${repo}/forbidden")
+    let _ = Fs.write_file!("${repo}/forbidden/secret.txt", "keep-intact")
+
+    let toml = "[profiles.locked]\npure_env = true\nno_net = true\nsandbox_fs = true\nallow_write = [\"allowed/**\"]\n"
+    let cfg = config.parse_config(repo, toml)
+    let lp = match closure_core.resolve_profile(cfg.profiles, "locked") {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("resolve locked: ${e}"); return },
+    }
+    Test.assert_true!(lp.no_net && lp.sandbox_fs, "parsed no_net & sandbox_fs on profile")
+
+    let mc = match closure.materialize_closure!(data_dir, lp, "") {
+        Result.Ok(m) => m,
+        Result.Err(e) => { Test.fail!("materialize locked: ${e}"); return },
+    }
+    defer closure.cleanup_closure!(mc)
+
+    // 1. Write inside allowed/ succeeds
+    match closure.run_in_closure!("cat forbidden/secret.txt > allowed/out.txt && printf ok", repo, mc, Map.new()) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "sandbox allowed write exited 0")
+            Test.assert_eq!(Fs.read_file!("${repo}/allowed/out.txt"), Result.Ok("keep-intact"), "allowed write succeeded")
+        },
+        Result.Err(e) => Test.fail!("allowed write failed: ${e}"),
+    }
+
+    // 2. Write outside allowed/ is blocked by the kernel (Landlock / Seatbelt)
+    match closure.run_in_closure!("echo pwned > forbidden/secret.txt", repo, mc, Map.new()) {
+        Result.Ok(r) => {
+            Test.assert_true!(r.exit_code != 0, "kernel blocked write to forbidden/secret.txt")
+            Test.assert_eq!(Fs.read_file!("${repo}/forbidden/secret.txt"), Result.Ok("keep-intact"), "forbidden file stayed intact")
+        },
+        Result.Err(e) => Test.fail!("forbidden write exec error: ${e}"),
+    }
+
+    // 3. Outbound TCP connect to localhost is blocked by the kernel (no_net)
+    match Net.listen!("127.0.0.1", 0) {
+        Result.Ok(l) => {
+            defer Net.listener_close!(l)
+            let port_s = Conv.i64_to_str(Net.listener_port(l))
+            match Os.which!("python3") {
+                Option.Some(py) => {
+                    let probe = "${py} -c \"import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', ${port_s}))\""
+                    match closure.run_in_closure!(probe, repo, mc, Map.new()) {
+                        Result.Ok(r) => Test.assert_true!(r.exit_code != 0, "no_net blocked TCP connect"),
+                        Result.Err(e) => Test.fail!("no_net probe error: ${e}"),
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        Result.Err(_) => {},
     }
 }
