@@ -21,6 +21,18 @@ pub struct CacheInputsSpec {
     env_keys: [str],
     cmd: str,
     fresh: bool,
+    platform_independent: bool,
+}
+
+// Normalize a declared output path (stripping trailing /** or /* so "web/dist/**" caches the "web/dist" tree).
+pub fn normalize_output_path(raw: str) -> str {
+    var s = locks_core.normalize_lock_rel(raw)
+    if Str.ends_with(s, "/**") {
+        s = Str.substr(s, 0, len(s) - 3)
+    } else if Str.ends_with(s, "/*") {
+        s = Str.substr(s, 0, len(s) - 2)
+    }
+    return locks_core.normalize_lock_rel(s)
 }
 
 // Match candidate relative paths against a list of input glob/prefix patterns, returning sorted unique paths.
@@ -59,13 +71,9 @@ fn _cmp_str(a: str, b: str) -> i64 {
     return if na < nb { -1 } else if na > nb { 1 } else { 0 }
 }
 
-// Compute a deterministic, order-independent content-addressed derivation hash from:
-//   - exact command string
-//   - optional profile closure key
-//   - declared env var (key, val) pairs
-//   - matched input file (rel_path, content_hash) pairs
-//   - declared output patterns (so adding a new output invalidates old cache entries!)
-pub fn compute_drv_hash(
+// Compute a deterministic, order-independent content-addressed derivation hash including platform target.
+pub fn compute_drv_hash_for_target(
+    target: str,
     cmd: str,
     profile_key: str,
     env_pairs: [(str, str)],
@@ -74,12 +82,21 @@ pub fn compute_drv_hash(
 ) -> str {
     let sorted_env = Array.sort_by(env_pairs, |a, b| _cmp_str(a.0, b.0))
     let sorted_inputs = Array.sort_by(input_entries, |a, b| _cmp_str(a.0, b.0))
-    let sorted_outputs = Array.sort_str(output_paths)
+    var norm_outs: [str] = []
+    for out_p in output_paths {
+        let np = normalize_output_path(out_p)
+        if np != "" {
+            norm_outs = push(norm_outs, np)
+        }
+    }
+    let sorted_outputs = Array.sort_str(norm_outs)
 
-    var parts: [str] = [
-        "cmd:" + Str.trim(cmd),
-        "prof:" + profile_key,
-    ]
+    var parts: [str] = []
+    if target != "" {
+        parts = push(parts, "target:" + target)
+    }
+    parts = push(parts, "cmd:" + Str.trim(cmd))
+    parts = push(parts, "prof:" + profile_key)
     for ev in sorted_env {
         parts = push(parts, "env:${ev.0}=${ev.1}")
     }
@@ -87,9 +104,20 @@ pub fn compute_drv_hash(
         parts = push(parts, "in:${inp.0}=${inp.1}")
     }
     for out_p in sorted_outputs {
-        parts = push(parts, "out:${locks_core.normalize_lock_rel(out_p)}")
+        parts = push(parts, "out:${out_p}")
     }
     return sandbox_core.content_hash(Str.join(parts, "\n"))
+}
+
+// Compute a deterministic, order-independent content-addressed derivation hash (target-agnostic helper).
+pub fn compute_drv_hash(
+    cmd: str,
+    profile_key: str,
+    env_pairs: [(str, str)],
+    input_entries: [(str, str)],
+    output_paths: [str],
+) -> str {
+    return compute_drv_hash_for_target("", cmd, profile_key, env_pairs, input_entries, output_paths)
 }
 
 pub fn short_drv_hash(h: str) -> str {
@@ -122,6 +150,7 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
     var outputs: [str] = []
     var env_keys: [str] = []
     var fresh = false
+    var platform_independent = false
     var i = 1
     while i < len(toks) {
         let t = toks[i]
@@ -151,6 +180,8 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
             env_keys = env_keys + split_csv_patterns(Str.substr(t, 6, len(t) - 6))
         } else if t == "--fresh" || t == "--no-cache" {
             fresh = true
+        } else if t == "--any-platform" || t == "--platform-independent" {
+            platform_independent = true
         } else if t == "--" {
             i += 1
             break
@@ -176,13 +207,82 @@ pub fn try_parse_cache_inputs(raw_line: str) -> Result<Option<CacheInputsSpec>, 
         inputs: inputs,
         outputs: outputs,
         env_keys: env_keys,
-        cmd: cmd,
+        cmd: Str.join(Array.drop(toks, i), " "),
         fresh: fresh,
+        platform_independent: platform_independent,
     }))
 }
 
 pub fn has_derivation_inputs(td: config.TaskDef) -> bool {
     return len(td.inputs) > 0
+}
+
+fn _dag_visit(
+    task_defs: Map<str, config.TaskDef>,
+    tasks: Map<str, str>,
+    name: str,
+    visiting: Set<str>,
+    visited: Set<str>,
+    order: [str],
+) -> Result<(Set<str>, [str]), str> {
+    if Set.has(visited, name) {
+        return Result.Ok((visited, order))
+    }
+    if Set.has(visiting, name) {
+        return Result.Err("task dependency cycle involving ':${name}'")
+    }
+    let exists = Map.has(task_defs, name) || Map.has(tasks, name)
+    if !exists {
+        return Result.Err("unknown task dependency ':${name}'")
+    }
+    let next_visiting = Set.add(visiting, name)
+    var cur_visited = visited
+    var cur_order = order
+    match Map.get(task_defs, name) {
+        Option.Some(td) => {
+            for dep in td.depends_on {
+                let d = Str.trim(dep)
+                if d == "" {
+                    continue
+                }
+                let (v2, o2) = _dag_visit(task_defs, tasks, d, next_visiting, cur_visited, cur_order)?
+                cur_visited = v2
+                cur_order = o2
+            }
+        },
+        Option.None => {},
+    }
+    cur_visited = Set.add(cur_visited, name)
+    cur_order = push(cur_order, name)
+    return Result.Ok((cur_visited, cur_order))
+}
+
+// Resolve a task's `depends_on` graph into topological execution order (upstream deps first, target last).
+pub fn resolve_task_dag(
+    task_defs: Map<str, config.TaskDef>,
+    tasks: Map<str, str>,
+    root_name: str,
+) -> Result<[str], str> {
+    let (_, order) = _dag_visit(task_defs, tasks, root_name, Set.new(), Set.new(), [])?
+    return Result.Ok(order)
+}
+
+expect {
+    var defs: Map<str, config.TaskDef> = Map.new()
+    defs = Map.set(defs, "schema", config.TaskDef { ..config.empty_task_def("schema"), cmd: "gen" })
+    defs = Map.set(defs, "api", config.TaskDef { ..config.empty_task_def("api"), cmd: "build-api", depends_on: ["schema"] })
+    defs = Map.set(defs, "web", config.TaskDef { ..config.empty_task_def("web"), cmd: "build-web", depends_on: ["api", "schema"] })
+    resolve_task_dag(defs, Map.new(), "web") == Result.Ok(["schema", "api", "web"])
+}
+
+expect {
+    var defs: Map<str, config.TaskDef> = Map.new()
+    defs = Map.set(defs, "a", config.TaskDef { ..config.empty_task_def("a"), cmd: "a", depends_on: ["b"] })
+    defs = Map.set(defs, "b", config.TaskDef { ..config.empty_task_def("b"), cmd: "b", depends_on: ["a"] })
+    match resolve_task_dag(defs, Map.new(), "a") {
+        Result.Err(e) => Str.contains(e, "cycle"),
+        Result.Ok(_) => false,
+    }
 }
 
 expect {

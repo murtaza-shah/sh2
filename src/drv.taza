@@ -1,4 +1,5 @@
 import std.Array
+import std.Crypto
 import std.Db
 import std.Fs
 import std.Map
@@ -18,6 +19,13 @@ struct _RemoteDrvMeta {
     exit_code: i64,
     stdout_plain: str,
     outputs: [drv_core.OutputArtifact],
+    sig: str,
+}
+
+struct _DrvRemote {
+    store: Storage.Store,
+    push: bool,
+    hmac_key: str,
 }
 
 pub table DrvCache {
@@ -36,6 +44,7 @@ pub table DrvCache {
 
 pub struct DrvOutcome {
     hit: bool,
+    from_remote: bool,
     drv_hash: str,
     input_count: i64,
     restored_outputs: i64,
@@ -113,30 +122,70 @@ fn _is_executable!(path: str) -> bool {
     }
 }
 
-fn _remote_cache_from_env!() -> Option<(Storage.Store, bool)> {
-    let dir = Str.trim(Os.env!("SH2_CACHE_DIR"))
+fn _env_first!(k1: str, k2: str) -> str {
+    let v1 = Str.trim(Os.env!(k1))
+    if v1 != "" {
+        return v1
+    }
+    return Str.trim(Os.env!(k2))
+}
+
+fn _remote_caches_from_env!() -> [_DrvRemote] {
+    var out: [_DrvRemote] = []
+    let hmac = _env_first!("SH2_CACHE_HMAC_KEY", "TAZA_CACHE_HMAC_KEY")
+    let push_raw = Str.lower(_env_first!("SH2_CACHE_PUSH", "TAZA_CACHE_PUSH"))
+
+    let dir = _env_first!("SH2_CACHE_DIR", "TAZA_CACHE_DIR")
     if dir != "" {
-        return Option.Some((Storage.local(dir), true))
+        let can_push = push_raw != "0" && push_raw != "false" && push_raw != "no"
+        out = push(out, _DrvRemote { store: Storage.local(dir), push: can_push, hmac_key: hmac })
     }
-    let url = Str.trim(Os.env!("SH2_CACHE_URL"))
-    if url != "" {
-        return Option.Some((Storage.http(url), false))
+
+    let urls = _env_first!("SH2_CACHE_URL", "TAZA_CACHE_URL")
+    if urls != "" {
+        for raw_u in Str.split(urls, ",") {
+            let u = Str.trim(raw_u)
+            if u != "" {
+                out = push(out, _DrvRemote { store: Storage.http(u), push: false, hmac_key: hmac })
+            }
+        }
     }
-    return Option.None
+
+    let s3_ep = _env_first!("SH2_CACHE_S3_ENDPOINT", "TAZA_CACHE_S3_ENDPOINT")
+    let s3_bkt = _env_first!("SH2_CACHE_S3_BUCKET", "TAZA_CACHE_S3_BUCKET")
+    let s3_ak = _env_first!("SH2_CACHE_S3_ACCESS_KEY", "TAZA_CACHE_S3_ACCESS_KEY")
+    let s3_sk = _env_first!("SH2_CACHE_S3_SECRET_KEY", "TAZA_CACHE_S3_SECRET_KEY")
+    if s3_ep != "" && s3_bkt != "" && s3_ak != "" && s3_sk != "" {
+        let s3_reg = _env_first!("SH2_CACHE_S3_REGION", "TAZA_CACHE_S3_REGION")
+        let cfg = Storage.s3_config(s3_ep, s3_reg, s3_bkt, s3_ak, s3_sk)
+        let s3_push = push_raw == "1" || push_raw == "true" || push_raw == "yes"
+        out = push(out, _DrvRemote { store: Storage.s3(cfg), push: s3_push, hmac_key: hmac })
+    }
+    return out
+}
+
+fn _sign_drv_meta(hmac_key: str, drv_hash: str, exit_code: i64, outputs_json: str) -> str {
+    return Crypto.hmac_sha256(hmac_key, "sh2-drv-v2:${drv_hash}:${exit_code}:${outputs_json}")
 }
 
 fn _try_fetch_remote_drv!(
-    remote: Storage.Store,
+    rem: _DrvRemote,
     data_dir: str,
     drv_hash: str,
 ) -> Option<_RemoteDrvMeta> {
-    let raw = match Storage.get!(remote, "drv/${drv_hash}.json") {
+    let raw = match Storage.get!(rem.store, "drv/${drv_hash}.json") {
         Result.Ok(s) => s,
         Result.Err(_) => return Option.None,
     }
     let meta = match from_json<_RemoteDrvMeta>(raw) {
         Result.Ok(m) => m,
         Result.Err(_) => return Option.None,
+    }
+    if rem.hmac_key != "" {
+        let expected_sig = _sign_drv_meta(rem.hmac_key, drv_hash, meta.exit_code, to_json(meta.outputs))
+        if !Crypto.constant_time_eq(meta.sig, expected_sig) {
+            return Option.None
+        }
     }
     let _ = Fs.mkdir_all!("${data_dir}/blobs")
     for art in meta.outputs {
@@ -145,18 +194,26 @@ fn _try_fetch_remote_drv!(
         }
         let dst = _blob_path(data_dir, art.hash)
         if !Fs.is_file!(dst) {
-            match Storage.get_file!(remote, "blobs/${art.hash}", dst) {
-                Result.Ok(_) => {
-                    let verified = match Fs.hash_file!(dst) {
-                        Result.Ok(got) => got == art.hash,
-                        Result.Err(_) => false,
-                    }
-                    if !verified {
-                        let _ = Fs.remove!(dst)
-                        return Option.None
-                    }
+            // Try canonical .tree key first, falling back to legacy blobs/<hash>
+            let got_tree = Storage.get_file!(rem.store, "blobs/${art.hash}.tree", dst)
+            let dl_ok = match got_tree {
+                Result.Ok(_) => true,
+                Result.Err(_) => match Storage.get_file!(rem.store, "blobs/${art.hash}", dst) {
+                    Result.Ok(_) => true,
+                    Result.Err(_) => false,
                 },
-                Result.Err(_) => return Option.None,
+            }
+            if !dl_ok {
+                let _ = Fs.remove!(dst)
+                return Option.None
+            }
+            let verified = match Fs.hash_file!(dst) {
+                Result.Ok(got) => got == art.hash,
+                Result.Err(_) => false,
+            }
+            if !verified {
+                let _ = Fs.remove!(dst)
+                return Option.None
             }
         }
     }
@@ -164,33 +221,42 @@ fn _try_fetch_remote_drv!(
 }
 
 fn _push_remote_drv!(
-    remote: Storage.Store,
+    rem: _DrvRemote,
     data_dir: str,
     drv_hash: str,
     exit_code: i64,
     stdout_plain: str,
     arts: [drv_core.OutputArtifact],
 ) -> void {
+    if !rem.push {
+        return
+    }
     for art in arts {
-        let key = "blobs/${art.hash}"
-        let already = match Storage.exists!(remote, key) {
+        let key = "blobs/${art.hash}.tree"
+        let already = match Storage.exists!(rem.store, key) {
             Result.Ok(b) => b,
             Result.Err(_) => false,
         }
         if !already {
-            let _ = Storage.put_file!(remote, key, _blob_path(data_dir, art.hash))
+            let _ = Storage.put_file!(rem.store, key, _blob_path(data_dir, art.hash))
         }
+    }
+    let sig = if rem.hmac_key != "" {
+        _sign_drv_meta(rem.hmac_key, drv_hash, exit_code, to_json(arts))
+    } else {
+        ""
     }
     let meta = _RemoteDrvMeta {
         exit_code: exit_code,
         stdout_plain: stdout_plain,
         outputs: arts,
+        sig: sig,
     }
-    let _ = Storage.put!(remote, "drv/${drv_hash}.json", to_json(meta))
+    let _ = Storage.put!(rem.store, "drv/${drv_hash}.json", to_json(meta))
 }
 
 fn _restore_artifacts!(data_dir: str, root_path: str, artifacts: [drv_core.OutputArtifact]) -> Result<i64, str> {
-    // First verify every required blob exists before mutating any destination file
+    // First verify every required blob exists before mutating any destination file/dir
     for art in artifacts {
         if !sandbox_core.is_safe_rel_path(art.rel_path) {
             return Result.Err("unsafe artifact path '${art.rel_path}'")
@@ -206,9 +272,30 @@ fn _restore_artifacts!(data_dir: str, root_path: str, artifacts: [drv_core.Outpu
         if par != "" {
             let _ = Fs.mkdir_all!(par)?
         }
-        let _ = Fs.copy!(_blob_path(data_dir, art.hash), dst)?
-        if art.is_exec {
-            let _ = Fs.chmod!(dst, MODE_EXEC)
+        let blob = _blob_path(data_dir, art.hash)
+        let nonce = Crypto.random_hex!(8)?
+        let tmp_stage = "${par}/.sh2-restore-${nonce}"
+        // Unpack canonical taza-tree-v1 archive (handles single files, symlinks, AND full directory trees!)
+        match Fs.unpack_tree!(blob, tmp_stage, art.hash) {
+            Result.Ok(_) => {
+                let _ = Fs.remove_tree_force!(dst)?
+                match Fs.rename!(tmp_stage, dst) {
+                    Result.Ok(_) => {},
+                    Result.Err(e) => {
+                        let _ = Fs.remove_tree_force!(tmp_stage)
+                        return Result.Err(e)
+                    },
+                }
+            },
+            Result.Err(_) => {
+                let _ = Fs.remove_tree_force!(tmp_stage)
+                // Legacy single-file blob fallback
+                let _ = Fs.remove_tree_force!(dst)?
+                let _ = Fs.copy!(blob, dst)?
+                if art.is_exec {
+                    let _ = Fs.chmod!(dst, MODE_EXEC)
+                }
+            },
         }
         restored += 1
     }
@@ -216,36 +303,61 @@ fn _restore_artifacts!(data_dir: str, root_path: str, artifacts: [drv_core.Outpu
 }
 
 fn _capture_artifacts!(data_dir: str, root_path: str, output_pats: [str]) -> Result<[drv_core.OutputArtifact], str> {
+    let _ = Fs.mkdir_all!("${data_dir}/blobs")?
     var out: [drv_core.OutputArtifact] = []
     for raw_p in output_pats {
-        let rel = locks_core.normalize_lock_rel(raw_p)
+        let rel = drv_core.normalize_output_path(raw_p)
         if !sandbox_core.is_safe_rel_path(rel) {
             continue
         }
         let full = "${root_path}/${rel}"
-        if Fs.is_file!(full) {
-            let st = Fs.lstat!(full)?
-            let h = Fs.hash_file!(full)?
-            let _ = _store_blob!(data_dir, full, h)?
-            out = push(out, drv_core.OutputArtifact {
-                rel_path: rel,
-                hash: h,
-                size: st.size,
-                is_exec: st.executable,
-            })
+        let exists = match Fs.lstat!(full) {
+            Result.Ok(_) => true,
+            Result.Err(_) => false,
         }
+        if !exists {
+            continue
+        }
+        let st = Fs.lstat!(full)?
+        let nonce = Crypto.random_hex!(8)?
+        let tmp_arch = "${data_dir}/blobs/.sh2-pack-${nonce}.tree"
+        let h = match Fs.pack_tree!(full, tmp_arch) {
+            Result.Ok(th) => th,
+            Result.Err(e) => {
+                let _ = Fs.remove!(tmp_arch)
+                return Result.Err(e)
+            },
+        }
+        let final_blob = _blob_path(data_dir, h)
+        let arch_sz = match Fs.size!(tmp_arch) {
+            Result.Ok(s) => s,
+            Result.Err(_) => st.size,
+        }
+        if Fs.is_file!(final_blob) {
+            let _ = Fs.remove!(tmp_arch)
+        } else {
+            let _ = Fs.rename!(tmp_arch, final_blob)?
+        }
+        out = push(out, drv_core.OutputArtifact {
+            rel_path: rel,
+            hash: h,
+            size: arch_sz,
+            is_exec: st.executable,
+        })
     }
     return Result.Ok(out)
 }
 
 // Compute the current derivation hash + matched input count for a task or ad-hoc spec.
-pub fn compute_current_drv!(
+pub fn compute_current_drv_with_opts!(
     root_path: str,
     cmd: str,
     inputs: [str],
     outputs: [str],
     env_keys: [str],
     profile_opt: Option<config.ProfileDef>,
+    platform_independent: bool,
+    version_cmds: [str],
 ) -> Result<(str, i64), str> {
     let all_rels = _walk_files_rec!(root_path, "", [], 12000)
     let matched = drv_core.match_input_files(all_rels, inputs)
@@ -263,16 +375,40 @@ pub fn compute_current_drv!(
     for k in env_keys {
         env_pairs = push(env_pairs, (k, Os.env!(k)))
     }
+    // Hash optional toolchain version probes (e.g. `node --version`) so mismatched toolchains never share stale outputs!
+    for vcmd in version_cmds {
+        let vc = Str.trim(vcmd)
+        if vc == "" {
+            continue
+        }
+        let vout = match Os.cmd("sh", ["-c", vc]) |> Os.with_cwd(root_path) |> Os.exec_with! {
+            Result.Ok(r) if r.status == 0 => Str.trim(r.stdout),
+            _ => "",
+        }
+        env_pairs = push(env_pairs, ("__ver:" + vc, vout))
+    }
     let prof_key = match profile_opt {
         Option.Some(p) => closure_core.closure_key(p),
         Option.None => "",
     }
-    let h = drv_core.compute_drv_hash(cmd, prof_key, env_pairs, input_entries, outputs)
+    let target = if platform_independent { "any" } else { "${Os.os()}-${Os.arch()}" }
+    let h = drv_core.compute_drv_hash_for_target(target, cmd, prof_key, env_pairs, input_entries, outputs)
     return Result.Ok((h, len(input_entries)))
 }
 
-// Execute a command/task with input-addressed derivation caching (restoring cached output blobs on hit!).
-pub fn run_derivation!(
+pub fn compute_current_drv!(
+    root_path: str,
+    cmd: str,
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+) -> Result<(str, i64), str> {
+    return compute_current_drv_with_opts!(root_path, cmd, inputs, outputs, env_keys, profile_opt, false, [])
+}
+
+// Execute a command/task with input-addressed derivation caching (files & full directory trees, local + multi-tier remote caches).
+pub fn run_derivation_with_opts!(
     conn: Db.Db,
     data_dir: str,
     root_path: str,
@@ -286,9 +422,12 @@ pub fn run_derivation!(
     profile_opt: Option<config.ProfileDef>,
     fresh: bool,
     stream_to_stdout: bool,
+    platform_independent: bool,
+    version_cmds: [str],
 ) -> Result<DrvOutcome, str> {
     let _ = ensure_tables!(conn)?
-    let (drv_hash, input_count) = compute_current_drv!(root_path, cmd, inputs, outputs, env_keys, profile_opt)?
+    let (drv_hash, input_count) = compute_current_drv_with_opts!(root_path, cmd, inputs, outputs, env_keys, profile_opt, platform_independent, version_cmds)?
+    let remotes = _remote_caches_from_env!()
 
     if !fresh {
         let rows = sql(conn) { SELECT * FROM DrvCache WHERE drv_hash = $drv_hash LIMIT 1 }
@@ -302,6 +441,7 @@ pub fn run_derivation!(
                 Result.Ok(restored) => {
                     return Result.Ok(DrvOutcome {
                         hit: true,
+                        from_remote: false,
                         drv_hash: drv_hash,
                         input_count: input_count,
                         restored_outputs: restored,
@@ -315,54 +455,60 @@ pub fn run_derivation!(
                     })
                 },
                 Result.Err(_) => {
-                    // Output blob was GC'd or missing -> fall through and check remote / rebuild cleanly!
+                    // Output blob was GC'd or missing -> fall through and check remotes / rebuild cleanly!
                 },
             }
         }
 
-        // Check optional remote binary cache (SH2_CACHE_DIR / SH2_CACHE_URL via std.Storage)
-        match _remote_cache_from_env!() {
-            Option.Some(rc) => {
-                let remote = rc.0
-                match _try_fetch_remote_drv!(remote, data_dir, drv_hash) {
-                    Option.Some(meta) => {
-                        match _restore_artifacts!(data_dir, root_path, meta.outputs) {
-                            Result.Ok(restored) => {
-                                let ojson = to_json(meta.outputs)
-                                let now = Time.now_ms!()
-                                let code = meta.exit_code
-                                let plain = meta.stdout_plain
-                                let zero = 0
-                                let _ = sql(conn) { DELETE FROM DrvCache WHERE drv_hash = $drv_hash }
-                                let _ = sql(conn) { INSERT INTO DrvCache(drv_hash, task_name, cmd, root_path, exit_code, stdout_plain, outputs_json, input_count, duration_ms, created_at) VALUES($drv_hash, $task_name, $cmd, $root_path, $code, $plain, $ojson, $input_count, $zero, $now) }
-                                return Result.Ok(DrvOutcome {
-                                    hit: true,
-                                    drv_hash: drv_hash,
-                                    input_count: input_count,
-                                    restored_outputs: restored,
-                                    run_res: runner.RunResult {
-                                        exit_code: meta.exit_code,
-                                        duration_ms: 0,
-                                        raw_out: meta.stdout_plain,
-                                        plain_out: meta.stdout_plain,
-                                        from_cache: true,
-                                    },
-                                })
-                            },
-                            Result.Err(_) => {},
-                        }
-                    },
-                    Option.None => {},
-                }
-            },
-            Option.None => {},
+        // Check configured remote binary caches in order (local share -> HTTP mirror -> S3/R2)
+        for rem in remotes {
+            match _try_fetch_remote_drv!(rem, data_dir, drv_hash) {
+                Option.Some(meta) => {
+                    match _restore_artifacts!(data_dir, root_path, meta.outputs) {
+                        Result.Ok(restored) => {
+                            let ojson = to_json(meta.outputs)
+                            let now = Time.now_ms!()
+                            let code = meta.exit_code
+                            let plain = meta.stdout_plain
+                            let zero = 0
+                            let _ = sql(conn) { DELETE FROM DrvCache WHERE drv_hash = $drv_hash }
+                            let _ = sql(conn) { INSERT INTO DrvCache(drv_hash, task_name, cmd, root_path, exit_code, stdout_plain, outputs_json, input_count, duration_ms, created_at) VALUES($drv_hash, $task_name, $cmd, $root_path, $code, $plain, $ojson, $input_count, $zero, $now) }
+                            return Result.Ok(DrvOutcome {
+                                hit: true,
+                                from_remote: true,
+                                drv_hash: drv_hash,
+                                input_count: input_count,
+                                restored_outputs: restored,
+                                run_res: runner.RunResult {
+                                    exit_code: meta.exit_code,
+                                    duration_ms: 0,
+                                    raw_out: meta.stdout_plain,
+                                    plain_out: meta.stdout_plain,
+                                    from_cache: true,
+                                },
+                            })
+                        },
+                        Result.Err(_) => {},
+                    }
+                },
+                Option.None => {},
+            }
         }
     }
 
     // Cache miss -> execute command (inside hermetic closure if profile_opt is Some!)
     let run_res = match profile_opt {
         Option.Some(prof) => {
-            let mc = closure.materialize_closure!(data_dir, prof, host_home)?
+            var proj_tools: Map<str, config.ToolDef> = Map.new()
+            if len(prof.packages) > 0 && Fs.is_file!("${root_path}/sh2.toml") {
+                match Fs.read_file!("${root_path}/sh2.toml") {
+                    Result.Ok(tsrc) => {
+                        proj_tools = config.parse_config(root_path, tsrc).tools
+                    },
+                    Result.Err(_) => {},
+                }
+            }
+            let mc = closure.materialize_closure_with_tools!(data_dir, prof, host_home, proj_tools, root_path)?
             defer closure.cleanup_closure!(mc)
             let wrapped = closure.build_hermetic_cmd!(cmd, mc, Map.new())
             if stream_to_stdout {
@@ -382,7 +528,7 @@ pub fn run_derivation!(
         },
     }
 
-    // Persist successful (exit 0) derivation + output blobs
+    // Persist successful (exit 0) derivation + packed output trees + push to push-enabled remotes
     if run_res.exit_code == 0 {
         let arts = _capture_artifacts!(data_dir, root_path, outputs)?
         let ojson = to_json(arts)
@@ -396,23 +542,37 @@ pub fn run_derivation!(
         let dur = run_res.duration_ms
         let _ = sql(conn) { DELETE FROM DrvCache WHERE drv_hash = $drv_hash }
         let _ = sql(conn) { INSERT INTO DrvCache(drv_hash, task_name, cmd, root_path, exit_code, stdout_plain, outputs_json, input_count, duration_ms, created_at) VALUES($drv_hash, $task_name, $cmd, $root_path, $code, $plain, $ojson, $input_count, $dur, $now) }
-        match _remote_cache_from_env!() {
-            Option.Some(rc) => {
-                if rc.1 {
-                    _push_remote_drv!(rc.0, data_dir, drv_hash, code, plain, arts)
-                }
-            },
-            Option.None => {},
+        for rem in remotes {
+            _push_remote_drv!(rem, data_dir, drv_hash, code, plain, arts)
         }
     }
 
     return Result.Ok(DrvOutcome {
         hit: false,
+        from_remote: false,
         drv_hash: drv_hash,
         input_count: input_count,
         restored_outputs: 0,
         run_res: run_res,
     })
+}
+
+pub fn run_derivation!(
+    conn: Db.Db,
+    data_dir: str,
+    root_path: str,
+    cwd: str,
+    host_home: str,
+    task_name: str,
+    cmd: str,
+    inputs: [str],
+    outputs: [str],
+    env_keys: [str],
+    profile_opt: Option<config.ProfileDef>,
+    fresh: bool,
+    stream_to_stdout: bool,
+) -> Result<DrvOutcome, str> {
+    return run_derivation_with_opts!(conn, data_dir, root_path, cwd, host_home, task_name, cmd, inputs, outputs, env_keys, profile_opt, fresh, stream_to_stdout, false, [])
 }
 
 pub fn list_derivations!(conn: Db.Db, limit: i64) -> [DrvCache] {

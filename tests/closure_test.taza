@@ -341,3 +341,104 @@ fn test_profile_store_packages_e2e!() -> void {
         Result.Err(e) => Test.fail!("run_in_closure store pkg: ${e}"),
     }
 }
+
+fn test_tools_table_and_multiline_script_dsl!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-tools-script-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer {
+        let _ = Os.unset_env!("TAZA_STORE")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    // 1. Create a raw binary tool and a tar.gz tool (with strip_components = 1)
+    let raw_tool = "${tmp}/myraw"
+    let _ = Fs.write_file!(raw_tool, "#!/bin/sh\necho raw-tool-ok\n")
+    let raw_sha = match Fs.hash_file!(raw_tool) { Result.Ok(h) => h, Result.Err(e) => { Test.fail!("hash raw: ${e}"); return } }
+
+    let tar_src = "${tmp}/tar_src/mycli-1.0/bin"
+    let _ = Fs.mkdir_all!(tar_src)
+    let _ = Fs.write_file!("${tar_src}/mycli", "#!/bin/sh\necho tar-cli-ok\n")
+    let _ = Fs.chmod!("${tar_src}/mycli", 493)
+    let tar_archive = "${tmp}/mycli-${Os.os()}-${Os.arch()}.tar.gz"
+    let _ = Os.cmd("tar", ["-czf", tar_archive, "-C", "${tmp}/tar_src", "mycli-1.0"]) |> Os.exec_with!
+    let tar_sha = match Fs.hash_file!(tar_archive) { Result.Ok(h) => h, Result.Err(e) => { Test.fail!("hash tar: ${e}"); return } }
+
+    // 2. Parse sh2.toml with [tools.*], [profiles.*], and multi-line `script = """..."""` / `'''...'''` with # comments!
+    let host_target = "${Os.os()}-${Os.arch()}"
+    let toml_src = "[tools.greet]\nurl = \"${raw_tool}\"\nsha256 = \"${raw_sha}\"\nformat = \"raw\"\nbin_name = \"greet\"\n\n[tools.mycli]\nurl = \"${tmp}/mycli-\${os}-\${arch}.tar.gz\"\nstrip_components = 1\n\n[tools.mycli.targets]\n\"${host_target}\" = { sha256 = \"${tar_sha}\" }\n\n[profiles.ci]\npure_env = true\npackages = [\"greet\", \"mycli\"]\n\n[tasks.multi]\ninputs = [\"src/**\"]\nscript = \"\"\"\n# bash comment inside multiline script must be preserved!\nset -e\nA=$(greet)\nB=$(mycli)\nprintf '%s+%s' \"$A\" \"$B\"\n\"\"\"\n\n[flows.ship]\n\n[[flows.ship.step]]\nname = \"check\"\nscript = '''\n# single-quoted literal bash script\nfor x in one two; do\n  printf '%s,' \"$x\"\ndone\n'''\n"
+
+    let cfg = config.parse_config(tmp, toml_src)
+
+    // Verify multi-line `script` parsed into both TaskDef.cmd, tasks["multi"], and FlowStep.cmd with # comments intact!
+    match Map.get(cfg.task_defs, "multi") {
+        Option.Some(td) => {
+            Test.assert_contains!(td.cmd, "# bash comment inside multiline script must be preserved!", "task script preserves # comments")
+            Test.assert_contains!(td.cmd, "A=$(greet)\nB=$(mycli)", "task script preserves newlines")
+        },
+        Option.None => Test.fail!("expected task_defs['multi']"),
+    }
+    Test.assert_true!(Map.has(cfg.tasks, "multi"), "tasks['multi'] registered from script")
+
+    match config.find_flow(cfg, "ship") {
+        Option.Some(fl) => {
+            Test.assert_eq!(len(fl.steps), 1, "ship flow has 1 step")
+            Test.assert_contains!(fl.steps[0].cmd, "# single-quoted literal bash script", "flow step script preserves # comment")
+            Test.assert_contains!(fl.steps[0].cmd, "for x in one two; do", "flow step script preserves loop")
+        },
+        Option.None => Test.fail!("expected flow 'ship'"),
+    }
+
+    // 3. Materialize profile `ci` -> downloads/verifies both [tools.greet] and [tools.mycli] into TAZA_STORE and runs the multiline script!
+    let _ = Os.set_env!("TAZA_STORE", "${tmp}/store")
+    let data_dir = "${tmp}/sh2_data"
+    let _ = Fs.mkdir_all!(data_dir)
+    let ci_prof = match closure_core.resolve_profile(cfg.profiles, "ci") {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("resolve ci profile: ${e}"); return },
+    }
+    let mc = match closure.materialize_closure_with_tools!(data_dir, ci_prof, "", cfg.tools, tmp) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { Test.fail!("materialize ci with tools: ${e}"); return },
+    }
+    defer closure.cleanup_closure!(mc)
+
+    let multi_script = Map.get_or(cfg.tasks, "multi", "")
+    match closure.run_in_closure!(multi_script, tmp, mc, Map.new()) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "multiline script using [tools.*] exited 0")
+            Test.assert_contains!(r.plain_out, "raw-tool-ok+tar-cli-ok", "both raw and tar.gz tools executed from PATH")
+        },
+        Result.Err(e) => Test.fail!("run multiline script: ${e}"),
+    }
+
+    // 3b. Both [tools.*] were GC-rooted in data_dir/tool-roots/ and survive Store.gc!
+    match Store.open_default!() {
+        Result.Ok(st_store) => match Store.gc!(st_store) {
+            Result.Ok(gs) => {
+                Test.assert_eq!(gs.kept, 2, "both materialized [tools.*] survived Store.gc!")
+                Test.assert_eq!(gs.removed, 0, "no pinned tool was evicted by Store.gc!")
+            },
+            Result.Err(e) => Test.fail!("Store.gc!: ${e}"),
+        },
+        Result.Err(e) => Test.fail!("Store.open_default!: ${e}"),
+    }
+
+    // 4. Verify wrong sha256 on a [tools.*] entry is rejected cleanly!
+    let bad_tool = config.ToolDef {
+        ..config.empty_tool_def("bad"),
+        url: raw_tool,
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        format: "raw",
+    }
+    let bad_tools = Map.set(Map.new(), "bad", bad_tool)
+    let bad_prof = config.ProfileDef { ..config.empty_profile("badp"), packages: ["bad"] }
+    match closure.materialize_closure_with_tools!(data_dir, bad_prof, "", bad_tools, tmp) {
+        Result.Ok(m) => {
+            closure.cleanup_closure!(m)
+            Test.fail!("expected sha256 mismatch error for tampered tool")
+        },
+        Result.Err(e) => Test.assert_contains!(e, "sha256 mismatch", "bad tool sha256 rejected"),
+    }
+}

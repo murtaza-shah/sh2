@@ -40,7 +40,7 @@ import sandbox_core
 import tape
 import web
 
-const SH2_VERSION = "0.0.10"
+const SH2_VERSION = "0.0.11"
 
 struct ShellState {
     conn: Db.Db,
@@ -1640,7 +1640,7 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
                             var next_prof = st.active_profile
                             match prof_opt {
                                 Option.Some(prof) => {
-                                    match closure.materialize_closure!(st.data_dir, prof, st.home) {
+                                    match closure.materialize_closure_with_tools!(st.data_dir, prof, st.home, st.cfg.tools, st.cfg.root) {
                                         Result.Ok(mc) => {
                                             match next_prof {
                                                 Option.Some(old_mc) => closure.cleanup_closure!(old_mc),
@@ -2265,7 +2265,7 @@ fn _handle_profile_cmd!(st: ShellState, toks: [str]) -> ShellState {
             Option.Some(old_mc) => closure.cleanup_closure!(old_mc),
             Option.None => {},
         }
-        match closure.materialize_closure!(st.data_dir, resolved, st.home) {
+        match closure.materialize_closure_with_tools!(st.data_dir, resolved, st.home, st.cfg.tools, st.cfg.root) {
             Result.Ok(mc) => {
                 if len(mc.missing_bins) > 0 {
                     Io.eprintln!("warning: profile '${pname}' allow_bins missing on host: ${Str.join(mc.missing_bins, ", ")}")
@@ -2497,7 +2497,7 @@ fn _handle_with_cmd!(st: ShellState, head_raw: str) -> ShellState {
             return ShellState { ..st, last_status: 1 }
         },
     }
-    let mc = match closure.materialize_closure!(st.data_dir, resolved, st.home) {
+    let mc = match closure.materialize_closure_with_tools!(st.data_dir, resolved, st.home, st.cfg.tools, st.cfg.root) {
         Result.Ok(m) => m,
         Result.Err(e) => {
             Io.eprintln!("closure error: ${e}")
@@ -3146,6 +3146,79 @@ fn _record!(st: ShellState, cmd: str, res: runner.RunResult) -> ShellState {
     }
 }
 
+fn _run_single_task!(st: ShellState, tname: str, extra_args: [str], fresh: bool) -> ShellState {
+    match Map.get(st.cfg.task_defs, tname) {
+        Option.Some(td) if drv_core.has_derivation_inputs(td) || td.profile != "" => {
+            let full_cmd = if len(extra_args) > 0 {
+                td.cmd + " " + Str.join(extra_args, " ")
+            } else {
+                td.cmd
+            }
+            var prof_opt: Option<config.ProfileDef> = Option.None
+            if td.profile != "" {
+                match closure_core.resolve_profile(st.cfg.profiles, td.profile) {
+                    Result.Ok(p) => {
+                        prof_opt = Option.Some(p)
+                    },
+                    Result.Err(pe) => {
+                        Io.eprintln!("task :${tname} profile error: ${pe}")
+                        return ShellState { ..st, last_status: 1 }
+                    },
+                }
+            }
+            if drv_core.has_derivation_inputs(td) {
+                let root_p = _effective_root!(st)
+                match drv.run_derivation_with_opts!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, tname, full_cmd, td.inputs, td.outputs, td.env_keys, prof_opt, fresh, true, td.platform_independent, td.version_cmds) {
+                    Result.Ok(out) => {
+                        let sh = drv_core.short_drv_hash(out.drv_hash)
+                        let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
+                        if out.hit {
+                            if out.run_res.plain_out != "" {
+                                Io.print!(out.run_res.plain_out)
+                                if !Str.ends_with(out.run_res.plain_out, "\n") {
+                                    Io.println!("")
+                                }
+                            }
+                            let art_note = if out.restored_outputs > 0 { " · ${out.restored_outputs} output(s) restored" } else { "" }
+                            let src_note = if out.from_remote { " (remote)" } else { "" }
+                            Io.eprintln!(Term.styled("[drv hit #${sh}${src_note} · ${out.input_count} inputs${art_note} · 0ms]", dim))
+                        } else if out.run_res.exit_code == 0 {
+                            Io.eprintln!(Term.styled("[drv cached #${sh} · ${out.input_count} inputs · ${ansi.format_duration(out.run_res.duration_ms)}]", dim))
+                        }
+                        let _ = db.record_run!(st.conn, st.session_id, st.author_kind, Os.cwd!(), "", ":${tname}", out.run_res.exit_code, out.run_res.duration_ms, ansi.is_mutating_cmd(full_cmd), out.run_res.raw_out, out.run_res.plain_out)
+                        return ShellState {
+                            ..st,
+                            last_status: out.run_res.exit_code,
+                            last_dur_ms: out.run_res.duration_ms,
+                        }
+                    },
+                    Result.Err(e) => {
+                        Io.eprintln!("task :${tname} error: ${e}")
+                        return ShellState { ..st, last_status: 1 }
+                    },
+                }
+            }
+            // Profile-only task (no inputs): run via :with
+            return _handle_with_cmd!(st, ":with ${td.profile} -- ${full_cmd}")
+        },
+        _ => {},
+    }
+    match Map.get(st.cfg.tasks, tname) {
+        Option.Some(task_cmd) => {
+            let extra = if len(extra_args) > 0 {
+                " " + Str.join(extra_args, " ")
+            } else {
+                ""
+            }
+            return _exec_line!(st, task_cmd + extra)
+        },
+        Option.None => {
+            Io.eprintln!("sh2: unknown task ':${tname}'")
+            return ShellState { ..st, last_status: 127 }
+        },
+    }
+}
+
 fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
     var st = _apply_project_env!(st_in)
     let line = Str.trim(raw_line)
@@ -3416,90 +3489,45 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
         }
         if Str.starts_with(cmd0, ":") && len(cmd0) > 1 {
             let tname = Str.substr(cmd0, 1, len(cmd0) - 1)
-            // Check rich input-addressed [tasks.<name>] derivation first!
-            match Map.get(st.cfg.task_defs, tname) {
-                Option.Some(td) if drv_core.has_derivation_inputs(td) || td.profile != "" => {
-                    var fresh = false
-                    var extra_args: [str] = []
-                    var ti = 1
-                    while ti < len(toks) {
-                        if toks[ti] == "--fresh" || toks[ti] == "--no-cache" {
-                            fresh = true
-                        } else {
-                            extra_args = push(extra_args, toks[ti])
-                        }
-                        ti += 1
-                    }
-                    let full_cmd = if len(extra_args) > 0 {
-                        td.cmd + " " + Str.join(extra_args, " ")
-                    } else {
-                        td.cmd
-                    }
-                    var prof_opt: Option<config.ProfileDef> = Option.None
-                    if td.profile != "" {
-                        match closure_core.resolve_profile(st.cfg.profiles, td.profile) {
-                            Result.Ok(p) => {
-                                prof_opt = Option.Some(p)
-                            },
-                            Result.Err(pe) => {
-                                Io.eprintln!("task :${tname} profile error: ${pe}")
-                                return ShellState { ..st, last_status: 1 }
-                            },
-                        }
-                    }
-                    if drv_core.has_derivation_inputs(td) {
-                        let root_p = _effective_root!(st)
-                        match drv.run_derivation!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, tname, full_cmd, td.inputs, td.outputs, td.env_keys, prof_opt, fresh, true) {
-                            Result.Ok(out) => {
-                                let sh = drv_core.short_drv_hash(out.drv_hash)
-                                let dim = Term.style() |> Term.fg(Term.Color.BrightBlack)
-                                if out.hit {
-                                    if out.run_res.plain_out != "" {
-                                        Io.print!(out.run_res.plain_out)
-                                        if !Str.ends_with(out.run_res.plain_out, "\n") {
-                                            Io.println!("")
-                                        }
-                                    }
-                                    let art_note = if out.restored_outputs > 0 { " · ${out.restored_outputs} output(s) restored" } else { "" }
-                                    Io.eprintln!(Term.styled("[drv hit #${sh} · ${out.input_count} inputs${art_note} · 0ms]", dim))
-                                } else if out.run_res.exit_code == 0 {
-                                    Io.eprintln!(Term.styled("[drv cached #${sh} · ${out.input_count} inputs · ${ansi.format_duration(out.run_res.duration_ms)}]", dim))
-                                }
-                                let _ = db.record_run!(st.conn, st.session_id, st.author_kind, Os.cwd!(), "", ":${tname}", out.run_res.exit_code, out.run_res.duration_ms, ansi.is_mutating_cmd(full_cmd), out.run_res.raw_out, out.run_res.plain_out)
-                                return ShellState {
-                                    ..st,
-                                    last_status: out.run_res.exit_code,
-                                    last_dur_ms: out.run_res.duration_ms,
-                                }
-                            },
-                            Result.Err(e) => {
-                                Io.eprintln!("task :${tname} error: ${e}")
-                                return ShellState { ..st, last_status: 1 }
-                            },
-                        }
-                    }
-                    // Profile-only task (no inputs): run via :with
-                    return _handle_with_cmd!(st, ":with ${td.profile} -- ${full_cmd}")
-                },
-                _ => {},
+            let is_known_task = Map.has(st.cfg.task_defs, tname) || Map.has(st.cfg.tasks, tname)
+            if !is_known_task {
+                Io.eprintln!("sh2: unknown command or task '${cmd0}' (try :help or :tasks)")
+                return ShellState {
+                    ..st,
+                    last_status: 127,
+                }
             }
-            match Map.get(st.cfg.tasks, tname) {
-                Option.Some(task_cmd) => {
-                    let extra = if len(toks) > 1 {
-                        " " + Str.join(Array.drop(toks, 1), " ")
-                    } else {
-                        ""
-                    }
-                    return _exec_line!(st, task_cmd + extra)
-                },
-                Option.None => {
-                    Io.eprintln!("sh2: unknown command or task '${cmd0}' (try :help or :tasks)")
-                    return ShellState {
-                        ..st,
-                        last_status: 127,
-                    }
+            var fresh = false
+            var extra_args: [str] = []
+            var ti = 1
+            while ti < len(toks) {
+                if toks[ti] == "--fresh" || toks[ti] == "--no-cache" {
+                    fresh = true
+                } else {
+                    extra_args = push(extra_args, toks[ti])
+                }
+                ti += 1
+            }
+            let plan = match drv_core.resolve_task_dag(st.cfg.task_defs, st.cfg.tasks, tname) {
+                Result.Ok(ord) => ord,
+                Result.Err(de) => {
+                    Io.eprintln!("task :${tname} dependency error: ${de}")
+                    return ShellState { ..st, last_status: 1 }
                 },
             }
+            var cur_st = st
+            var pi = 0
+            while pi < len(plan) {
+                let step_name = plan[pi]
+                let is_target = pi == len(plan) - 1
+                let step_args = if is_target { extra_args } else { [] }
+                cur_st = _run_single_task!(cur_st, step_name, step_args, fresh)
+                if cur_st.last_status != 0 {
+                    return cur_st
+                }
+                pi += 1
+            }
+            return cur_st
         }
         if cmd0 == "cd" {
             let cur = Os.cwd!()
@@ -4136,7 +4164,7 @@ fn _exec_line!(st_in: ShellState, raw_line: str) -> ShellState {
                             Option.Some(mc) => Option.Some(mc.profile),
                             Option.None => Option.None,
                         }
-                        match drv.run_derivation!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, "", spec.cmd, spec.inputs, spec.outputs, spec.env_keys, prof_opt, spec.fresh, !has_stages) {
+                        match drv.run_derivation_with_opts!(st.conn, st.data_dir, root_p, Os.cwd!(), st.home, "", spec.cmd, spec.inputs, spec.outputs, spec.env_keys, prof_opt, spec.fresh, !has_stages, spec.platform_independent, []) {
                             Result.Ok(out) => {
                                 base_res = out.run_res
                                 let sh = drv_core.short_drv_hash(out.drv_hash)

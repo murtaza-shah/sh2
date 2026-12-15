@@ -275,10 +275,104 @@ fn test_drv_remote_binary_cache!() -> void {
     // Machine 2 (fresh local DB + empty blobs/) pulls from SH2_CACHE_DIR with SHA-256 verification!
     match drv.run_derivation!(conn2, data2, repo2, repo2, "", "build", cmd, ["src/**"], ["dist/out.txt"], [], Option.None, false, false) {
         Result.Ok(o2) => {
-            Test.assert_true!(o2.hit, "dev machine hit remote binary cache")
+            Test.assert_true!(o2.hit && o2.from_remote, "dev machine hit remote binary cache")
             Test.assert_eq!(o2.restored_outputs, 1, "dev machine restored 1 output from remote cache")
             Test.assert_eq!(Fs.read_file!("${repo2}/dist/out.txt"), Result.Ok("built:same-input"), "dev output matches ci output")
         },
         Result.Err(e) => Test.fail!("dev remote hit failed: ${e}"),
+    }
+}
+
+fn test_drv_dir_tree_hmac_and_version_cmds!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-tree-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer {
+        let _ = Os.unset_env!("SH2_CACHE_DIR")
+        let _ = Os.unset_env!("SH2_CACHE_HMAC_KEY")
+        let _ = Os.unset_env!("SH2_CACHE_PUSH")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let remote_dir = "${tmp}/r2_sim"
+    let repo1 = "${tmp}/ci"
+    let data1 = "${tmp}/ci_data"
+    let repo2 = "${tmp}/bob"
+    let data2 = "${tmp}/bob_data"
+    let repo3 = "${tmp}/carol"
+    let data3 = "${tmp}/carol_data"
+    let _ = Fs.mkdir_all!("${repo1}/web/src")
+    let _ = Fs.mkdir_all!(data1)
+    let _ = Fs.mkdir_all!("${repo2}/web/src")
+    let _ = Fs.mkdir_all!(data2)
+    let _ = Fs.mkdir_all!("${repo3}/web/src")
+    let _ = Fs.mkdir_all!(data3)
+    let _ = Fs.write_file!("${repo1}/web/src/app.ts", "export const x = 42;\n")
+    let _ = Fs.write_file!("${repo2}/web/src/app.ts", "export const x = 42;\n")
+    let _ = Fs.write_file!("${repo3}/web/src/app.ts", "export const x = 42;\n")
+
+    let _ = Os.set_env!("SH2_CACHE_DIR", remote_dir)
+    let _ = Os.set_env!("SH2_CACHE_HMAC_KEY", "acme-signing-key")
+
+    let conn1 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db1: ${e}"); return } }
+    let conn2 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db2: ${e}"); return } }
+    let conn3 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db3: ${e}"); return } }
+    let _ = drv.ensure_tables!(conn1)
+    let _ = drv.ensure_tables!(conn2)
+    let _ = drv.ensure_tables!(conn3)
+
+    // 1. Directory tree output (web/dist/**) with nested file, executable script, and symlink + platform_independent = true
+    let build_cmd = "mkdir -p web/dist/assets && cp web/src/app.ts web/dist/assets/app.js && printf '#!/bin/sh\\necho ok\\n' > web/dist/run.sh && chmod +x web/dist/run.sh && ln -s assets/app.js web/dist/entry.js"
+    var drv_h = ""
+    match drv.run_derivation_with_opts!(conn1, data1, repo1, repo1, "", "web", build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, false, true, ["echo node-v22"]) {
+        Result.Ok(o1) => {
+            Test.assert_true!(!o1.hit, "ci initial directory build")
+            drv_h = o1.drv_hash
+        },
+        Result.Err(e) => Test.fail!("ci dir build failed: ${e}"),
+    }
+
+    // 2. Bob (read-only laptop: SH2_CACHE_PUSH=0) gets remote hit and restores ENTIRE web/dist directory tree!
+    let _ = Os.set_env!("SH2_CACHE_PUSH", "0")
+    match drv.run_derivation_with_opts!(conn2, data2, repo2, repo2, "", "web", build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, false, true, ["echo node-v22"]) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit && o2.from_remote, "bob hit remote signed dir cache")
+            Test.assert_eq!(Fs.read_file!("${repo2}/web/dist/assets/app.js"), Result.Ok("export const x = 42;\n"), "nested file restored")
+            Test.assert_eq!(Fs.read_link!("${repo2}/web/dist/entry.js"), Result.Ok("assets/app.js"), "symlink restored")
+            match Fs.lstat!("${repo2}/web/dist/run.sh") {
+                Result.Ok(st) => Test.assert_true!(st.executable, "exec bit restored on script"),
+                Result.Err(e) => Test.fail!("lstat run.sh: ${e}"),
+            }
+        },
+        Result.Err(e) => Test.fail!("bob dir restore failed: ${e}"),
+    }
+
+    // 3. Different toolchain version_cmd (`node-v20` vs `node-v22`) or native target produces a distinct hash!
+    let h_v22 = match drv.compute_current_drv_with_opts!(repo2, build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, true, ["echo node-v22"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => "",
+    }
+    let h_v20 = match drv.compute_current_drv_with_opts!(repo2, build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, true, ["echo node-v20"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => "",
+    }
+    let h_native = match drv.compute_current_drv_with_opts!(repo2, build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, ["echo node-v22"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => "",
+    }
+    Test.assert_true!(h_v22 != h_v20, "version_cmds change invalidates derivation hash")
+    Test.assert_true!(h_v22 != h_native, "platform_independent=true differs from host-target hash")
+
+    // 4. Forged HMAC signature in remote cache is rejected -> Carol rebuilds safely instead of trusting poisoned pointer!
+    let ptr_file = "${remote_dir}/drv/${drv_h}.json"
+    let raw_ptr = match Fs.read_file!(ptr_file) { Result.Ok(s) => s, Result.Err(_) => "" }
+    let tampered = Str.replace(raw_ptr, "\"sig\":\"", "\"sig\":\"0000")
+    let _ = Fs.write_file!(ptr_file, tampered)
+    match drv.run_derivation_with_opts!(conn3, data3, repo3, repo3, "", "web", build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, false, true, ["echo node-v22"]) {
+        Result.Ok(o3) => {
+            Test.assert_true!(!o3.hit, "tampered HMAC signature rejected and rebuilt safely")
+        },
+        Result.Err(e) => Test.fail!("carol tamper rebuild failed: ${e}"),
     }
 }

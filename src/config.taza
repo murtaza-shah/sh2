@@ -69,6 +69,20 @@ pub struct TaskDef {
     outputs: [str],
     env_keys: [str],
     profile: str,
+    platform_independent: bool,
+    version_cmds: [str],
+    depends_on: [str],
+}
+
+pub struct ToolDef {
+    name: str,
+    url: str,
+    sha256: str,
+    format: str,
+    strip_components: i64,
+    bin_name: str,
+    target_urls: Map<str, str>,
+    target_shas: Map<str, str>,
 }
 
 pub struct ProjectConfig {
@@ -80,6 +94,7 @@ pub struct ProjectConfig {
     flows: [FlowDef],
     sandbox: SandboxConfig,
     profiles: Map<str, ProfileDef>,
+    tools: Map<str, ToolDef>,
 }
 
 pub enum GuardDecision {
@@ -131,7 +146,58 @@ pub fn empty_task_def(name: str) -> TaskDef {
         outputs: empty_s,
         env_keys: empty_s,
         profile: "",
+        platform_independent: false,
+        version_cmds: empty_s,
+        depends_on: empty_s,
     }
+}
+
+pub fn empty_tool_def(name: str) -> ToolDef {
+    let empty_m: Map<str, str> = Map.new()
+    return ToolDef {
+        name: name,
+        url: "",
+        sha256: "",
+        format: "",
+        strip_components: 0,
+        bin_name: "",
+        target_urls: empty_m,
+        target_shas: empty_m,
+    }
+}
+
+// Resolve effective (url, sha256, format) for a ToolDef on (os_name, arch_name).
+// Supports per-target [tools.<name>.targets] overrides, ${os}/${arch} URL placeholders, and URL-extension format inference.
+pub fn resolve_tool_source(t: ToolDef, os_name: str, arch_name: str) -> (str, str, str) {
+    let host = "${os_name}-${arch_name}"
+    var url = Map.get_or(t.target_urls, host, t.url)
+    let sha = Str.lower(Str.trim(Map.get_or(t.target_shas, host, t.sha256)))
+    url = Str.replace(Str.replace(Str.trim(url), "\${os}", os_name), "\${arch}", arch_name)
+
+    var fmt = Str.lower(Str.trim(t.format))
+    if fmt == "tgz" {
+        fmt = "tar.gz"
+    } else if fmt == "txz" {
+        fmt = "tar.xz"
+    } else if fmt == "bin" {
+        fmt = "raw"
+    }
+    if fmt == "" {
+        let q = Str.find(url, "?")
+        let clean_u = Str.lower(if q >= 0 { Str.substr(url, 0, q) } else { url })
+        if Str.ends_with(clean_u, ".tar.gz") || Str.ends_with(clean_u, ".tgz") {
+            fmt = "tar.gz"
+        } else if Str.ends_with(clean_u, ".tar.xz") || Str.ends_with(clean_u, ".txz") {
+            fmt = "tar.xz"
+        } else if Str.ends_with(clean_u, ".tar") {
+            fmt = "tar"
+        } else if Str.ends_with(clean_u, ".tree") {
+            fmt = "tree"
+        } else {
+            fmt = "raw"
+        }
+    }
+    return (url, sha, fmt)
 }
 
 pub fn empty_config() -> ProjectConfig {
@@ -141,8 +207,9 @@ pub fn empty_config() -> ProjectConfig {
     let empty_guards: [Guard] = []
     let empty_flows: [FlowDef] = []
     let empty_profiles: Map<str, ProfileDef> = Map.new()
+    let empty_tools: Map<str, ToolDef> = Map.new()
     return ProjectConfig {
-        root: "",
+        root: root_empty(),
         env: empty_env,
         tasks: empty_tasks,
         task_defs: empty_tdefs,
@@ -150,7 +217,12 @@ pub fn empty_config() -> ProjectConfig {
         flows: empty_flows,
         sandbox: default_sandbox_config(),
         profiles: empty_profiles,
+        tools: empty_tools,
     }
+}
+
+fn root_empty() -> str {
+    return ""
 }
 
 fn _unquote(raw: str) -> str {
@@ -363,7 +435,7 @@ fn _ensure_flow(flows_in: [FlowDef], index_in: Map<str, i64>, fname: str) -> ([F
     }
 }
 
-// Parse sh2.toml: [env], [tasks], [sandbox], [[guard]], [flows.<name>], [flows.<name>.defaults], [flows.<name>.env], [[flows.<name>.step]].
+// Parse sh2.toml: [env], [tasks], [tasks.<name>], [tools.<name>], [profiles.<name>], [sandbox], [[guard]], [flows.<name>], [[flows.<name>.step]].
 pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var env: Map<str, str> = Map.new()
     var tasks: Map<str, str> = Map.new()
@@ -372,19 +444,66 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
     var flows: [FlowDef] = []
     var flow_idx_map: Map<str, i64> = Map.new()
     var profiles: Map<str, ProfileDef> = Map.new()
+    var tools: Map<str, ToolDef> = Map.new()
     var sb_cfg = default_sandbox_config()
     var section = ""
     var active_flow_idx = -1
     var active_profile = ""
     var active_task = ""
+    var active_tool = ""
     var has_guard = false
     var cur_guard = _empty_guard()
     var has_step = false
     var cur_step = _empty_step(0)
     var in_args_array = false
     var args_buf = ""
+    var in_multiline = false
+    var ml_delim = ""
+    var ml_key = ""
+    var ml_lines: [str] = []
     let lines = Str.split(src, "\n")
-    for raw_line in lines {
+    for raw_line_in in lines {
+        let raw_line = if Str.ends_with(raw_line_in, "\r") {
+            Str.substr(raw_line_in, 0, len(raw_line_in) - 1)
+        } else {
+            raw_line_in
+        }
+        // Inside multi-line """...""" or '''...''' string: preserve # comments and indentation verbatim!
+        if in_multiline {
+            let end_idx = Str.find(raw_line, ml_delim)
+            if end_idx >= 0 {
+                let tail_piece = Str.substr(raw_line, 0, end_idx)
+                if tail_piece != "" {
+                    ml_lines = push(ml_lines, tail_piece)
+                }
+                var full_val = Str.join(ml_lines, "\n")
+                if ml_delim == "\"\"\"" {
+                    full_val = Str.replace(Str.replace(full_val, "\\\"", "\""), "\\\\", "\\")
+                }
+                let mk = ml_key
+                in_multiline = false
+                ml_delim = ""
+                ml_key = ""
+                ml_lines = []
+                if section == "tasks" {
+                    tasks = Map.set(tasks, mk, full_val)
+                } else if section == "task.def" && active_task != "" && (mk == "cmd" || mk == "script") {
+                    let td = Map.get_or(task_defs, active_task, empty_task_def(active_task))
+                    tasks = Map.set(tasks, active_task, full_val)
+                    task_defs = Map.set(task_defs, active_task, TaskDef { ..td, cmd: full_val })
+                } else if section == "flow.step" && has_step && active_flow_idx >= 0 && (mk == "cmd" || mk == "script") {
+                    cur_step = FlowStep { ..cur_step, cmd: full_val }
+                } else if section == "flow" && active_flow_idx >= 0 && mk == "rollback" {
+                    let f = flows[active_flow_idx]
+                    flows = Array.set(flows, active_flow_idx, FlowDef { ..f, rollback_cmd: full_val })
+                } else if section == "env" {
+                    env = Map.set(env, mk, full_val)
+                }
+            } else {
+                ml_lines = push(ml_lines, raw_line)
+            }
+            continue
+        }
         let line = Str.trim(_strip_comment(raw_line))
         if line == "" {
             continue
@@ -496,6 +615,38 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                     continue
                 }
             }
+            // [tools.<name>.targets]
+            if Str.starts_with(line, "[tools.") && Str.ends_with(line, ".targets]") && !Str.starts_with(line, "[[") && len(line) > 16 {
+                let tname = Str.trim(Str.substr(line, 7, len(line) - 16))
+                if tname != "" {
+                    match Map.get(tools, tname) {
+                        Option.Some(_) => {},
+                        Option.None => {
+                            tools = Map.set(tools, tname, empty_tool_def(tname))
+                        },
+                    }
+                    active_tool = tname
+                    active_flow_idx = -1
+                    section = "tool.targets"
+                    continue
+                }
+            }
+            // [tools.<name>]
+            if Str.starts_with(line, "[tools.") && !Str.starts_with(line, "[[") && len(line) > 8 {
+                let tname = Str.trim(Str.substr(line, 7, len(line) - 8))
+                if tname != "" && !Str.contains(tname, ".") {
+                    match Map.get(tools, tname) {
+                        Option.Some(_) => {},
+                        Option.None => {
+                            tools = Map.set(tools, tname, empty_tool_def(tname))
+                        },
+                    }
+                    active_tool = tname
+                    active_flow_idx = -1
+                    section = "tool"
+                    continue
+                }
+            }
             // [profiles.<name>.env]
             if Str.starts_with(line, "[profiles.") && Str.ends_with(line, ".env]") && len(line) > 15 {
                 let pname = Str.trim(Str.substr(line, 10, len(line) - 15))
@@ -544,6 +695,45 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
             continue
         }
         let key = Str.trim(Str.substr(line, 0, eq))
+        // Check raw_line after '=' BEFORE comment stripping for triple-quoted multi-line strings ("""...""" / '''...''')!
+        let raw_eq = Str.find(raw_line, "=")
+        let raw_after_eq = if raw_eq > 0 { Str.trim(Str.substr(raw_line, raw_eq + 1, len(raw_line) - raw_eq - 1)) } else { "" }
+        let is_ml_dq = Str.starts_with(raw_after_eq, "\"\"\"")
+        let is_ml_sq = Str.starts_with(raw_after_eq, "'''")
+        if is_ml_dq || is_ml_sq {
+            let delim = if is_ml_dq { "\"\"\"" } else { "'''" }
+            let rest = Str.substr(raw_after_eq, 3, len(raw_after_eq) - 3)
+            let close_i = Str.find(rest, delim)
+            if close_i >= 0 {
+                var single_val = Str.substr(rest, 0, close_i)
+                if is_ml_dq {
+                    single_val = Str.replace(Str.replace(single_val, "\\\"", "\""), "\\\\", "\\")
+                }
+                if section == "tasks" {
+                    tasks = Map.set(tasks, key, single_val)
+                } else if section == "task.def" && active_task != "" && (key == "cmd" || key == "script") {
+                    let td = Map.get_or(task_defs, active_task, empty_task_def(active_task))
+                    tasks = Map.set(tasks, active_task, single_val)
+                    task_defs = Map.set(task_defs, active_task, TaskDef { ..td, cmd: single_val })
+                } else if section == "flow.step" && has_step && active_flow_idx >= 0 && (key == "cmd" || key == "script") {
+                    cur_step = FlowStep { ..cur_step, cmd: single_val }
+                } else if section == "flow" && active_flow_idx >= 0 && key == "rollback" {
+                    let f = flows[active_flow_idx]
+                    flows = Array.set(flows, active_flow_idx, FlowDef { ..f, rollback_cmd: single_val })
+                } else if section == "env" {
+                    env = Map.set(env, key, single_val)
+                }
+            } else {
+                in_multiline = true
+                ml_delim = delim
+                ml_key = key
+                ml_lines = []
+                if rest != "" {
+                    ml_lines = push(ml_lines, rest)
+                }
+            }
+            continue
+        }
         let raw_val = Str.trim(Str.substr(line, eq + 1, len(line) - eq - 1))
         let val = _unquote(raw_val)
         if section == "env" {
@@ -650,7 +840,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                     ..cur_step,
                     kind: Str.lower(val),
                 }
-            } else if key == "cmd" {
+            } else if key == "cmd" || key == "script" {
                 cur_step = FlowStep {
                     ..cur_step,
                     cmd: val,
@@ -743,7 +933,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
             })
         } else if section == "task.def" && active_task != "" {
             let td = Map.get_or(task_defs, active_task, empty_task_def(active_task))
-            let upd = if key == "cmd" {
+            let upd = if key == "cmd" || key == "script" {
                 tasks = Map.set(tasks, active_task, val)
                 TaskDef { ..td, cmd: val }
             } else if key == "inputs" {
@@ -754,10 +944,55 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
                 TaskDef { ..td, env_keys: _parse_toml_str_array(raw_val) }
             } else if key == "profile" {
                 TaskDef { ..td, profile: val }
+            } else if key == "platform_independent" {
+                let lv = Str.lower(val)
+                TaskDef { ..td, platform_independent: lv == "true" || lv == "1" }
+            } else if key == "version_cmds" {
+                TaskDef { ..td, version_cmds: _parse_toml_str_array(raw_val) }
+            } else if key == "depends_on" {
+                TaskDef { ..td, depends_on: _parse_toml_str_array(raw_val) }
             } else {
                 td
             }
             task_defs = Map.set(task_defs, active_task, upd)
+        } else if section == "tool" && active_tool != "" {
+            let td = Map.get_or(tools, active_tool, empty_tool_def(active_tool))
+            let upd = if key == "url" {
+                ToolDef { ..td, url: val }
+            } else if key == "sha256" {
+                ToolDef { ..td, sha256: val }
+            } else if key == "format" {
+                ToolDef { ..td, format: val }
+            } else if key == "bin_name" {
+                ToolDef { ..td, bin_name: val }
+            } else if key == "strip_components" {
+                match Conv.parse_i64(val) {
+                    Result.Ok(n) if n >= 0 => ToolDef { ..td, strip_components: n },
+                    _ => td,
+                }
+            } else {
+                td
+            }
+            tools = Map.set(tools, active_tool, upd)
+        } else if section == "tool.targets" && active_tool != "" {
+            let td = Map.get_or(tools, active_tool, empty_tool_def(active_tool))
+            let tk = _unquote(key)
+            let tbl = _parse_inline_str_table(raw_val)
+            var t_urls = td.target_urls
+            var t_shas = td.target_shas
+            match Map.get(tbl, "url") {
+                Option.Some(u) => { t_urls = Map.set(t_urls, tk, u) },
+                Option.None => {},
+            }
+            match Map.get(tbl, "sha256") {
+                Option.Some(s) => { t_shas = Map.set(t_shas, tk, s) },
+                Option.None => {},
+            }
+            tools = Map.set(tools, active_tool, ToolDef {
+                ..td,
+                target_urls: t_urls,
+                target_shas: t_shas,
+            })
         }
     }
     if has_guard {
@@ -779,6 +1014,7 @@ pub fn parse_config(root: str, src: str) -> ProjectConfig {
         flows: flows,
         sandbox: sb_cfg,
         profiles: profiles,
+        tools: tools,
     }
 }
 

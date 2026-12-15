@@ -1,4 +1,6 @@
 import std.Array
+import std.Conv
+import std.Crypto
 import std.Fs
 import std.Map
 import std.Os
@@ -100,7 +102,103 @@ fn _prepend_path_var(env: Map<str, str>, key: str, dirs: [str]) -> Map<str, str>
     return Map.set(env, key, val)
 }
 
-fn _resolve_profile_packages!(p: config.ProfileDef) -> Result<([str], [str], [str], [str]), str> {
+fn _ensure_tool!(store: Store.Store, data_dir: str, t: config.ToolDef, project_root: str) -> Result<str, str> {
+    let (url, want_sha, fmt) = config.resolve_tool_source(t, Os.os(), Os.arch())
+    if url == "" {
+        return Result.Err("tool '${t.name}': no url configured for ${Os.os()}-${Os.arch()}")
+    }
+    if len(want_sha) != 64 {
+        return Result.Err("tool '${t.name}': requires a 64-char sha256")
+    }
+    let clean_name = Store.sanitize_name(t.name)
+    let root_link = "${data_dir}/tool-roots/${clean_name}"
+
+    // For canonical .tree format, fetch directly via Store.fetch! (with fallback to direct url) and pin GC root.
+    if fmt == "tree" {
+        match store |> Store.fetch!(t.name, want_sha) {
+            Result.Ok(art) => {
+                let _ = store |> Store.link_root!(art, root_link)
+                return Result.Ok(art.path)
+            },
+            Result.Err(_) => {},
+        }
+    }
+
+    let bname = if Str.trim(t.bin_name) != "" { Store.sanitize_name(t.bin_name) } else { clean_name }
+    let recipe = Store.recipe(t.name)
+        |> Store.with_target("${Os.os()}-${Os.arch()}")
+        |> Store.with_input("download_sha256", want_sha)
+        |> Store.with_input("format", fmt)
+        |> Store.with_input("strip_components", Conv.i64_to_str(t.strip_components))
+        |> Store.with_input("bin_name", bname)
+
+    let art = store |> Store.realize!(recipe, |out_dir| => {
+        let nonce = Crypto.random_hex!(8)?
+        var dl_path = ""
+        var cleanup_dl = false
+        if Str.starts_with(url, "http://") || Str.starts_with(url, "https://") {
+            dl_path = "${store.root}/tmp/tool-dl-${nonce}"
+            let dl_res = Os.cmd("curl", ["-fsSL", "-o", dl_path, url]) |> Os.exec_with!?
+            if dl_res.status != 0 {
+                let _ = Fs.remove!(dl_path)
+                return Result.Err("tool '${t.name}': failed to download ${url}: ${Str.trim(dl_res.stderr)}")
+            }
+            cleanup_dl = true
+        } else {
+            var local = url
+            if Str.starts_with(local, "file://") {
+                local = Str.substr(local, 7, len(local) - 7)
+            }
+            if !Str.starts_with(local, "/") && project_root != "" {
+                local = "${project_root}/${local}"
+            }
+            dl_path = local
+        }
+        defer {
+            if cleanup_dl {
+                let _ = Fs.remove!(dl_path)
+            }
+        }
+
+        if fmt == "tree" {
+            let _ = Fs.remove_tree_force!(out_dir)?
+            let _ = Fs.unpack_tree!(dl_path, out_dir, want_sha)?
+            return Result.Ok(true)
+        }
+
+        // Verify SHA-256 on raw archive/binary BEFORE extraction!
+        let got_sha = Fs.hash_file!(dl_path)?
+        if !Crypto.constant_time_eq(got_sha, want_sha) {
+            return Result.Err("tool '${t.name}': sha256 mismatch (expected ${want_sha}, got ${got_sha})")
+        }
+
+        if fmt == "raw" {
+            let bin_dir = "${out_dir}/bin"
+            let _ = Fs.mkdir_all!(bin_dir)?
+            let bin_path = "${bin_dir}/${bname}"
+            let _ = Fs.copy!(dl_path, bin_path)?
+            let _ = Fs.chmod!(bin_path, MODE_EXEC)?
+            return Result.Ok(true)
+        }
+        if fmt == "tar.gz" || fmt == "tar.xz" || fmt == "tar" {
+            var tar_args = ["-xf", dl_path, "-C", out_dir]
+            if t.strip_components > 0 {
+                tar_args = push(tar_args, "--strip-components=${Conv.i64_to_str(t.strip_components)}")
+            }
+            let ex = Os.cmd("tar", tar_args) |> Os.exec_with!?
+            if ex.status != 0 {
+                return Result.Err("tool '${t.name}': tar extract failed: ${Str.trim(ex.stderr)}")
+            }
+            return Result.Ok(true)
+        }
+        return Result.Err("tool '${t.name}': unsupported format '${fmt}'")
+    })?
+
+    let _ = store |> Store.link_root!(art, root_link)
+    return Result.Ok(art.path)
+}
+
+fn _resolve_profile_packages!(data_dir: str, p: config.ProfileDef, tools: Map<str, config.ToolDef>, project_root: str) -> Result<([str], [str], [str], [str]), str> {
     var bin_dirs: [str] = []
     var inc_dirs: [str] = []
     var lib_dirs: [str] = []
@@ -119,19 +217,27 @@ fn _resolve_profile_packages!(p: config.ProfileDef) -> Result<([str], [str], [st
             let pname = Str.trim(Str.substr(spec, 0, eq))
             let phash = Str.trim(Str.substr(spec, eq + 1, len(spec) - eq - 1))
             let art = store |> Store.fetch!(pname, phash)?
+            let _ = store |> Store.link_root!(art, "${data_dir}/tool-roots/${Store.sanitize_name(pname)}")
             art.path
-        } else if Fs.is_dir!(spec) {
-            match Fs.realpath!(spec) {
-                Result.Ok(rp) => rp,
-                Result.Err(_) => spec,
-            }
-        } else if Fs.is_dir!(".taza/artifacts/${spec}") {
-            match Fs.realpath!(".taza/artifacts/${spec}") {
-                Result.Ok(rp) => rp,
-                Result.Err(_) => ".taza/artifacts/${spec}",
-            }
         } else {
-            return Result.Err("profile '${p.name}': package '${spec}' not found (expected 'name=<sha256>', directory, or .taza/artifacts/<name>)")
+            match Map.get(tools, spec) {
+                Option.Some(tdef) => _ensure_tool!(store, data_dir, tdef, project_root)?,
+                Option.None => {
+                    if Fs.is_dir!(spec) {
+                        match Fs.realpath!(spec) {
+                            Result.Ok(rp) => rp,
+                            Result.Err(_) => spec,
+                        }
+                    } else if Fs.is_dir!(".taza/artifacts/${spec}") {
+                        match Fs.realpath!(".taza/artifacts/${spec}") {
+                            Result.Ok(rp) => rp,
+                            Result.Err(_) => ".taza/artifacts/${spec}",
+                        }
+                    } else {
+                        return Result.Err("profile '${p.name}': package '${spec}' not found (declare [tools.${spec}] in sh2.toml, pass 'name=<sha256>', directory, or .taza/artifacts/<name>)")
+                    }
+                },
+            }
         }
         if Fs.is_dir!("${pkg_root}/bin") {
             bin_dirs = push(bin_dirs, "${pkg_root}/bin")
@@ -149,10 +255,16 @@ fn _resolve_profile_packages!(p: config.ProfileDef) -> Result<([str], [str], [st
     return Result.Ok((bin_dirs, inc_dirs, lib_dirs, pkg_dirs))
 }
 
-// Materialize a profile's runtime closure (symlink/blocker bin dir, store packages, sanitized env, optional isolated HOME/TMPDIR).
-pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str) -> Result<MaterializedClosure, str> {
+// Materialize a profile's runtime closure with [tools.*] resolution from sh2.toml.
+pub fn materialize_closure_with_tools!(
+    data_dir: str,
+    p: config.ProfileDef,
+    host_home: str,
+    tools: Map<str, config.ToolDef>,
+    project_root: str,
+) -> Result<MaterializedClosure, str> {
     let (bin_dir, missing) = _build_bin_closure!(data_dir, p)?
-    let (pkg_bins, pkg_incs, pkg_libs, pkg_cfgs) = _resolve_profile_packages!(p)?
+    let (pkg_bins, pkg_incs, pkg_libs, pkg_cfgs) = _resolve_profile_packages!(data_dir, p, tools, project_root)?
     let host_env = Os.env_all!()
     var final_env = closure_core.filter_env(p, host_env)
 
@@ -233,6 +345,12 @@ pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str)
         max_duration_ms: max_dur_ms,
         ephemeral_root: eph_root,
     })
+}
+
+// Materialize a profile's runtime closure (convenience wrapper without [tools.*] table).
+pub fn materialize_closure!(data_dir: str, p: config.ProfileDef, host_home: str) -> Result<MaterializedClosure, str> {
+    let empty_tools: Map<str, config.ToolDef> = Map.new()
+    return materialize_closure_with_tools!(data_dir, p, host_home, empty_tools, "")
 }
 
 pub fn cleanup_closure!(mc: MaterializedClosure) -> void {
