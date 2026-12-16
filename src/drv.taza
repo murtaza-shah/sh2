@@ -60,27 +60,29 @@ pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
     return Result.Ok(0)
 }
 
-fn _walk_files_rec!(root: str, rel_dir: str, extra_ignore: [str], out_in: [str], limit: i64) -> [str] {
-    if len(out_in) >= limit {
-        return out_in
+fn _walk_files_under!(root: str, rel_dir: str, extra_ignore: [str], limit: i64) -> [str] {
+    let (dir_ignored, scoped_ignore) = drv_core.scope_ignore_patterns(rel_dir, extra_ignore)
+    if dir_ignored {
+        return []
     }
     let dir_path = if rel_dir == "" { root } else { "${root}/${rel_dir}" }
-    let entries = match Fs.read_dir!(dir_path) {
-        Result.Ok(es) => Array.sort_str(es),
-        Result.Err(_) => return out_in,
+    let opts = Fs.walk_options()
+        |> Fs.walk_follow_symlinks(true)
+        |> Fs.walk_ignore_dirs(drv_core.default_skip_dir_names())
+        |> Fs.walk_ignore_patterns(scoped_ignore)
+        |> Fs.walk_max_entries(limit * 2)
+        |> Fs.walk_skip_errors(true)
+    let entries = match Fs.walk_with!(dir_path, opts) {
+        Result.Ok(es) => es,
+        Result.Err(_) => return [],
     }
-    var out = out_in
-    for name in entries {
+    var out: [str] = []
+    for e in entries {
         if len(out) >= limit {
             break
         }
-        let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
-        let full = "${root}/${rel}"
-        if Fs.is_dir!(full) {
-            if !drv_core.should_skip_dir(name, rel, extra_ignore) {
-                out = _walk_files_rec!(root, rel, extra_ignore, out, limit)
-            }
-        } else if Fs.is_file!(full) {
+        if e.kind == Fs.EntryKind.File {
+            let rel = if rel_dir == "" { e.rel_path } else { "${rel_dir}/${e.rel_path}" }
             if !drv_core.is_path_ignored(rel, extra_ignore) {
                 out = push(out, rel)
             }
@@ -90,17 +92,27 @@ fn _walk_files_rec!(root: str, rel_dir: str, extra_ignore: [str], out_in: [str],
 }
 
 fn _list_dir_files!(root: str, rel_dir: str, extra_ignore: [str]) -> [str] {
+    let (dir_ignored, scoped_ignore) = drv_core.scope_ignore_patterns(rel_dir, extra_ignore)
+    if dir_ignored {
+        return []
+    }
     let dir_path = if rel_dir == "" { root } else { "${root}/${rel_dir}" }
-    let entries = match Fs.read_dir!(dir_path) {
-        Result.Ok(es) => Array.sort_str(es),
+    let opts = Fs.walk_options()
+        |> Fs.walk_max_depth(1)
+        |> Fs.walk_follow_symlinks(true)
+        |> Fs.walk_ignore_patterns(scoped_ignore)
+        |> Fs.walk_skip_errors(true)
+    let entries = match Fs.walk_with!(dir_path, opts) {
+        Result.Ok(es) => es,
         Result.Err(_) => return [],
     }
     var out: [str] = []
-    for name in entries {
-        let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
-        let full = "${root}/${rel}"
-        if Fs.is_file!(full) && !drv_core.is_path_ignored(rel, extra_ignore) {
-            out = push(out, rel)
+    for e in entries {
+        if e.kind == Fs.EntryKind.File {
+            let rel = if rel_dir == "" { e.rel_path } else { "${rel_dir}/${e.rel_path}" }
+            if !drv_core.is_path_ignored(rel, extra_ignore) {
+                out = push(out, rel)
+            }
         }
     }
     return out
@@ -141,7 +153,7 @@ pub fn collect_input_files!(root: str, patterns: [str], extra_ignore: [str]) -> 
                 let files = match Map.get(walk_cache, pat) {
                     Option.Some(cached) => cached,
                     Option.None => {
-                        let walked = _walk_files_rec!(root, pat, eff_ignore, [], 12000)
+                        let walked = _walk_files_under!(root, pat, eff_ignore, 12000)
                         walk_cache = Map.set(walk_cache, pat, walked)
                         walked
                     },
@@ -180,7 +192,7 @@ pub fn collect_input_files!(root: str, patterns: [str], extra_ignore: [str]) -> 
         let files = match Map.get(walk_cache, prefix) {
             Option.Some(cached) => cached,
             Option.None => {
-                let walked = _walk_files_rec!(root, prefix, eff_ignore, [], 12000)
+                        let walked = _walk_files_under!(root, prefix, eff_ignore, 12000)
                 walk_cache = Map.set(walk_cache, prefix, walked)
                 walked
             },

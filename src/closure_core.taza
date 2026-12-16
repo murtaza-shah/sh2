@@ -1,4 +1,5 @@
 import std.Array
+import std.Fs
 import std.Map
 import std.Set
 import std.Str
@@ -13,98 +14,9 @@ pub enum BinPolicy {
     Unrestricted,
 }
 
-// Pure glob matcher supporting `*` (within segment / any chars for non-paths), `**` (cross-slash), and `?`.
+// Pure glob matcher delegating to std.Fs.glob_match (*, **, ?, [...], {a,b}).
 pub fn glob_match(pat: str, text: str) -> bool {
-    return _glob_rec(pat, 0, text, 0, 0)
-}
-
-fn _glob_rec(pat: str, pi_in: i64, text: str, ti_in: i64, depth: i64) -> bool {
-    if depth > 64 {
-        return false
-    }
-    let pn = len(pat)
-    let tn = len(text)
-    var pi = pi_in
-    var ti = ti_in
-    while pi < pn {
-        let pb = Str.byte_at(pat, pi)
-        if pb == 42 {
-            // Check for `**`
-            let is_double = pi + 1 < pn && Str.byte_at(pat, pi + 1) == 42
-            if is_double {
-                while pi < pn && Str.byte_at(pat, pi) == 42 {
-                    pi += 1
-                }
-                if pi < pn && Str.byte_at(pat, pi) == 47 {
-                    // `**/` can match zero directories or any prefix ending at `/`
-                    if _glob_rec(pat, pi + 1, text, ti, depth + 1) {
-                        return true
-                    }
-                    var k = ti
-                    while k < tn {
-                        if Str.byte_at(text, k) == 47 {
-                            if _glob_rec(pat, pi + 1, text, k + 1, depth + 1) {
-                                return true
-                            }
-                        }
-                        k += 1
-                    }
-                    return false
-                }
-                if pi == pn {
-                    return true
-                }
-                var k = ti
-                while k <= tn {
-                    if _glob_rec(pat, pi, text, k, depth + 1) {
-                        return true
-                    }
-                    k += 1
-                }
-                return false
-            }
-            // Single `*`: match any chars except `/` (for paths) or any chars (for env names without `/`)
-            pi += 1
-            if pi == pn {
-                var k = ti
-                while k < tn {
-                    if Str.byte_at(text, k) == 47 {
-                        return false
-                    }
-                    k += 1
-                }
-                return true
-            }
-            var k = ti
-            while k <= tn {
-                if _glob_rec(pat, pi, text, k, depth + 1) {
-                    return true
-                }
-                if k < tn && Str.byte_at(text, k) == 47 {
-                    return false
-                }
-                k += 1
-            }
-            return false
-        }
-        if ti >= tn {
-            return false
-        }
-        if pb == 63 {
-            if Str.byte_at(text, ti) == 47 {
-                return false
-            }
-            pi += 1
-            ti += 1
-        } else {
-            if pb != Str.byte_at(text, ti) {
-                return false
-            }
-            pi += 1
-            ti += 1
-        }
-    }
-    return ti == tn
+    return Fs.glob_match(pat, text)
 }
 
 fn _dedupe_concat(a: [str], b: [str]) -> [str] {

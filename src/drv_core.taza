@@ -39,7 +39,7 @@ pub fn normalize_output_path(raw: str) -> str {
 }
 
 pub fn pattern_has_glob(pat: str) -> bool {
-    return Str.contains(pat, "*") || Str.contains(pat, "?")
+    return Str.contains(pat, "*") || Str.contains(pat, "?") || Str.contains(pat, "[") || Str.contains(pat, "{")
 }
 
 // Return the longest leading directory path of a pattern containing no wildcard characters.
@@ -81,8 +81,43 @@ pub fn glob_is_shallow(pat_raw: str) -> bool {
     return seen_wild
 }
 
+pub fn default_skip_dir_names() -> [str] {
+    return [".git", ".sh2", "node_modules", "target", ".venv", "venv", "__pycache__", ".cache"]
+}
+
 pub fn default_skip_dir_name(name: str) -> bool {
     return name == ".git" || name == ".sh2" || name == "node_modules" || name == "target" || name == ".venv" || name == "venv" || name == "__pycache__" || name == ".cache"
+}
+
+// Rewrite root-relative ignore patterns to match entries relative to a static walk prefix `rel_dir`.
+// Returns (true, []) if `rel_dir` itself is ignored.
+pub fn scope_ignore_patterns(rel_dir: str, extra_ignore: [str]) -> (bool, [str]) {
+    let clean_dir = locks_core.normalize_lock_rel(rel_dir)
+    if clean_dir == "" {
+        return (false, extra_ignore)
+    }
+    let segs = Str.split(clean_dir, "/")
+    let base = if len(segs) > 0 { segs[len(segs) - 1] } else { clean_dir }
+    if should_skip_dir(base, clean_dir, extra_ignore) {
+        return (true, [])
+    }
+    let pfx = clean_dir + "/"
+    var scoped: [str] = []
+    for raw_ig in extra_ignore {
+        let ig = locks_core.normalize_lock_rel(raw_ig)
+        if ig == "" {
+            continue
+        }
+        if !Str.contains(ig, "/") || Str.starts_with(ig, "**/") {
+            scoped = push(scoped, ig)
+        } else if Str.starts_with(ig, pfx) {
+            let tail = Str.substr(ig, len(pfx), len(ig) - len(pfx))
+            if tail != "" {
+                scoped = push(scoped, tail)
+            }
+        }
+    }
+    return (false, scoped)
 }
 
 pub fn merge_ignore_lists(a: [str], b: [str]) -> [str] {

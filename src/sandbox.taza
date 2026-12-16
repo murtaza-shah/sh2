@@ -145,71 +145,77 @@ fn _hash_file!(full_path: str, rel_path: str) -> Result<sandbox_core.FileEntry, 
     })
 }
 
-fn _walk_manifest_rec!(root: str, rel_dir: str, include_git: bool, sb_cfg: config.SandboxConfig, max_files: i64, max_bytes: i64, store_blobs: bool, data_dir: str, out_in: Map<str, sandbox_core.FileEntry>, total_bytes_in: i64) -> Result<(Map<str, sandbox_core.FileEntry>, i64), str> {
-    let dir_path = if rel_dir == "" {
-        root
-    } else {
-        root + "/" + rel_dir
-    }
-    let entries = match Fs.read_dir!(dir_path) {
-        Result.Ok(es) => Array.sort_str(es),
-        Result.Err(_) => return Result.Ok((out_in, total_bytes_in)),
-    }
-    var out = out_in
-    var total_bytes = total_bytes_in
-    for name in entries {
-        let rel = if rel_dir == "" {
-            name
-        } else {
-            rel_dir + "/" + name
-        }
-        if sandbox_core.should_ignore_rel(rel, include_git, sb_cfg.symlink_dirs, sb_cfg.ignore) {
-            continue
-        }
-        let full = root + "/" + rel
-        if data_dir != "" && full == data_dir {
-            continue
-        }
-        if Fs.is_dir!(full) {
-            let (next_out, next_bytes) = _walk_manifest_rec!(root, rel, include_git, sb_cfg, max_files, max_bytes, store_blobs, data_dir, out, total_bytes)?
-            out = next_out
-            total_bytes = next_bytes
-        } else if Fs.is_file!(full) {
-            if len(out) >= max_files {
-                return Result.Err("workspace exceeds file limit (${max_files} files); add heavy directories to [sandbox].ignore or symlink_dirs in sh2.toml")
-            }
-            let sz = match Fs.size!(full) {
-                Result.Ok(s) => s,
-                Result.Err(_) => 0,
-            }
-            if max_bytes > 0 && total_bytes + sz > max_bytes {
-                return Result.Err("workspace exceeds size limit (${sb_cfg.max_mb} MB); add heavy directories to [sandbox].ignore or symlink_dirs in sh2.toml")
-            }
-            match _hash_file!(full, rel) {
-                Result.Ok(fe) => {
-                    if store_blobs {
-                        let _ = _store_blob_file!(data_dir, full, fe.hash)?
-                    }
-                    out = Map.set(out, rel, fe)
-                    total_bytes += sz
-                },
-                Result.Err(_) => {},
-            }
-        }
-    }
-    return Result.Ok((out, total_bytes))
-}
-
 // Scan a directory tree into a pure Manifest (optionally storing content-addressed blobs).
 pub fn scan_manifest!(root: str, include_git: bool, sb_cfg: config.SandboxConfig, store_blobs: bool, data_dir: str) -> Result<Map<str, sandbox_core.FileEntry>, str> {
-    let empty: Map<str, sandbox_core.FileEntry> = Map.new()
+    let max_files = 10000
     let max_bytes = if sb_cfg.max_mb > 0 {
         sb_cfg.max_mb * 1024 * 1024
     } else {
         256 * 1024 * 1024
     }
-    let (m, _bytes) = _walk_manifest_rec!(root, "", include_git, sb_cfg, 10000, max_bytes, store_blobs, data_dir, empty, 0)?
-    return Result.Ok(m)
+
+    var ig: [str] = [".DS_Store", ".sh2"]
+    if !include_git {
+        ig = push(ig, ".git")
+    }
+    for sd in sb_cfg.symlink_dirs {
+        if sd != "" {
+            ig = push(ig, sd)
+        }
+    }
+    for x in sb_cfg.ignore {
+        if x != "" {
+            ig = push(ig, x)
+        }
+    }
+    if data_dir != "" && Str.starts_with(data_dir, root + "/") {
+        let rel_dd = Str.substr(data_dir, len(root) + 1, len(data_dir) - len(root) - 1)
+        if rel_dd != "" {
+            ig = push(ig, rel_dd)
+        }
+    }
+
+    let opts = Fs.walk_options()
+        |> Fs.walk_follow_symlinks(true)
+        |> Fs.walk_ignore_patterns(ig)
+        |> Fs.walk_skip_errors(true)
+    let entries = Fs.walk_with!(root, opts)?
+
+    var out: Map<str, sandbox_core.FileEntry> = Map.new()
+    var total_bytes = 0
+    for e in entries {
+        if e.kind != Fs.EntryKind.File {
+            continue
+        }
+        let rel = e.rel_path
+        if sandbox_core.should_ignore_rel(rel, include_git, sb_cfg.symlink_dirs, sb_cfg.ignore) {
+            continue
+        }
+        if data_dir != "" && e.path == data_dir {
+            continue
+        }
+        if len(out) >= max_files {
+            return Result.Err("workspace exceeds file limit (${max_files} files); add heavy directories to [sandbox].ignore or symlink_dirs in sh2.toml")
+        }
+        let sz = match Fs.size!(e.path) {
+            Result.Ok(s) => s,
+            Result.Err(_) => 0,
+        }
+        if max_bytes > 0 && total_bytes + sz > max_bytes {
+            return Result.Err("workspace exceeds size limit (${sb_cfg.max_mb} MB); add heavy directories to [sandbox].ignore or symlink_dirs in sh2.toml")
+        }
+        match _hash_file!(e.path, rel) {
+            Result.Ok(fe) => {
+                if store_blobs {
+                    let _ = _store_blob_file!(data_dir, e.path, fe.hash)?
+                }
+                out = Map.set(out, rel, fe)
+                total_bytes += sz
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return Result.Ok(out)
 }
 
 fn _clone_tree_rec!(src_root: str, dst_root: str, rel_dir: str, sb_cfg: config.SandboxConfig, max_bytes: i64, copied_bytes_in: i64) -> Result<i64, str> {
