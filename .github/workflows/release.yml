@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.13)'
+        description: 'Release tag (e.g. v0.0.14)'
         required: true
-        default: 'v0.0.13'
+        default: 'v0.0.14'
 
 permissions: {}
 
 env:
   TAZA_REPO: murtaza-shah/taza
-  TAZA_RELEASE: v0.0.17
+  TAZA_RELEASE: v0.0.24
 
 jobs:
   build:
@@ -28,13 +28,13 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-            taza_sha256: 6c101f9dda31779b07777646d4eb03d34146aa543b2cc8236ec68eab04a6eb8a
+            taza_sha256: 05c165c59f6291869dcc4510622e69903f1fb113e32350915c6942fd74ecb2ba
           - os: ubuntu-latest
             target: linux-amd64
-            taza_sha256: 96c96c3af017e33e94ac014a5959a9fc097ee83ca24e52ad00a3f9460bc1fac9
+            taza_sha256: 814dd8f4d12bd12bbba974273aef6fdbe936e0e7ee664cb45e7c73b88f549b23
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            taza_sha256: 1f286fef199e0541c022bd15872e174222e6dba5636aa1dcdefa891e3cb665ef
+            taza_sha256: b4888a3ec9abfce534463b3fb99cc4ba0f817078a7ea946f38ed3c4c53d08639
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
