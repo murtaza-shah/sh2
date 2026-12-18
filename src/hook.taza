@@ -256,19 +256,13 @@ pub fn review_lane!(
     let fsum = sandbox_core.format_diff_summary(rep.diff)
     if !showed_semantic {
         lines = push(lines, "  Files:      ${fsum}")
-        var shown = 0
         for ch in rep.diff.changes {
-            if shown >= 15 {
-                lines = push(lines, Term.styled("    ... (+${len(rep.diff.changes) - shown} more)", dim))
-                break
-            }
             let tag = match ch.kind {
                 sandbox_core.ChangeKind.Added => "+",
                 sandbox_core.ChangeKind.Modified => "~",
                 sandbox_core.ChangeKind.Deleted => "-",
             }
             lines = push(lines, "    ${tag} ${ch.rel_path}")
-            shown += 1
         }
     } else {
         lines = push(lines, "  Files:      ${fsum}")

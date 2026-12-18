@@ -1,0 +1,291 @@
+import std.Fs
+import std.Json
+import std.Mcp
+import std.Os
+import std.Str
+import std.Test
+import mcp
+
+fn test_sh2_mcp_in_process_tools_and_sandbox!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-mcp-test-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    let repo = "${tmp}/repo"
+    let data_dir = "${tmp}/data"
+    let db_path = "${tmp}/sh2.db"
+    let _ = Fs.mkdir_all!(repo)
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.write_file!("${repo}/sh2.toml", "[tasks]\nhello = \"echo hi-from-task\"\n")
+    let _ = Fs.write_file!("${repo}/hello.txt", "v1\n")
+    let srv = mcp.build_server!(repo, db_path, data_dir)
+    let sess = Mcp.new_session!()
+    // 1. Initialize & tools/list
+    let init_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(init_r) {
+        Result.Ok(d) => {
+            Test.assert_eq_str!(Json.path_str_or(d, "result.serverInfo.name", ""), "sh2", "server name sh2")
+            Test.assert_eq_str!(Json.path_str_or(d, "result.protocolVersion", ""), "2025-11-25", "protocol version")
+        },
+        Result.Err(e) => Test.fail!("init json: ${e}"),
+    }
+    let list_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(list_r) {
+        Result.Ok(d) => {
+            let tools = Json.array_items(Json.path(d, "result.tools"))
+            Test.assert_eq_i64!(len(tools), 8, "8 coarse sh2 MCP tools")
+            for t in tools {
+                let sch = Json.get(t, "inputSchema")
+                Test.assert_eq_str!(Json.str_or(sch, "type", ""), "object", "tool schema is object")
+                Test.assert_true!(!Json.bool_or(sch, "additionalProperties", true), "additionalProperties is false")
+            }
+        },
+        Result.Err(e) => Test.fail!("list json: ${e}"),
+    }
+    // 2. run_sandboxed: basic echo + strict kernel read_only_fs enforcement (blocks /tmp & cwd by default)
+    let run_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sandboxed\",\"arguments\":{\"command\":\"cat hello.txt && echo sandbox-ok\",\"no_net\":true,\"read_only_fs\":true}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(run_r) {
+        Result.Ok(d) => {
+            let res = Json.get(d, "result")
+            Test.assert_true!(!Mcp.result_is_error(res), "run_sandboxed succeeded")
+            Test.assert_eq_i64!(Json.path_i64_or(res, "structuredContent.exit_code", -1), 0, "exit 0")
+            Test.assert_true!(Str.contains(Json.path_str_or(res, "structuredContent.stdout", ""), "sandbox-ok"), "stdout echoed")
+        },
+        Result.Err(e) => Test.fail!("run json: ${e}"),
+    }
+    let esc_path = "${tmp}/escape-test.txt"
+    let ro_block_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sandboxed\",\"arguments\":{\"command\":\"echo nope > '${esc_path}'\",\"no_net\":true,\"read_only_fs\":true}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(ro_block_r) {
+        Result.Ok(d) => {
+            let res = Json.get(d, "result")
+            Test.assert_true!(!Mcp.result_is_error(res), "ro_block ran")
+            Test.assert_true!(Json.path_i64_or(res, "structuredContent.exit_code", 0) != 0, "read_only_fs blocks writes outside writable_paths by default")
+            Test.assert_true!(!Fs.exists!(esc_path), "escape file was not created")
+        },
+        Result.Err(e) => Test.fail!("ro_block json: ${e}"),
+    }
+    let allow_dir = "${tmp}/writable_ok"
+    let _ = Fs.mkdir_all!(allow_dir)
+    let ro_allow_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sandboxed\",\"arguments\":{\"command\":\"echo ok > '${allow_dir}/ok.txt'\",\"no_net\":true,\"read_only_fs\":true,\"writable_paths\":[\"${allow_dir}\"]}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(ro_allow_r) {
+        Result.Ok(d) => {
+            let res = Json.get(d, "result")
+            Test.assert_eq_i64!(Json.path_i64_or(res, "structuredContent.exit_code", -1), 0, "explicit writable_paths permits targeted write")
+            Test.assert_true!(Fs.exists!("${allow_dir}/ok.txt"), "allowed file created")
+        },
+        Result.Err(e) => Test.fail!("ro_allow json: ${e}"),
+    }
+    // 3. locks: lock hello.txt -> verify run_sandboxed cannot touch it -> unlock
+    let lock_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"locks\",\"arguments\":{\"action\":\"lock\",\"path\":\"hello.txt\",\"reason\":\"protect\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(lock_r) {
+        Result.Ok(d) => Test.assert_true!(!Mcp.result_is_error(Json.get(d, "result")), "lock ok"),
+        Result.Err(e) => Test.fail!("lock json: ${e}"),
+    }
+    let blocked_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sandboxed\",\"arguments\":{\"command\":\"echo hacked > hello.txt\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(blocked_r) {
+        Result.Ok(d) => {
+            let res = Json.get(d, "result")
+            Test.assert_true!(Mcp.result_is_error(res), "locked file edit blocked")
+            Test.assert_true!(Str.contains(Mcp.result_text(res), "file lock"), "mentions file lock")
+        },
+        Result.Err(e) => Test.fail!("blocked json: ${e}"),
+    }
+    let _ = Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"locks\",\"arguments\":{\"action\":\"unlock\",\"path\":\"hello.txt\"}}}")
+    // 4. gen: save -> mutate file -> switch back restores exact v1 bytes
+    let g1_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"gen\",\"arguments\":{\"action\":\"save\",\"label\":\"clean\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    var gen_num = 0
+    match Json.parse(g1_r) {
+        Result.Ok(d) => {
+            gen_num = Json.path_i64_or(d, "result.structuredContent.gen_num", 0)
+            Test.assert_true!(gen_num >= 1, "gen saved")
+        },
+        Result.Err(e) => Test.fail!("gen save json: ${e}"),
+    }
+    let _ = Fs.write_file!("${repo}/hello.txt", "mutated\n")
+    let sw_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"gen\",\"arguments\":{\"action\":\"switch\",\"gen_num\":${gen_num}}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(sw_r) {
+        Result.Ok(d) => Test.assert_true!(!Mcp.result_is_error(Json.get(d, "result")), "gen switch ok"),
+        Result.Err(e) => Test.fail!("gen switch json: ${e}"),
+    }
+    match Fs.read_file!("${repo}/hello.txt") {
+        Result.Ok(txt) => Test.assert_eq_str!(txt, "v1\n", "gen switch restored v1"),
+        Result.Err(e) => Test.fail!("read restored: ${e}"),
+    }
+    // 5. tasks: list + run
+    let task_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"tasks\",\"arguments\":{\"action\":\"run\",\"name\":\"hello\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(task_r) {
+        Result.Ok(d) => {
+            let res = Json.get(d, "result")
+            Test.assert_true!(!Mcp.result_is_error(res), "task run ok")
+            Test.assert_true!(Str.contains(Json.path_str_or(res, "structuredContent.stdout", ""), "hi-from-task"), "task stdout")
+        },
+        Result.Err(e) => Test.fail!("task json: ${e}"),
+    }
+    // 6. interactive sandboxed PTY open -> write -> close
+    let pty_open = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pty\",\"arguments\":{\"action\":\"open\",\"command\":\"cat\",\"wait_ms\":50}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    var sid = ""
+    match Json.parse(pty_open) {
+        Result.Ok(d) => {
+            let res = Json.get(d, "result")
+            Test.assert_true!(!Mcp.result_is_error(res), "pty open ok")
+            sid = Json.path_str_or(res, "structuredContent.session_id", "")
+            Test.assert_true!(sid != "", "got session_id")
+        },
+        Result.Err(e) => Test.fail!("pty open json: ${e}"),
+    }
+    if sid != "" {
+        let pty_w = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"pty\",\"arguments\":{\"action\":\"write\",\"session_id\":\"${sid}\",\"input\":\"ping-pty\\n\",\"wait_ms\":150}}}") {
+            Option.Some(s) => s,
+            Option.None => "",
+        }
+        match Json.parse(pty_w) {
+            Result.Ok(d) => {
+                let out = Json.path_str_or(d, "result.structuredContent.output", "")
+                Test.assert_true!(Str.contains(out, "ping-pty"), "pty echoed ping-pty")
+            },
+            Result.Err(e) => Test.fail!("pty write json: ${e}"),
+        }
+        let pty_c = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"pty\",\"arguments\":{\"action\":\"close\",\"session_id\":\"${sid}\"}}}") {
+            Option.Some(s) => s,
+            Option.None => "",
+        }
+        match Json.parse(pty_c) {
+            Result.Ok(d) => Test.assert_true!(Json.path_bool_or(d, "result.structuredContent.closed", false), "pty closed"),
+            Result.Err(e) => Test.fail!("pty close json: ${e}"),
+        }
+    }
+    // 7. lane create/diff/review/log MUST NOT truncate at tiny 15-file or 40/60-line limits
+    let lane_cmd = "i=1; while [ $i -le 18 ]; do echo file-$i > f_$i.txt; i=$((i+1)); done; j=1; while [ $j -le 75 ]; do echo big-line-$j >> big.txt; j=$((j+1)); done; echo lane-log-tail-ok"
+    let lane_c = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"lane\",\"arguments\":{\"action\":\"create\",\"name\":\"fullcheck\",\"command\":\"${lane_cmd}\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(lane_c) {
+        Result.Ok(d) => Test.assert_true!(!Mcp.result_is_error(Json.get(d, "result")), "lane create ok"),
+        Result.Err(e) => Test.fail!("lane create json: ${e}"),
+    }
+    let lane_d = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"lane\",\"arguments\":{\"action\":\"diff\",\"name\":\"fullcheck\",\"path\":\"big.txt\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(lane_d) {
+        Result.Ok(d) => {
+            let txt = Mcp.result_text(Json.get(d, "result"))
+            Test.assert_true!(Str.contains(txt, "big-line-75"), "lane diff includes line 75 without 40-line cap")
+            Test.assert_true!(!Str.contains(txt, "more lines"), "lane diff did not truncate big.txt")
+        },
+        Result.Err(e) => Test.fail!("lane diff json: ${e}"),
+    }
+    let lane_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"lane\",\"arguments\":{\"action\":\"review\",\"name\":\"fullcheck\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(lane_r) {
+        Result.Ok(d) => {
+            let txt = Mcp.result_text(Json.get(d, "result"))
+            Test.assert_true!(Str.contains(txt, "f_18.txt"), "lane review lists 18th file without 15-file cap")
+            Test.assert_true!(Str.contains(txt, "big.txt"), "lane review lists big.txt")
+        },
+        Result.Err(e) => Test.fail!("lane review json: ${e}"),
+    }
+    let lane_l = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"lane\",\"arguments\":{\"action\":\"log\",\"name\":\"fullcheck\"}}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    match Json.parse(lane_l) {
+        Result.Ok(d) => {
+            let res = Json.get(d, "result")
+            Test.assert_true!(!Mcp.result_is_error(res), "lane log ok")
+            Test.assert_true!(Str.contains(Json.path_str_or(res, "structuredContent.output", ""), "lane-log-tail-ok"), "lane log captured tail")
+        },
+        Result.Err(e) => Test.fail!("lane log json: ${e}"),
+    }
+    let _ = Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"lane\",\"arguments\":{\"action\":\"drop\",\"name\":\"fullcheck\"}}}")
+}
+
+fn test_sh2_mcp_stdio_binary_roundtrip!() -> void {
+    let sh2_bin = "./sh2"
+    if !Fs.is_file!(sh2_bin) {
+        return
+    }
+    let tmp = match Fs.temp_dir!("sh2-mcp-bin-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    let _ = Fs.write_file!("${tmp}/sh2.toml", "[tasks]\nping = \"echo pong\"\n")
+    let client = match Mcp.connect_stdio!(sh2_bin, ["mcp", "--root", tmp, "--db", "${tmp}/sh2.db"]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("connect_stdio sh2 mcp failed: ${e}")
+            return
+        },
+    }
+    defer Mcp.client_close!(client)
+    match Mcp.client_initialize!(client, "test-agent", "1.0") {
+        Result.Ok(init) => Test.assert_eq_str!(Json.path_str_or(init, "serverInfo.name", ""), "sh2", "bin init sh2"),
+        Result.Err(e) => {
+            Test.fail!("bin init failed: ${e}")
+            return
+        },
+    }
+    match Mcp.client_call_tool!(client, "run_sandboxed", "{\"command\":\"echo live-stdio\"}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "bin run_sandboxed ok")
+            Test.assert_true!(Str.contains(Json.path_str_or(res, "structuredContent.stdout", ""), "live-stdio"), "bin stdout clean")
+        },
+        Result.Err(e) => Test.fail!("bin call failed: ${e}"),
+    }
+    match Mcp.client_read_resource!(client, "sh2://config") {
+        Result.Ok(rr) => {
+            let cs = Json.array_items(Json.get(rr, "contents"))
+            Test.assert_eq_i64!(len(cs), 1, "config resource returned")
+            Test.assert_true!(Str.contains(Json.str_or(cs[0], "text", ""), "ping"), "config mentions ping task")
+        },
+        Result.Err(e) => Test.fail!("bin resource failed: ${e}"),
+    }
+}

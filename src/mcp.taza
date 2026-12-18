@@ -1,0 +1,954 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Fs
+import std.Io
+import std.Json
+import std.Map
+import std.Mcp
+import std.Os
+import std.Pty
+import std.Str
+import std.Sync
+import std.Time
+import ansi
+import closure
+import closure_core
+import cockpit
+import config
+import db
+import drv
+import flow
+import gen
+import hook
+import locks
+import locks_core
+import runner
+import sandbox
+import sandbox_core
+
+struct _PtySession {
+    id: str,
+    cmd: str,
+    cwd: str,
+    pty: Pty.Pty,
+    sandboxed: bool,
+    created_at_ms: i64,
+}
+
+struct _McpEnv {
+    cli_root: str,
+    db_path: str,
+    data_dir: str,
+    home: str,
+    conn_cell: Sync.Locked<Option<Db.Db>>,
+    ptys: Sync.Locked<Map<str, _PtySession>>,
+    pty_seq: Sync.Locked<i64>,
+}
+
+fn _open_conn!(env: _McpEnv) -> Result<Db.Db, str> {
+    match Sync.get_lock!(env.conn_cell) {
+        Option.Some(c) => return Result.Ok(c),
+        Option.None => {},
+    }
+    let c = db.open_db!(env.db_path)?
+    let _ = locks.ensure_tables!(c)
+    let _ = sandbox.ensure_tables!(c)
+    let _ = cockpit.ensure_tables!(c)
+    let _ = gen.ensure_tables!(c)
+    let _ = drv.ensure_tables!(c)
+    Sync.set_lock!(env.conn_cell, Option.Some(c))
+    return Result.Ok(c)
+}
+
+fn _resolve_dir!(env: _McpEnv, args: Json.Value) -> Result<str, str> {
+    let explicit = Json.str_or(args, "cwd", "")
+    let alt = if explicit != "" {
+        explicit
+    } else {
+        Json.str_or(args, "project_dir", "")
+    }
+    return Mcp.resolve_workspace_root!(alt, env.cli_root)
+}
+
+fn _project_root(cfg: config.ProjectConfig, cwd: str) -> str {
+    return if cfg.root != "" {
+        cfg.root
+    } else {
+        cwd
+    }
+}
+
+fn _cleanup_all_ptys!(env: _McpEnv) -> void {
+    let sessions = Sync.with_lock!(env.ptys, |m| {
+        let empty: Map<str, _PtySession> = Map.new()
+        (empty, Map.values(m))
+    })
+    for s in sessions {
+        let _ = Pty.signal!(s.pty, Os.Signal.Term)
+        Pty.close!(s.pty)
+    }
+}
+
+fn _parse_signal(raw: str) -> Result<Os.Signal, str> {
+    let up = Str.upper(Str.trim(raw))
+    if up == "INT" || up == "SIGINT" || up == "CTRL_C" {
+        return Result.Ok(Os.Signal.Int)
+    }
+    if up == "TERM" || up == "SIGTERM" {
+        return Result.Ok(Os.Signal.Term)
+    }
+    if up == "KILL" || up == "SIGKILL" {
+        return Result.Ok(Os.Signal.Kill)
+    }
+    if up == "HUP" || up == "SIGHUP" {
+        return Result.Ok(Os.Signal.Hup)
+    }
+    if up == "QUIT" || up == "SIGQUIT" {
+        return Result.Ok(Os.Signal.Quit)
+    }
+    if up == "STOP" || up == "SIGSTOP" {
+        return Result.Ok(Os.Signal.Stop)
+    }
+    if up == "CONT" || up == "SIGCONT" {
+        return Result.Ok(Os.Signal.Cont)
+    }
+    return Result.Err("unsupported signal '${raw}' (expected INT, TERM, KILL, HUP, QUIT, STOP, CONT)")
+}
+
+fn _drain_pty!(p: Pty.Pty, wait_ms: i64, max_bytes: i64) -> Result<(str, bool, Option<i64>), str> {
+    let cap = if max_bytes <= 0 {
+        Mcp.DEFAULT_MAX_OUTPUT_BYTES
+    } else {
+        max_bytes
+    }
+    let deadline = Time.now_ms!() + (if wait_ms < 0 {
+        0
+    } else {
+        wait_ms
+    })
+    var chunks: [str] = []
+    var total = 0
+    var eof = false
+    while true {
+        let rem = deadline - Time.now_ms!()
+        let timeout = if rem > 0 {
+            rem
+        } else {
+            0
+        }
+        match Pty.poll_read!(p, 4096, timeout)? {
+            Pty.ReadEvent.Data(s) => {
+                if total < cap * 2 {
+                    chunks = push(chunks, s)
+                    total += len(s)
+                }
+                if total >= cap * 2 {
+                    break
+                }
+            },
+            Pty.ReadEvent.Timeout => break,
+            Pty.ReadEvent.Eof => {
+                eof = true
+                break
+            },
+        }
+    }
+    var exited_code: Option<i64> = Option.None
+    match Pty.try_wait!(p) {
+        Result.Ok(ws_opt) => match ws_opt {
+            Option.Some(ws) => {
+                exited_code = Option.Some(Pty.exit_code(ws))
+                eof = true
+            },
+            Option.None => {},
+        },
+        Result.Err(_) => {},
+    }
+    let clean = ansi.strip_ansi(Str.join(chunks, ""))
+    return Result.Ok((Mcp.truncate_output(clean, cap), eof, exited_code))
+}
+
+fn _run_proc_with_timeout!(spec: Os.ExecSpec, timeout_ms: i64, max_bytes: i64) -> Result<(i64, str, str, bool, i64), str> {
+    let eff_timeout = if timeout_ms <= 0 {
+        30000
+    } else {
+        timeout_ms
+    }
+    let cap = if max_bytes <= 0 {
+        Mcp.DEFAULT_MAX_OUTPUT_BYTES
+    } else {
+        max_bytes
+    }
+    let started = Time.now_ms!()
+    let p = Os.spawn_proc_with!(spec |> Os.with_piped_stderr)?
+    Os.proc_close_stdin!(p)
+    let done_flag = Sync.locked_new!(false)
+    let timed_out_flag = Sync.locked_new!(false)
+    // Drain stdout and stderr concurrently so OS pipe buffers never deadlock!
+    let out_task = spawn || {
+        var parts: [str] = []
+        var kept = 0
+        while true {
+            match Os.proc_read!(p, 8192) {
+                Result.Ok(chunk_opt) => match chunk_opt {
+                    Option.Some(chunk) => {
+                        if kept < cap * 2 {
+                            parts = push(parts, chunk)
+                            kept += len(chunk)
+                        }
+                    },
+                    Option.None => break,
+                },
+                Result.Err(_) => break,
+            }
+        }
+        return Str.join(parts, "")
+    }
+    let err_task = spawn || {
+        var parts: [str] = []
+        var kept = 0
+        while true {
+            match Os.proc_read_err!(p, 8192) {
+                Result.Ok(chunk_opt) => match chunk_opt {
+                    Option.Some(chunk) => {
+                        if kept < cap * 2 {
+                            parts = push(parts, chunk)
+                            kept += len(chunk)
+                        }
+                    },
+                    Option.None => break,
+                },
+                Result.Err(_) => break,
+            }
+        }
+        return Str.join(parts, "")
+    }
+    let watch_task = spawn || {
+        var elapsed = 0
+        let step = 25
+        while elapsed < eff_timeout {
+            if Sync.get_lock!(done_flag) {
+                return 0
+            }
+            Sync.sleep_ms!(step)
+            elapsed += step
+        }
+        if !Sync.get_lock!(done_flag) {
+            Sync.set_lock!(timed_out_flag, true)
+            Os.proc_kill!(p)
+            Sync.sleep_ms!(100)
+            if !Sync.get_lock!(done_flag) {
+                let _ = Os.proc_signal!(p, Os.Signal.Kill)
+            }
+        }
+        return 0
+    }
+    let raw_out = task_join!(out_task)
+    let raw_err = task_join!(err_task)
+    let exit_code = match Os.proc_wait!(p) {
+        Result.Ok(c) => c,
+        Result.Err(_) => 127,
+    }
+    Sync.set_lock!(done_flag, true)
+    let _ = task_join!(watch_task)
+    let dur = Time.now_ms!() - started
+    let timed_out = Sync.get_lock!(timed_out_flag)
+    return Result.Ok((exit_code, Mcp.truncate_output(ansi.strip_ansi(raw_out), cap), Mcp.truncate_output(ansi.strip_ansi(raw_err), cap), timed_out, dur))
+}
+
+// ==================== TOOL HANDLERS ====================
+fn _tool_run_sandboxed!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let command = Str.trim(Json.get_str(args, "command")?)
+    if command == "" {
+        return Result.Err("command cannot be empty")
+    }
+    let cwd = _resolve_dir!(env, args)?
+    let cfg = runner.load_project_config!(cwd)
+    let root = _project_root(cfg, cwd)
+    let conn = _open_conn!(env)?
+    // Enforce active sh2 FileLocks before executing command.
+    let now_ms = Time.now_ms!()
+    let _ = locks.relock_expired!(conn, env.data_dir, root, now_ms)
+    let active_locks = locks.list_locks!(conn, root)
+    let lock_hits = locks_core.check_cmd_against_locks(active_locks, root, cwd, command, now_ms)
+    if len(lock_hits) > 0 {
+        let hit = lock_hits[0]
+        let why = if hit.1.reason != "" {
+            " (${hit.1.reason})"
+        } else {
+            ""
+        }
+        return Result.Err("blocked by sh2 file lock on '${hit.0}'${why}")
+    }
+    // Enforce sh2.toml [[guard]] policies for agent author.
+    let mutating = ansi.is_mutating_cmd(command)
+    match config.check_guards(cfg, command, "agent", mutating) {
+        config.GuardDecision.Deny(pair) => {
+            return Result.Err("blocked by sh2.toml guard '${pair.0}': ${pair.1}")
+        },
+        config.GuardDecision.Confirm(pair) => {
+            return Result.Err("guard '${pair.0}' requires interactive confirmation: ${pair.1}")
+        },
+        config.GuardDecision.Queue(pair) => {
+            return Result.Err("guard '${pair.0}' requires human approval queue: ${pair.1}")
+        },
+        _ => {},
+    }
+    let profile_name = Str.trim(Json.str_or(args, "profile", ""))
+    let timeout_ms = Json.i64_or(args, "timeout_ms", 30000)
+    let max_bytes = Json.i64_or(args, "max_output_bytes", Mcp.DEFAULT_MAX_OUTPUT_BYTES)
+    let sh_bin = runner.backing_shell!()
+    // Profile-driven hermetic closure execution if profile is specified.
+    if profile_name != "" {
+        let prof = closure_core.resolve_profile(cfg.profiles, profile_name)?
+        let mc = closure.materialize_closure_with_tools!(env.data_dir, prof, env.home, cfg.tools, root)?
+        defer closure.cleanup_closure!(mc)
+        let eff_no_net = Json.bool_or(args, "no_net", prof.no_net)
+        let eff_ro = Json.bool_or(args, "read_only_fs", prof.sandbox_fs)
+        let has_writable = Json.has(args, "writable_paths") && !Json.is_null(Json.get(args, "writable_paths"))
+        var writable = Json.array_strs(Json.get(args, "writable_paths"))
+        if eff_ro && !has_writable {
+            writable = [cwd]
+            if mc.home_dir != "" {
+                writable = push(writable, mc.home_dir)
+            }
+            if mc.tmp_dir != "" {
+                writable = push(writable, mc.tmp_dir)
+            }
+        }
+        let sb = Os.SandboxSpec {
+            ..Os.no_sandbox(),
+            no_net: eff_no_net,
+            read_only_fs: eff_ro,
+            writable_paths: writable,
+        }
+        let eff_timeout = if timeout_ms > 0 {
+            timeout_ms
+        } else if mc.max_duration_ms > 0 {
+            mc.max_duration_ms
+        } else {
+            30000
+        }
+        let spec = Os.cmd(sh_bin, ["-c", command])
+            |> Os.with_cwd(cwd)
+            |> Os.with_clean_env
+            |> Os.with_envs(mc.env_map)
+            |> Os.with_sandbox(sb)
+        let (code, stdout, stderr, timed_out, dur) = _run_proc_with_timeout!(spec, eff_timeout, max_bytes)?
+        let combined = if stderr != "" {
+            if stdout != "" {
+                stdout + "\n" + stderr
+            } else {
+                stderr
+            }
+        } else {
+            stdout
+        }
+        let _ = db.record_run!(conn, "mcp", "agent", cwd, "", command, code, dur, mutating, combined, combined)
+        let body = Json.object([Json.entry("exit_code", Json.encode_i64(code)), Json.entry("duration_ms", Json.encode_i64(dur)), Json.entry("timed_out", Json.encode_bool(timed_out)), Json.entry("profile", Json.encode_str(profile_name)), Json.entry("no_net", Json.encode_bool(eff_no_net)), Json.entry("read_only_fs", Json.encode_bool(eff_ro)), Json.entry("stdout", Json.encode_str(stdout)), Json.entry("stderr", Json.encode_str(stderr))])
+        return Result.Ok(if timed_out {
+            Mcp.error_result("command timed out after ${eff_timeout}ms\n${body}")
+        } else {
+            Mcp.json_result(body)
+        })
+    }
+    // Direct kernel-sandboxed execution (defaults: no_net=true, read_only_fs=false).
+    let no_net = Json.bool_or(args, "no_net", true)
+    let read_only_fs = Json.bool_or(args, "read_only_fs", false)
+    let clean_env = Json.bool_or(args, "clean_env", false)
+    let writable = Json.array_strs(Json.get(args, "writable_paths"))
+    let readable_in = Json.array_strs(Json.get(args, "readable_paths"))
+    let restrict_read = len(readable_in) > 0
+    var readable: [str] = []
+    if restrict_read {
+        readable = Os.system_runtime_paths!()
+        for rp in readable_in {
+            if Str.trim(rp) != "" {
+                readable = push(readable, rp)
+            }
+        }
+    }
+    let sb = Os.SandboxSpec {
+        no_net: no_net,
+        read_only_fs: read_only_fs,
+        writable_paths: writable,
+        restrict_read_fs: restrict_read,
+        readable_paths: readable,
+    }
+    var spec = Os.cmd(sh_bin, ["-c", command]) |> Os.with_cwd(cwd) |> Os.with_sandbox(sb)
+    if clean_env {
+        spec = spec
+            |> Os.with_clean_env
+            |> Os.with_env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            |> Os.with_env("LC_ALL", "C")
+            |> Os.with_env("TZ", "UTC")
+    }
+    let (code, stdout, stderr, timed_out, dur) = _run_proc_with_timeout!(spec, timeout_ms, max_bytes)?
+    let combined = if stderr != "" {
+        if stdout != "" {
+            stdout + "\n" + stderr
+        } else {
+            stderr
+        }
+    } else {
+        stdout
+    }
+    let _ = db.record_run!(conn, "mcp", "agent", cwd, "", command, code, dur, mutating, combined, combined)
+    let body = Json.object([Json.entry("exit_code", Json.encode_i64(code)), Json.entry("duration_ms", Json.encode_i64(dur)), Json.entry("timed_out", Json.encode_bool(timed_out)), Json.entry("no_net", Json.encode_bool(no_net)), Json.entry("read_only_fs", Json.encode_bool(read_only_fs)), Json.entry("restrict_read_fs", Json.encode_bool(restrict_read)), Json.entry("stdout", Json.encode_str(stdout)), Json.entry("stderr", Json.encode_str(stderr))])
+    return Result.Ok(if timed_out {
+        Mcp.error_result("command timed out after ${timeout_ms}ms\n${body}")
+    } else {
+        Mcp.json_result(body)
+    })
+}
+
+fn _tool_pty!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.get_str(args, "action")?))
+    if action == "list" {
+        let items = Sync.read_lock!(env.ptys, |m| {
+            var out: [str] = []
+            for s in Map.values(m) {
+                out = push(out, Json.object([Json.entry("session_id", Json.encode_str(s.id)), Json.entry("pid", Json.encode_i64(Pty.pid(s.pty))), Json.entry("command", Json.encode_str(s.cmd)), Json.entry("cwd", Json.encode_str(s.cwd)), Json.entry("sandboxed", Json.encode_bool(s.sandboxed))]))
+            }
+            out
+        })
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("sessions", Json.array(items))])))
+    }
+    if action == "open" {
+        let command = Str.trim(Json.get_str(args, "command")?)
+        if command == "" {
+            return Result.Err("pty open requires 'command'")
+        }
+        let cwd = _resolve_dir!(env, args)?
+        let cols = Json.i64_or(args, "cols", 100)
+        let rows = Json.i64_or(args, "rows", 30)
+        let no_net = Json.bool_or(args, "no_net", true)
+        let read_only_fs = Json.bool_or(args, "read_only_fs", false)
+        let clean_env = Json.bool_or(args, "clean_env", false)
+        let wait_ms = Json.i64_or(args, "wait_ms", 150)
+        let writable = Json.array_strs(Json.get(args, "writable_paths"))
+        let sb = Os.SandboxSpec {
+            ..Os.no_sandbox(),
+            no_net: no_net,
+            read_only_fs: read_only_fs,
+            writable_paths: writable,
+        }
+        var opts = Pty.default_options()
+            |> Pty.with_size(cols, rows)
+            |> Pty.with_cwd(cwd)
+            |> Pty.with_sandbox(sb)
+        if clean_env {
+            opts = opts
+                |> Pty.with_clean_env
+                |> Pty.with_env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                |> Pty.with_env("TERM", "xterm-256color")
+        }
+        let sh_bin = runner.backing_shell!()
+        let p = Pty.open_with!(sh_bin, ["-c", command], opts)?
+        let sid_num = Sync.update_lock!(env.pty_seq, |n| n + 1)
+        let sid = "pty-${sid_num}"
+        let entry = _PtySession {
+            id: sid,
+            cmd: command,
+            cwd: cwd,
+            pty: p,
+            sandboxed: no_net || read_only_fs,
+            created_at_ms: Time.now_ms!(),
+        }
+        let _ = Sync.update_lock!(env.ptys, |m| Map.set(m, sid, entry))
+        let (out_txt, eof, exit_opt) = _drain_pty!(p, wait_ms, Mcp.DEFAULT_MAX_OUTPUT_BYTES)?
+        var res_entries = [Json.entry("session_id", Json.encode_str(sid)), Json.entry("pid", Json.encode_i64(Pty.pid(p))), Json.entry("sandboxed", Json.encode_bool(no_net || read_only_fs)), Json.entry("eof", Json.encode_bool(eof)), Json.entry("output", Json.encode_str(out_txt))]
+        match exit_opt {
+            Option.Some(ec) => {
+                res_entries = push(res_entries, Json.entry("exit_code", Json.encode_i64(ec)))
+            },
+            Option.None => {},
+        }
+        return Result.Ok(Mcp.json_result(Json.object(res_entries)))
+    }
+    let sid = Str.trim(Json.get_str(args, "session_id")?)
+    let sess = match Sync.read_lock!(env.ptys, |m| Map.get(m, sid)) {
+        Option.Some(s) => s,
+        Option.None => return Result.Err("unknown PTY session_id '${sid}'"),
+    }
+    if action == "write" {
+        let input = Json.get_str(args, "input")?
+        let wait_ms = Json.i64_or(args, "wait_ms", 150)
+        let written = Pty.write!(sess.pty, input)?
+        let (out_txt, eof, exit_opt) = _drain_pty!(sess.pty, wait_ms, Mcp.DEFAULT_MAX_OUTPUT_BYTES)?
+        var res_entries = [Json.entry("session_id", Json.encode_str(sid)), Json.entry("bytes_written", Json.encode_i64(written)), Json.entry("eof", Json.encode_bool(eof)), Json.entry("output", Json.encode_str(out_txt))]
+        match exit_opt {
+            Option.Some(ec) => {
+                res_entries = push(res_entries, Json.entry("exit_code", Json.encode_i64(ec)))
+            },
+            Option.None => {},
+        }
+        return Result.Ok(Mcp.json_result(Json.object(res_entries)))
+    }
+    if action == "read" {
+        let wait_ms = Json.i64_or(args, "wait_ms", 200)
+        let (out_txt, eof, exit_opt) = _drain_pty!(sess.pty, wait_ms, Mcp.DEFAULT_MAX_OUTPUT_BYTES)?
+        var res_entries = [Json.entry("session_id", Json.encode_str(sid)), Json.entry("eof", Json.encode_bool(eof)), Json.entry("output", Json.encode_str(out_txt))]
+        match exit_opt {
+            Option.Some(ec) => {
+                res_entries = push(res_entries, Json.entry("exit_code", Json.encode_i64(ec)))
+            },
+            Option.None => {},
+        }
+        return Result.Ok(Mcp.json_result(Json.object(res_entries)))
+    }
+    if action == "resize" {
+        let cols = Json.i64_or(args, "cols", 100)
+        let rows = Json.i64_or(args, "rows", 30)
+        let _ = Pty.resize!(sess.pty, cols, rows)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("session_id", Json.encode_str(sid)), Json.entry("cols", Json.encode_i64(cols)), Json.entry("rows", Json.encode_i64(rows))])))
+    }
+    if action == "signal" {
+        let sig_name = Json.str_or(args, "signal", "INT")
+        let sig = _parse_signal(sig_name)?
+        let _ = Pty.signal!(sess.pty, sig)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("session_id", Json.encode_str(sid)), Json.entry("signal", Json.encode_str(Str.upper(sig_name)))])))
+    }
+    if action == "close" {
+        let _ = Sync.update_lock!(env.ptys, |m| Map.remove(m, sid))
+        let _ = Pty.signal!(sess.pty, Os.Signal.Term)
+        Pty.close!(sess.pty)
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("session_id", Json.encode_str(sid)), Json.entry("closed", Json.encode_bool(true))])))
+    }
+    return Result.Err("unknown pty action '${action}' (expected open, write, read, resize, signal, close, list)")
+}
+
+fn _tool_tasks!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.str_or(args, "action", "list")))
+    let cwd = _resolve_dir!(env, args)?
+    let cfg = runner.load_project_config!(cwd)
+    let root = _project_root(cfg, cwd)
+    if action == "list" {
+        var task_items: [str] = []
+        for k in Array.sort_str(Map.keys(cfg.tasks)) {
+            let cmd = Map.get_or(cfg.tasks, k, "")
+            let has_drv = match Map.get(cfg.task_defs, k) {
+                Option.Some(td) => len(td.inputs) > 0 || len(td.semantic_inputs) > 0 || len(td.symbol_inputs) > 0,
+                Option.None => false,
+            }
+            task_items = push(task_items, Json.object([Json.entry("name", Json.encode_str(k)), Json.entry("cmd", Json.encode_str(cmd)), Json.entry("cached_derivation", Json.encode_bool(has_drv))]))
+        }
+        var prof_items: [str] = []
+        for pk in Array.sort_str(Map.keys(cfg.profiles)) {
+            match Map.get(cfg.profiles, pk) {
+                Option.Some(p) => {
+                    prof_items = push(prof_items, Json.object([Json.entry("name", Json.encode_str(pk)), Json.entry("no_net", Json.encode_bool(p.no_net)), Json.entry("sandbox_fs", Json.encode_bool(p.sandbox_fs)), Json.entry("pure_env", Json.encode_bool(p.pure_env)), Json.entry("isolate_home", Json.encode_bool(p.isolate_home))]))
+                },
+                Option.None => {},
+            }
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("root", Json.encode_str(root)), Json.entry("tasks", Json.array(task_items)), Json.entry("profiles", Json.array(prof_items))])))
+    }
+    if action == "run" {
+        let name = Str.trim(Json.get_str(args, "name")?)
+        let fresh = Json.bool_or(args, "fresh", false)
+        let extra_args = Str.trim(Json.str_or(args, "args", ""))
+        let cmd_base = match Map.get(cfg.tasks, name) {
+            Option.Some(c) => c,
+            Option.None => return Result.Err("unknown task '${name}' in sh2.toml"),
+        }
+        let full_cmd = if extra_args != "" {
+            "${cmd_base} ${extra_args}"
+        } else {
+            cmd_base
+        }
+        let conn = _open_conn!(env)?
+        match Map.get(cfg.task_defs, name) {
+            Option.Some(td) if len(td.inputs) > 0 || len(td.semantic_inputs) > 0 || len(td.symbol_inputs) > 0 => {
+                var prof_opt: Option<config.ProfileDef> = Option.None
+                if td.profile != "" {
+                    let p = closure_core.resolve_profile(cfg.profiles, td.profile)?
+                    prof_opt = Option.Some(p)
+                }
+                let eff_ignore = cfg.drv.ignore + td.ignore
+                let out = drv.run_derivation_full_with_ignore!(conn, env.data_dir, root, root, env.home, name, full_cmd, td.inputs, td.semantic_inputs, td.symbol_inputs, td.outputs, td.env_keys, prof_opt, fresh, false, td.platform_independent, td.version_cmds, eff_ignore)?
+                return Result.Ok(Mcp.json_result(Json.object([Json.entry("task", Json.encode_str(name)), Json.entry("exit_code", Json.encode_i64(out.run_res.exit_code)), Json.entry("duration_ms", Json.encode_i64(out.run_res.duration_ms)), Json.entry("cache_hit", Json.encode_bool(out.hit)), Json.entry("from_remote", Json.encode_bool(out.from_remote)), Json.entry("drv_hash", Json.encode_str(out.drv_hash)), Json.entry("output", Json.encode_str(Mcp.truncate_output(out.run_res.plain_out, Mcp.DEFAULT_MAX_OUTPUT_BYTES)))])))
+            },
+            _ => {},
+        }
+        let sh_bin = runner.backing_shell!()
+        let spec = Os.cmd(sh_bin, ["-c", full_cmd]) |> Os.with_cwd(root)
+        let (code, stdout, stderr, timed_out, dur) = _run_proc_with_timeout!(spec, 120000, Mcp.DEFAULT_MAX_OUTPUT_BYTES)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("task", Json.encode_str(name)), Json.entry("exit_code", Json.encode_i64(code)), Json.entry("duration_ms", Json.encode_i64(dur)), Json.entry("timed_out", Json.encode_bool(timed_out)), Json.entry("cache_hit", Json.encode_bool(false)), Json.entry("stdout", Json.encode_str(stdout)), Json.entry("stderr", Json.encode_str(stderr))])))
+    }
+    return Result.Err("unknown tasks action '${action}' (expected list or run)")
+}
+
+fn _tool_lane!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.str_or(args, "action", "list")))
+    let conn = _open_conn!(env)?
+    let cwd = _resolve_dir!(env, args)?
+    let cfg = runner.load_project_config!(cwd)
+    let root = _project_root(cfg, cwd)
+    if action == "list" {
+        let rows = cockpit.list_live_lanes!(conn)
+        var items: [str] = []
+        for r in rows {
+            items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("state", Json.encode_str(r.state_name)), Json.entry("profile", Json.encode_str(r.profile_name)), Json.entry("exit_code", Json.encode_i64(r.exit_code)), Json.entry("diff_summary", Json.encode_str(r.diff_summary)), Json.entry("gate_summary", Json.encode_str(r.gate_summary))]))
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("lanes", Json.array(items))])))
+    }
+    let max_bytes_raw = Json.i64_or(args, "max_output_bytes", Mcp.DEFAULT_MAX_OUTPUT_BYTES)
+    let max_bytes = if max_bytes_raw <= 0 {
+        Mcp.DEFAULT_MAX_OUTPUT_BYTES
+    } else if max_bytes_raw > 262144 {
+        262144
+    } else {
+        max_bytes_raw
+    }
+    let name = Str.trim(Json.get_str(args, "name")?)
+    if action == "create" {
+        let profile_name = Str.trim(Json.str_or(args, "profile", ""))
+        let cmd = Str.trim(Json.str_or(args, "command", ""))
+        if cmd == "" {
+            let (row, sb) = cockpit.create_interactive_lane!(conn, env.data_dir, root, cwd, env.home, name, cfg.sandbox, profile_name)?
+            return Result.Ok(Mcp.json_result(Json.object([Json.entry("id", Json.encode_i64(row.id)), Json.entry("name", Json.encode_str(row.name)), Json.entry("sandbox_path", Json.encode_str(sb.sandbox_path)), Json.entry("backend", Json.encode_str(sb.backend)), Json.entry("state", Json.encode_str(row.state_name))])))
+        }
+        var prof_opt: Option<config.ProfileDef> = Option.None
+        if profile_name != "" {
+            let p = closure_core.resolve_profile(cfg.profiles, profile_name)?
+            prof_opt = Option.Some(p)
+        }
+        let (row, tk) = cockpit.spawn_lane_with_profile!(conn, env.db_path, env.data_dir, root, cwd, env.home, name, cmd, cfg.sandbox, prof_opt, false)?
+        let wait_done = Json.bool_or(args, "wait", true)
+        if wait_done {
+            let _ = task_join!(tk)
+        }
+        let updated = match cockpit.find_live_lane!(conn, row.name) {
+            Option.Some(u) => u,
+            Option.None => row,
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("id", Json.encode_i64(updated.id)), Json.entry("name", Json.encode_str(updated.name)), Json.entry("state", Json.encode_str(updated.state_name)), Json.entry("exit_code", Json.encode_i64(updated.exit_code)), Json.entry("diff_summary", Json.encode_str(updated.diff_summary)), Json.entry("gate_summary", Json.encode_str(updated.gate_summary)), Json.entry("output", Json.encode_str(Mcp.truncate_output(updated.stdout_preview, max_bytes)))])))
+    }
+    if action == "review" {
+        let raw_rev = hook.review_lane!(conn, env.data_dir, name, cfg)?
+        return Result.Ok(Mcp.text_result(Mcp.truncate_output(ansi.strip_ansi(raw_rev), max_bytes)))
+    }
+    if action == "log" {
+        let row = match cockpit.find_live_lane!(conn, name) {
+            Option.Some(r) => r,
+            Option.None => return Result.Err("lane '${name}' not found"),
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("id", Json.encode_i64(row.id)), Json.entry("name", Json.encode_str(row.name)), Json.entry("state", Json.encode_str(row.state_name)), Json.entry("exit_code", Json.encode_i64(row.exit_code)), Json.entry("duration_ms", Json.encode_i64(row.duration_ms)), Json.entry("output", Json.encode_str(Mcp.truncate_output(row.stdout_preview, max_bytes)))])))
+    }
+    if action == "diff" {
+        let filter_path = Str.trim(Json.str_or(args, "path", ""))
+        let raw_diff = cockpit.lane_diff_path!(conn, env.data_dir, name, cfg.sandbox, filter_path)?
+        return Result.Ok(Mcp.text_result(Mcp.truncate_output(ansi.strip_ansi(raw_diff), max_bytes)))
+    }
+    if action == "apply" {
+        let force = Json.bool_or(args, "force", false)
+        let (row, outcome) = cockpit.apply_lane_with_profiles!(conn, env.data_dir, name, force, cfg.sandbox, cfg.profiles)?
+        let _ = gen.mint_generation!(conn, env.data_dir, root, "lane:${row.name}", "agent", "lane_apply", cfg.sandbox)
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("name", Json.encode_str(row.name)), Json.entry("applied", Json.encode_bool(true)), Json.entry("undo_id", Json.encode_i64(outcome.undo_id)), Json.entry("summary", Json.encode_str(sandbox_core.format_diff_summary(outcome.diff)))])))
+    }
+    if action == "branch" {
+        let bname = Json.str_or(args, "branch_name", "lane/${name}")
+        let force = Json.bool_or(args, "force", false)
+        let (row, created) = cockpit.branch_lane_with_profiles!(conn, env.data_dir, name, bname, force, cfg.sandbox, cfg.profiles)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("name", Json.encode_str(row.name)), Json.entry("branch", Json.encode_str(created))])))
+    }
+    if action == "reset" {
+        let (row, d) = cockpit.reset_lane!(conn, env.data_dir, name, cfg.sandbox)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("name", Json.encode_str(row.name)), Json.entry("reset", Json.encode_bool(true)), Json.entry("summary", Json.encode_str(sandbox_core.format_diff_summary(d)))])))
+    }
+    if action == "drop" {
+        let row = cockpit.drop_lane!(conn, name)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("name", Json.encode_str(row.name)), Json.entry("dropped", Json.encode_bool(true))])))
+    }
+    return Result.Err("unknown lane action '${action}' (expected list, create, review, diff, log, apply, branch, reset, drop)")
+}
+
+fn _tool_locks!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.str_or(args, "action", "list")))
+    let conn = _open_conn!(env)?
+    let cwd = _resolve_dir!(env, args)?
+    let cfg = runner.load_project_config!(cwd)
+    let root = _project_root(cfg, cwd)
+    let now_ms = Time.now_ms!()
+    if action == "list" {
+        let _ = locks.relock_expired!(conn, env.data_dir, root, now_ms)
+        let lks = locks.list_locks!(conn, root)
+        var items: [str] = []
+        for lk in lks {
+            items = push(items, Json.object([Json.entry("path", Json.encode_str(lk.rel_path)), Json.entry("enforcing", Json.encode_bool(locks_core.is_enforcing(lk, now_ms))), Json.entry("reason", Json.encode_str(lk.reason))]))
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("root", Json.encode_str(root)), Json.entry("locks", Json.array(items))])))
+    }
+    if action == "verify" {
+        let reps = locks.verify_locks!(conn, env.data_dir, root, now_ms)
+        var items: [str] = []
+        var any_bad = false
+        for r in reps {
+            let st_s = match r.state {
+                locks_core.VerifyState.Ok => "ok",
+                locks_core.VerifyState.Relocked => "relocked",
+                locks_core.VerifyState.TempUnlocked(_) => "temp_unlocked",
+                locks_core.VerifyState.Missing => {
+                    any_bad = true
+                    "missing"
+                },
+                locks_core.VerifyState.Tampered => {
+                    any_bad = true
+                    "tampered"
+                },
+            }
+            items = push(items, Json.object([Json.entry("path", Json.encode_str(r.rel_path)), Json.entry("state", Json.encode_str(st_s))]))
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("ok", Json.encode_bool(!any_bad)), Json.entry("results", Json.array(items))])))
+    }
+    let path = Str.trim(Json.get_str(args, "path")?)
+    if action == "lock" {
+        let soft = Json.bool_or(args, "soft", false)
+        let reason = Json.str_or(args, "reason", "")
+        let lk = locks.lock_path!(conn, env.data_dir, root, cwd, path, soft, reason)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("locked", Json.encode_str(lk.rel_path)), Json.entry("reason", Json.encode_str(lk.reason))])))
+    }
+    if action == "unlock" {
+        let for_dur = Str.trim(Json.str_or(args, "for_duration", ""))
+        let for_ms = if for_dur != "" {
+            locks_core.parse_duration_ms(for_dur)?
+        } else {
+            0
+        }
+        let (lk, is_temp) = locks.unlock_path!(conn, root, cwd, path, for_ms)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("unlocked", Json.encode_str(lk.rel_path)), Json.entry("temporary", Json.encode_bool(is_temp))])))
+    }
+    if action == "restore" {
+        let lk = locks.restore_locked_file!(conn, env.data_dir, root, cwd, path)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("restored", Json.encode_str(lk.rel_path))])))
+    }
+    return Result.Err("unknown locks action '${action}' (expected list, verify, lock, unlock, restore)")
+}
+
+fn _tool_gen!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.str_or(args, "action", "list")))
+    let conn = _open_conn!(env)?
+    let cwd = _resolve_dir!(env, args)?
+    let cfg = runner.load_project_config!(cwd)
+    let root = _project_root(cfg, cwd)
+    if action == "list" {
+        let cur = gen.current_gen_num!(conn, root)
+        let rows = gen.list_generations!(conn, root, 30)
+        var items: [str] = []
+        for g in rows {
+            items = push(items, Json.object([Json.entry("gen_num", Json.encode_i64(g.gen_num)), Json.entry("current", Json.encode_bool(g.gen_num == cur)), Json.entry("label", Json.encode_str(g.label)), Json.entry("author", Json.encode_str(g.author)), Json.entry("file_count", Json.encode_i64(g.file_count)), Json.entry("diff_summary", Json.encode_str(g.diff_summary))]))
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("root", Json.encode_str(root)), Json.entry("current_gen", Json.encode_i64(cur)), Json.entry("generations", Json.array(items))])))
+    }
+    if action == "save" {
+        let label = Json.str_or(args, "label", "mcp-checkpoint")
+        let g = gen.mint_generation!(conn, env.data_dir, root, label, "agent", "mcp", cfg.sandbox)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("gen_num", Json.encode_i64(g.gen_num)), Json.entry("label", Json.encode_str(g.label)), Json.entry("file_count", Json.encode_i64(g.file_count)), Json.entry("diff_summary", Json.encode_str(g.diff_summary))])))
+    }
+    if action == "diff" {
+        let gen_a = Json.get_i64(args, "gen_num")?
+        let gen_b = Json.i64_or(args, "compare_gen", 0)
+        let max_bytes_raw = Json.i64_or(args, "max_output_bytes", Mcp.DEFAULT_MAX_OUTPUT_BYTES)
+        let max_bytes = if max_bytes_raw <= 0 {
+            Mcp.DEFAULT_MAX_OUTPUT_BYTES
+        } else if max_bytes_raw > 262144 {
+            262144
+        } else {
+            max_bytes_raw
+        }
+        let raw = gen.diff_generations!(conn, env.data_dir, root, gen_a, gen_b, cfg.sandbox)?
+        return Result.Ok(Mcp.text_result(Mcp.truncate_output(ansi.strip_ansi(raw), max_bytes)))
+    }
+    if action == "switch" {
+        let target = Json.get_i64(args, "gen_num")?
+        let force = Json.bool_or(args, "force", false)
+        let out = gen.switch_generation!(conn, env.data_dir, root, target, force, cfg.sandbox)?
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("target_gen", Json.encode_i64(out.target_gen)), Json.entry("auto_saved_gen", Json.encode_i64(out.auto_saved_gen)), Json.entry("summary", Json.encode_str(sandbox_core.format_diff_summary(out.diff)))])))
+    }
+    return Result.Err("unknown gen action '${action}' (expected list, save, diff, switch)")
+}
+
+fn _tool_flow!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.str_or(args, "action", "list")))
+    let conn = _open_conn!(env)?
+    let cwd = _resolve_dir!(env, args)?
+    let cfg = runner.load_project_config!(cwd)
+    if action == "list" {
+        var defs: [str] = []
+        for f in cfg.flows {
+            defs = push(defs, Json.object([Json.entry("name", Json.encode_str(f.name)), Json.entry("steps", Json.encode_i64(len(f.steps)))]))
+        }
+        let runs = flow.recent_flows!(conn, 30)
+        var run_items: [str] = []
+        for r in runs {
+            run_items = push(run_items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("target", Json.encode_str(r.target)), Json.entry("state", Json.encode_str(r.state_name)), Json.entry("is_done", Json.encode_bool(r.is_done))]))
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("defined_flows", Json.array(defs)), Json.entry("runs", Json.array(run_items))])))
+    }
+    let fid = Json.get_i64(args, "flow_id")?
+    let run = match flow.load_flow_row!(conn, fid) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("flow run #${fid} not found"),
+    }
+    if action == "graph" || action == "status" {
+        let graph = flow.render_flow_graph(run.snapshot_json, run.state_name)
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("id", Json.encode_i64(run.id)), Json.entry("name", Json.encode_str(run.name)), Json.entry("state", Json.encode_str(run.state_name)), Json.entry("is_done", Json.encode_bool(run.is_done)), Json.entry("graph", Json.encode_str(graph))])))
+    }
+    return Result.Err("unknown flow action '${action}' (expected list, status, graph)")
+}
+
+fn _tool_history!(env: _McpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.str_or(args, "action", "recent")))
+    let conn = _open_conn!(env)?
+    if action == "recent" {
+        let limit = Json.i64_or(args, "limit", 20)
+        let capped = if limit <= 0 {
+            20
+        } else if limit > 100 {
+            100
+        } else {
+            limit
+        }
+        let runs = db.recent_runs!(conn, capped)
+        var items: [str] = []
+        for r in runs {
+            items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("author", Json.encode_str(r.author_kind)), Json.entry("cwd", Json.encode_str(r.cwd)), Json.entry("cmd", Json.encode_str(r.cmd)), Json.entry("exit_code", Json.encode_i64(r.exit_code)), Json.entry("duration_ms", Json.encode_i64(r.duration_ms))]))
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("runs", Json.array(items))])))
+    }
+    if action == "sql" {
+        let query = Str.trim(Json.get_str(args, "query")?)
+        let tsv = db.query_tsv!(conn, query)?
+        return Result.Ok(Mcp.text_result(Mcp.truncate_output(tsv, Mcp.DEFAULT_MAX_OUTPUT_BYTES)))
+    }
+    return Result.Err("unknown history action '${action}' (expected recent or sql)")
+}
+
+// ==================== SERVER CONSTRUCTION & CLI ENTRY ====================
+// Build the sh2 MCP Server instance (zero heavy I/O until first tool call).
+pub fn build_server!(cli_root: str, db_path: str, data_dir: str) -> Mcp.Server {
+    let home = match Os.home_dir!() {
+        Option.Some(h) => h,
+        Option.None => "",
+    }
+    let empty_conn: Option<Db.Db> = Option.None
+    let empty_ptys: Map<str, _PtySession> = Map.new()
+    let env = _McpEnv {
+        cli_root: cli_root,
+        db_path: db_path,
+        data_dir: data_dir,
+        home: home,
+        conn_cell: Sync.locked_new!(empty_conn),
+        ptys: Sync.locked_new!(empty_ptys),
+        pty_seq: Sync.locked_new!(0),
+    }
+    let ro = Mcp.annotations() |> Mcp.read_only_hint(true) |> Mcp.idempotent_hint(true)
+    let mut_ann = Mcp.annotations() |> Mcp.destructive_hint(true)
+    let run_schema = Mcp.object_schema([Mcp.prop_str("command", "Shell command to execute inside the kernel sandbox.", true), Mcp.prop_str("cwd", "Working directory (defaults to configured --root or project cwd).", false), Mcp.prop_str("profile", "Optional named [profiles.<name>] from sh2.toml.", false), Mcp.prop_bool("no_net", "Block all network access at kernel level (default: true).", false), Mcp.prop_bool("read_only_fs", "Make filesystem read-only except writable_paths (default: false).", false), Mcp.prop_str_array("writable_paths", "Paths allowed for writes when read_only_fs is true (default: [] — strictly read-only).", false), Mcp.prop_str_array("readable_paths", "Optional read allowlist (hides ~/.ssh, ~/.aws, etc.; system runtime dirs included automatically).", false), Mcp.prop_bool("clean_env", "Clear inherited environment variables (default: false).", false), Mcp.prop_int("timeout_ms", "Command timeout in milliseconds (default: 30000).", false), Mcp.prop_int("max_output_bytes", "Max stdout/stderr bytes returned (default: 32768).", false)])
+    let pty_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "PTY lifecycle action.", ["open", "write", "read", "resize", "signal", "close", "list"], true), Mcp.prop_str("session_id", "Target session ID (required for write, read, resize, signal, close).", false), Mcp.prop_str("command", "Shell command to launch inside the PTY (required for open).", false), Mcp.prop_str("input", "Raw bytes/keystrokes to write to the PTY (required for write; include \\n to submit).", false), Mcp.prop_str("cwd", "Working directory for open.", false), Mcp.prop_int("cols", "Terminal columns (default: 100).", false), Mcp.prop_int("rows", "Terminal rows (default: 30).", false), Mcp.prop_bool("no_net", "Kernel network isolation for open (default: true).", false), Mcp.prop_bool("read_only_fs", "Kernel read-only FS for open (default: false).", false), Mcp.prop_str_array("writable_paths", "Paths allowed for writes when read_only_fs is true (default: [] — strictly read-only).", false), Mcp.prop_bool("clean_env", "Clear inherited env on open (default: false).", false), Mcp.prop_int("wait_ms", "Milliseconds to wait for PTY output (default: 150-200).", false), Mcp.prop_str("signal", "POSIX signal name for signal action (INT, TERM, KILL, HUP, QUIT, STOP, CONT).", false)])
+    let tasks_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "List or run sh2.toml tasks and profiles.", ["list", "run"], true), Mcp.prop_str("name", "Task name from [tasks] in sh2.toml (required for run).", false), Mcp.prop_str("args", "Optional extra arguments appended to the task command.", false), Mcp.prop_bool("fresh", "Bypass derivation cache for run (default: false).", false), Mcp.prop_str("cwd", "Workspace directory.", false)])
+    let lane_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "Isolated worktree/copy lane action.", ["list", "create", "review", "diff", "log", "apply", "branch", "reset", "drop"], true), Mcp.prop_str("name", "Lane name (required except for list).", false), Mcp.prop_str("command", "Optional command to run inside the isolated lane on create.", false), Mcp.prop_str("profile", "Optional sh2.toml profile for create.", false), Mcp.prop_bool("wait", "Wait for lane command to finish on create (default: true).", false), Mcp.prop_str("path", "Optional relative file/prefix filter for diff.", false), Mcp.prop_str("branch_name", "Target git branch name for branch action.", false), Mcp.prop_bool("force", "Override conflict/profile checks on apply/branch (default: false).", false), Mcp.prop_int("max_output_bytes", "Max output bytes returned for review/diff/log/create (default: 32768, max: 262144).", false), Mcp.prop_str("cwd", "Workspace directory.", false)])
+    let locks_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "Agent file lock action.", ["list", "verify", "lock", "unlock", "restore"], true), Mcp.prop_str("path", "Relative or absolute path (required for lock, unlock, restore).", false), Mcp.prop_str("reason", "Optional lock reason.", false), Mcp.prop_bool("soft", "Skip chmod 0444 when locking (default: false).", false), Mcp.prop_str("for_duration", "Temporary unlock duration e.g. '15m' (auto-relocks).", false), Mcp.prop_str("cwd", "Workspace directory.", false)])
+    let gen_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "Immutable workspace generation action.", ["list", "save", "diff", "switch"], true), Mcp.prop_str("label", "Checkpoint label for save.", false), Mcp.prop_int("gen_num", "Generation number (required for diff and switch).", false), Mcp.prop_int("compare_gen", "Second generation number for diff (0 = live working tree).", false), Mcp.prop_bool("force", "Bypass lock checks on switch (default: false).", false), Mcp.prop_int("max_output_bytes", "Max output bytes returned for diff (default: 32768, max: 262144).", false), Mcp.prop_str("cwd", "Workspace directory.", false)])
+    let flow_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "Inspect sh2.toml state-machine workflows.", ["list", "status", "graph"], true), Mcp.prop_int("flow_id", "Flow run ID (required for status and graph).", false), Mcp.prop_str("cwd", "Workspace directory.", false)])
+    let history_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "Query recent sh2 command runs or run read-only SELECT SQL over sh2.db.", ["recent", "sql"], true), Mcp.prop_int("limit", "Max rows for recent (default: 20, max: 100).", false), Mcp.prop_str("query", "Read-only SELECT SQL query over sh2.db (required for sql).", false)])
+    return Mcp.server("sh2", "0.0.13")
+        |> Mcp.with_instructions("Kernel-sandboxed command execution (Linux Landlock/userns, macOS Seatbelt), interactive sandboxed PTYs, isolated worktree lanes, file locks, and immutable workspace generations. Prefer run_sandboxed (no_net=true by default) or gen(save) before risky edits.")
+        |> Mcp.with_on_shutdown(|| => {
+            _cleanup_all_ptys!(env)
+        })
+        |> Mcp.tool_annotated("run_sandboxed", "Run a shell command inside a kernel-enforced sandbox (network/FS isolation, timeout, lock & guard enforcement).", run_schema, mut_ann, |a| => {
+            _tool_run_sandboxed!(env, a)
+        })
+        |> Mcp.tool_annotated("pty", "Manage persistent kernel-sandboxed interactive PTY sessions (REPLs, debuggers, TUI CLIs).", pty_schema, mut_ann, |a| => {
+            _tool_pty!(env, a)
+        })
+        |> Mcp.tool_annotated("tasks", "List or run sh2.toml tasks and profiles (with input-addressed derivation caching when configured).", tasks_schema, mut_ann, |a| => {
+            _tool_tasks!(env, a)
+        })
+        |> Mcp.tool_annotated("lane", "Create, review, diff, log, apply, branch, reset, or drop isolated git-worktree/copy workspaces.", lane_schema, mut_ann, |a| => {
+            _tool_lane!(env, a)
+        })
+        |> Mcp.tool_annotated("locks", "Inspect, verify, lock, temporarily unlock, or restore sh2 agent file locks.", locks_schema, mut_ann, |a| => {
+            _tool_locks!(env, a)
+        })
+        |> Mcp.tool_annotated("gen", "Create, inspect, diff, or non-destructively switch immutable workspace generations.", gen_schema, mut_ann, |a| => {
+            _tool_gen!(env, a)
+        })
+        |> Mcp.tool_annotated("flow", "List and inspect crash-proof sh2.toml workflow state machines.", flow_schema, ro, |a| => {
+            _tool_flow!(env, a)
+        })
+        |> Mcp.tool_annotated("history", "Query recent sh2 runs or execute read-only SELECT SQL over sh2.db.", history_schema, ro, |a| => {
+            _tool_history!(env, a)
+        })
+        |> Mcp.resource("sh2://config", "Workspace sh2.toml Summary", "Tasks, profiles, guards, and flows configured in sh2.toml", "application/json", || => {
+            let cwd = Mcp.resolve_workspace_root!("", env.cli_root)?
+            let cfg = runner.load_project_config!(cwd)
+            let root = _project_root(cfg, cwd)
+            var tnames: [str] = []
+            for k in Array.sort_str(Map.keys(cfg.tasks)) {
+                tnames = push(tnames, Json.encode_str(k))
+            }
+            var pnames: [str] = []
+            for k in Array.sort_str(Map.keys(cfg.profiles)) {
+                pnames = push(pnames, Json.encode_str(k))
+            }
+            Result.Ok(Json.object([Json.entry("root", Json.encode_str(root)), Json.entry("tasks", Json.array(tnames)), Json.entry("profiles", Json.array(pnames)), Json.entry("guard_count", Json.encode_i64(len(cfg.guards))), Json.entry("flow_count", Json.encode_i64(len(cfg.flows)))]))
+        })
+        |> Mcp.resource("sh2://locks", "Active File Locks", "Active sh2 agent file locks for the workspace", "application/json", || => {
+            let cwd = Mcp.resolve_workspace_root!("", env.cli_root)?
+            let cfg = runner.load_project_config!(cwd)
+            let root = _project_root(cfg, cwd)
+            let conn = _open_conn!(env)?
+            let now_ms = Time.now_ms!()
+            let lks = locks.list_locks!(conn, root)
+            var items: [str] = []
+            for lk in lks {
+                items = push(items, Json.object([Json.entry("path", Json.encode_str(lk.rel_path)), Json.entry("enforcing", Json.encode_bool(locks_core.is_enforcing(lk, now_ms))), Json.entry("reason", Json.encode_str(lk.reason))]))
+            }
+            Result.Ok(Json.object([Json.entry("root", Json.encode_str(root)), Json.entry("locks", Json.array(items))]))
+        })
+}
+
+// Parse `sh2 mcp [--root <dir>] [--db <path>]` arguments and run the stdio MCP server loop.
+pub fn run_mcp_cli!(args: [str], default_db_path: str, data_dir: str) -> i64 {
+    var cli_root = ""
+    var db_path = default_db_path
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("usage: sh2 mcp [--root <dir>] [--db <path>]")
+            Io.println!("")
+            Io.println!("Start the sh2 Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.")
+            Io.println!("Exposes kernel-sandboxed command execution, sandboxed PTYs, lanes, locks, tasks, and generations.")
+            return 0
+        }
+        if (a == "--root" || a == "-C") && i + 1 < len(args) {
+            cli_root = args[i + 1]
+            i += 2
+            continue
+        }
+        if Str.starts_with(a, "--root=") {
+            cli_root = Str.substr(a, 7, len(a) - 7)
+            i += 1
+            continue
+        }
+        if a == "--db" && i + 1 < len(args) {
+            db_path = args[i + 1]
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let srv = build_server!(cli_root, db_path, data_dir)
+    return match Mcp.serve_stdio!(srv) {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            Io.eprintln!("sh2 mcp error: ${e}")
+            1
+        },
+    }
+}

@@ -32,6 +32,7 @@ import jobs_core
 import lenses
 import locks
 import locks_core
+import mcp
 import par
 import pipe
 import runner
@@ -1723,13 +1724,18 @@ fn _handle_lane_cmd!(st: ShellState, head_raw: str, toks: [str]) -> ShellState {
     }
     if sub == "diff" {
         if len(toks) < 3 {
-            Io.eprintln!("usage: :lane diff <name|id>")
+            Io.eprintln!("usage: :lane diff <name|id> [path]")
             return ShellState {
                 ..st,
                 last_status: 1,
             }
         }
-        match cockpit.lane_diff!(st.conn, st.data_dir, toks[2], st.cfg.sandbox) {
+        let fpath = if len(toks) >= 4 {
+            toks[3]
+        } else {
+            ""
+        }
+        match cockpit.lane_diff_path!(st.conn, st.data_dir, toks[2], st.cfg.sandbox, fpath) {
             Result.Ok(d) => {
                 Io.println!(d)
                 return ShellState {
@@ -4327,6 +4333,11 @@ fn main!() -> i64 {
     var db_path = db.default_db_path!()
     var tape_path = db.default_tape_path!()
     var data_dir = sandbox.default_data_dir!()
+
+    // Direct MCP server mode: `sh2 mcp [--root <dir>] [--db <path>]` (lazy DB open, <20ms initialize)
+    if len(args) >= 2 && args[1] == "mcp" {
+        return mcp.run_mcp_cli!(args, db_path, data_dir)
+    }
 
     // Direct CLI subcommands: `sh2 lock|unlock|locks|with|profile|profiles|gen|gens|hook ...`
     if len(args) >= 2 && (args[1] == "lock" || args[1] == "unlock" || args[1] == "locks" || args[1] == "with" || args[1] == "profile" || args[1] == "profiles" || args[1] == "gen" || args[1] == "gens" || args[1] == "hook") {

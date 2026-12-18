@@ -135,7 +135,7 @@ fn _finish_lane_in_db!(db_path: str, data_dir: str, lane_id: i64, lane_name: str
                         Option.Some(m) => cockpit_core.LaneLifecycle.save(m),
                         Option.None => row.lifecycle_json,
                     }
-                    let preview = ansi.cap_bytes(res.plain_out, 65536)
+                    let preview = ansi.cap_tail_bytes(res.plain_out, 262144)
                     let code = eff_code
                     let dur = res.duration_ms
                     let now = Time.now_ms!()
@@ -327,14 +327,19 @@ pub fn reset_lane!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.S
     return Result.Ok((row, diff))
 }
 
-// Compute live colored diff for a lane's sandbox.
-pub fn lane_diff!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.SandboxConfig) -> Result<str, str> {
+// Compute live colored diff for a lane's sandbox (optionally filtered to a relative path prefix).
+pub fn lane_diff_path!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.SandboxConfig, filter_path: str) -> Result<str, str> {
     let row = match find_live_lane!(conn, name_or_id) {
         Option.Some(r) => r,
         Option.None => return Result.Err("lane '${name_or_id}' not found"),
     }
     let rep = sandbox.sandbox_status!(conn, data_dir, row.sandbox_name, false, sb_cfg)?
-    return Result.Ok(sandbox.render_sandbox_diff!(data_dir, rep.session.sandbox_path, rep.diff, ""))
+    return Result.Ok(sandbox.render_sandbox_diff!(data_dir, rep.session.sandbox_path, rep.diff, filter_path))
+}
+
+// Compute live colored diff for a lane's sandbox.
+pub fn lane_diff!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.SandboxConfig) -> Result<str, str> {
+    return lane_diff_path!(conn, data_dir, name_or_id, sb_cfg, "")
 }
 
 fn _check_lane_profile_policy!(conn: Db.Db, data_dir: str, row: LaneRun, force: bool, sb_cfg: config.SandboxConfig, profiles: Map<str, config.ProfileDef>) -> Result<bool, str> {

@@ -868,18 +868,8 @@ pub fn render_sandbox_diff!(data_dir: str, sandbox_path: str, diff: sandbox_core
                             lines = push(lines, Term.styled("  (binary file, ${len(txt)} bytes)", dim))
                         } else {
                             let ls = pipe.to_lines(txt)
-                            let lim = if len(ls) > 40 {
-                                40
-                            } else {
-                                len(ls)
-                            }
-                            var i = 0
-                            while i < lim {
-                                lines = push(lines, Term.styled("+ " + ls[i], grn))
-                                i += 1
-                            }
-                            if len(ls) > 40 {
-                                lines = push(lines, Term.styled("  ... (+${len(ls) - 40} more lines)", dim))
+                            for ln in ls {
+                                lines = push(lines, Term.styled("+ " + ln, grn))
                             }
                         }
                     },
@@ -896,18 +886,8 @@ pub fn render_sandbox_diff!(data_dir: str, sandbox_path: str, diff: sandbox_core
                                     lines = push(lines, Term.styled("  (binary file, ${oe.size} bytes)", dim))
                                 } else {
                                     let ls = pipe.to_lines(txt)
-                                    let lim = if len(ls) > 40 {
-                                        40
-                                    } else {
-                                        len(ls)
-                                    }
-                                    var i = 0
-                                    while i < lim {
-                                        lines = push(lines, Term.styled("- " + ls[i], red))
-                                        i += 1
-                                    }
-                                    if len(ls) > 40 {
-                                        lines = push(lines, Term.styled("  ... (+${len(ls) - 40} more lines)", dim))
+                                    for ln in ls {
+                                        lines = push(lines, Term.styled("- " + ln, red))
                                     }
                                 }
                             },
@@ -935,14 +915,7 @@ pub fn render_sandbox_diff!(data_dir: str, sandbox_path: str, diff: sandbox_core
                 } else {
                     let d = pipe.diff_lines(old_txt, new_txt)
                     let dls = pipe.to_lines(d)
-                    let lim = if len(dls) > 60 {
-                        60
-                    } else {
-                        len(dls)
-                    }
-                    var i = 0
-                    while i < lim {
-                        let dl = dls[i]
+                    for dl in dls {
                         if Str.starts_with(dl, "+ ") {
                             lines = push(lines, Term.styled(dl, grn))
                         } else if Str.starts_with(dl, "- ") {
@@ -950,10 +923,6 @@ pub fn render_sandbox_diff!(data_dir: str, sandbox_path: str, diff: sandbox_core
                         } else {
                             lines = push(lines, dl)
                         }
-                        i += 1
-                    }
-                    if len(dls) > 60 {
-                        lines = push(lines, Term.styled("  ... (+${len(dls) - 60} more diff lines)", dim))
                     }
                 }
             },

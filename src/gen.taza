@@ -381,10 +381,7 @@ pub fn diff_generations!(
                     }
                 }
                 let dl = pipe.to_lines(pipe.diff_lines(old_txt, new_txt))
-                var i = 0
-                let lim = if len(dl) > 50 { 50 } else { len(dl) }
-                while i < lim {
-                    let s = dl[i]
+                for s in dl {
                     if Str.starts_with(s, "+ ") {
                         lines = push(lines, Term.styled(s, grn))
                     } else if Str.starts_with(s, "- ") {
@@ -392,7 +389,6 @@ pub fn diff_generations!(
                     } else {
                         lines = push(lines, s)
                     }
-                    i += 1
                 }
             },
         }
