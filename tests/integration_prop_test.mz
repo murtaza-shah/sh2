@@ -1,0 +1,365 @@
+import std.Conv
+import std.Db
+import std.Fs
+import std.Http
+import std.Json
+import std.Map
+import std.Os
+import std.Prop
+import std.Str
+import std.Test
+import complete
+import config
+import db
+import flow
+import par
+import pipe
+import runner
+import tape
+import web
+
+fn _must_open_db!(path: str) -> Db.Db {
+    match db.open_db!(path) {
+        Result.Ok(c) => return c,
+        Result.Err(e) => {
+            Prop.panic("open_db failed: ${e}")
+            return _must_open_db!(path)
+        },
+    }
+}
+
+// Property test for db.sql_over_text! materializing arbitrary tabular text into table `_`
+fn test_prop_db_sql_over_text!() -> void {
+    let word_g = Prop.str_lower(1, 6)
+    let row_g = Prop.zip2(word_g, Prop.int_range(0, 999)) |> Prop.map(|p| "${p.0} ${p.1}")
+    Prop.for_all!("sql_over_text materializes exact row count and c0/c1 columns", Prop.array_of(row_g, 0, 12), |rows| => {
+        let input = if len(rows) == 0 {
+            ""
+        } else {
+            Str.join(rows, "\n") + "\n"
+        }
+        let cnt_ok = match db.sql_over_text!(input, "SELECT count(*) FROM _") {
+            Result.Ok(out) => Str.trim(out) == Conv.i64_to_str(len(rows)),
+            Result.Err(_) => false,
+        }
+        if !cnt_ok {
+            return false
+        }
+        if len(rows) == 0 {
+            return true
+        }
+        return match db.sql_over_text!(input, "SELECT line_no, c0, c1 FROM _ ORDER BY line_no ASC") {
+            Result.Ok(tsv) => {
+                let out_lines = pipe.to_lines(tsv)
+                if len(out_lines) != len(rows) {
+                    return false
+                }
+                for i in len(rows) {
+                    let toks = pipe.tokenize(rows[i])
+                    let expected = "${i + 1}\t${toks[0]}\t${toks[1]}"
+                    if out_lines[i] != expected {
+                        return false
+                    }
+                }
+                true
+            },
+            Result.Err(_) => false,
+        }
+    })
+}
+
+// Property test for complete.complete_input! cursor bounds and context-aware completions
+fn test_prop_complete_input!() -> void {
+    let conn = _must_open_db!(":memory:")
+    let json_body = "{\"user\":{\"name\":\"ada\",\"nick\":\"a\"},\"items\":[{\"id\":1},{\"id\":2}]}"
+    let _ = db.record_run!(conn, "s1", "human", "/repo", "main", "curl api", 0, 5, false, json_body, json_body)
+    let toml = "[tasks]\nbuild = \"maza build\"\ntest = \"maza test\"\n[flows.deploy]\n[[flows.deploy.step]]\nname = \"s1\"\ncmd = \"true\"\n"
+    let cfg = config.parse_config("/repo", toml)
+    let aliases = Map.set(Map.new(), "ll", "ls -la")
+    let prompt_g = Prop.one_of_vals(["@last |> gr", "@last |> json .user.n", "@last |> json .items.", ":help f", ":cache s", ":web st", ":flow st", ":flow start d", ":bu", "ll"])
+    Prop.for_all!("complete_input! preserves cursor bounds and returns valid prefix matches", prompt_g, |buf| => {
+        let res = complete.complete_input!(conn, buf, len(buf), "/tmp", cfg, aliases)
+        if res.cursor < 0 || res.cursor > len(res.buf) {
+            return false
+        }
+        return len(res.buf) >= len(buf) || len(res.candidates) > 0
+    })
+    // Exact assertions for key completion contexts
+    let r_json = complete.complete_input!(conn, "@last |> json .user.n", 21, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_json.candidates, [".user.name", ".user.nick"], "json key completion")
+    let r_flow = complete.complete_input!(conn, ":flow start dep", 15, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_flow.buf, ":flow start deploy ", "flow name unique completion")
+    let _ = flow.start_flow!(conn, cfg.flows[0], cfg.tasks, [])
+    let r_flow_rm = complete.complete_input!(conn, ":flow rm ", 9, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_flow_rm.buf, ":flow rm 1 ", "flow rm completes persisted flow id")
+    let r_flow_force = complete.complete_input!(conn, ":flow rm --f", 12, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_flow_force.buf, ":flow rm --force ", "flow rm completes --force flag")
+    let r_task = complete.complete_input!(conn, ":bui", 4, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_task.buf, ":build ", "task unique completion")
+}
+
+// Integration tests for runner.load_project_config!, run_captured!, run_cached!, and par.run_par!
+fn test_runner_and_par_integration!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-integ-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    // 1. load_project_config! walks upward from nested subdirs to find sh2.toml
+    let nested = tmp + "/a/b/c"
+    let _ = Fs.mkdir_all!(nested)
+    let _ = Fs.write_file!(tmp + "/sh2.toml", "[env]\nMY_KEY = \"val42\"\n[tasks]\nhello = \"echo hi\"\n")
+    let cfg = runner.load_project_config!(nested)
+    Test.assert_eq!(cfg.root, tmp, "load_project_config walks up to root")
+    Test.assert_eq!(Map.get(cfg.env, "MY_KEY"), Option.Some("val42"), "env loaded from parent sh2.toml")
+    Test.assert_eq!(Map.get(cfg.tasks, "hello"), Option.Some("echo hi"), "tasks loaded from parent sh2.toml")
+    // 2. run_captured! captures stdout cleanly
+    match runner.run_captured!("printf 'alpha\\nbeta\\n'") {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "run_captured exit 0")
+            Test.assert_eq!(r.plain_out, "alpha\nbeta\n", "run_captured plain_out")
+        },
+        Result.Err(e) => Test.fail!("run_captured failed: ${e}"),
+    }
+    // 3. run_cached! misses first time, hits cache second time, and cache_stats/list/clear work
+    let cache_db = tmp + "/cache.tape.db"
+    match runner.run_cached!(cache_db, 60, "echo cached_val_123", false) {
+        Result.Ok(r1) => {
+            Test.assert_true!(!r1.from_cache, "first run_cached is cache miss")
+            Test.assert_true!(Str.contains(r1.plain_out, "cached_val_123"), "first run output")
+        },
+        Result.Err(e) => Test.fail!("run_cached #1 failed: ${e}"),
+    }
+    match runner.run_cached!(cache_db, 60, "echo cached_val_123", false) {
+        Result.Ok(r2) => {
+            Test.assert_true!(r2.from_cache, "second run_cached is cache hit")
+            Test.assert_true!(Str.contains(r2.plain_out, "cached_val_123"), "cached output matches")
+        },
+        Result.Err(e) => Test.fail!("run_cached #2 failed: ${e}"),
+    }
+    match tape.cache_stats!(cache_db) {
+        Result.Ok(st) => Test.assert_eq!(st.entries, 1, "cache has 1 entry"),
+        Result.Err(e) => Test.fail!("cache_stats failed: ${e}"),
+    }
+    match tape.cache_clear!(cache_db) {
+        Result.Ok(n) => Test.assert_eq!(n, 1, "cache_clear removed 1 entry"),
+        Result.Err(e) => Test.fail!("cache_clear failed: ${e}"),
+    }
+    // 4. par.run_par! fans out across targets concurrently and emits structured TSV rows
+    match par.parse_par("par [one, two, three] { echo hi_{} }") {
+        Option.Some(spec) => {
+            let pr = par.run_par!(spec, false)
+            Test.assert_eq!(pr.exit_code, 0, "par exit code 0")
+            let ls = pipe.to_lines(pr.plain_out)
+            Test.assert_eq!(len(ls), 3, "par produces 3 rows")
+            Test.assert_true!(Str.contains(ls[0], "one\t0\t") && Str.contains(ls[0], "hi_one"), "par row 0")
+            Test.assert_true!(Str.contains(ls[1], "two\t0\t") && Str.contains(ls[1], "hi_two"), "par row 1")
+            Test.assert_true!(Str.contains(ls[2], "three\t0\t") && Str.contains(ls[2], "hi_three"), "par row 2")
+        },
+        Option.None => Test.fail!("parse_par unexpectedly None"),
+    }
+    // 5. run_pty_with_opts_live! preserves the rolling tail on chatty (>256 KiB) output and fires heartbeat callbacks while silent
+    let empty_env: Map<str, str> = Map.new()
+    let chatty_cmd = "i=0; while [ \$i -lt 5000 ]; do printf 'heartbeat-log-line-0123456789012345678901234567890123456789 %d\\n' \$i; i=\$((i+1)); done; echo TAIL_MARKER_999"
+    match runner.run_pty_with_opts_live!(chatty_cmd, tmp, empty_env, [], 0, |_| {}) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "chatty live run exit 0")
+            Test.assert_true!(len(r.raw_out) <= 262144, "live rolling tail bounded to 256 KiB")
+            Test.assert_true!(Str.contains(r.plain_out, "TAIL_MARKER_999"), "live rolling tail retains final error/marker line")
+        },
+        Result.Err(e) => Test.fail!("chatty run_pty_with_opts_live failed: ${e}"),
+    }
+    let hb_count = cell_new!(0)
+    let hb_elapsed = cell_new!(0)
+    match runner.run_pty_with_opts_live!("sleep 0.22", tmp, empty_env, [], 60, |elapsed_ms| => {
+        cell_set!(hb_count, cell_get!(hb_count) + 1)
+        cell_set!(hb_elapsed, elapsed_ms)
+    }) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.exit_code, 0, "silent heartbeat run exit 0")
+            Test.assert_true!(cell_get!(hb_count) >= 1, "heartbeat callback fired while silent")
+            Test.assert_true!(cell_get!(hb_elapsed) >= 50, "heartbeat callback received positive elapsed ms")
+        },
+        Result.Err(e) => Test.fail!("heartbeat run_pty_with_opts_live failed: ${e}"),
+    }
+}
+
+// Live HTTP integration test for web.mz (:web companion server auth, /health, /api/runs, /api/sql)
+fn test_web_server_http_integration!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-web-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let db_path = tmp + "/sh2.db"
+    let cache_path = tmp + "/cache.db"
+    let conn = _must_open_db!(db_path)
+    let _ = db.record_run!(conn, "s1", "human", "/repo", "main", "echo web_test", 0, 12, false, "web_test\n", "web_test\n")
+    // Pick a high ephemeral port unlikely to collide
+    let port = 17429
+    let srv = match web.start_background!(port, db_path, cache_path) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("web.start_background failed: ${e}")
+            return
+        },
+    }
+    defer web.stop!(srv)
+    let base = "http://127.0.0.1:${port}"
+    // Extract token from web.url(srv)
+    let full_url = web.url(srv)
+    let tok_pos = Str.find(full_url, "token=")
+    let tok = Str.substr(full_url, tok_pos + 6, len(full_url) - tok_pos - 6)
+    // 1. /health is public
+    match Http.get_res!("${base}/health") {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.status, 200, "/health 200")
+            Test.assert_true!(Str.contains(r.body, "true"), "/health body ok")
+        },
+        Result.Err(e) => Test.fail!("/health failed: ${e}"),
+    }
+    // 2. /api/runs without token -> 403
+    match Http.get_res!("${base}/api/runs") {
+        Result.Ok(r) => Test.assert_eq!(r.status, 403, "unauthenticated /api/runs rejected 403"),
+        Result.Err(e) => Test.fail!("unauth /api/runs failed: ${e}"),
+    }
+    // 3. /api/runs with token -> 200 and contains recorded command
+    match Http.get_res!("${base}/api/runs?token=${tok}") {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.status, 200, "authenticated /api/runs 200")
+            Test.assert_true!(Str.contains(r.body, "echo web_test"), "/api/runs contains recorded run")
+        },
+        Result.Err(e) => Test.fail!("auth /api/runs failed: ${e}"),
+    }
+    // 4. /api/sql blocks mutating SQL with tab/CTE bypass -> 400
+    let evil_req = Http.request_new("GET", "${base}/api/sql?q=WITH%20x%20AS%20(SELECT%201)%20DELETE%09FROM%20CommandRun")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(evil_req) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 400, "mutating CTE SQL blocked with 400"),
+        Result.Err(e) => Test.fail!("evil /api/sql failed: ${e}"),
+    }
+    // 5. /api/sql allows read-only SELECT -> 200
+    let ok_req = Http.request_new("GET", "${base}/api/sql?q=SELECT%20cmd%20FROM%20CommandRun")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(ok_req) {
+        Result.Ok(r) => {
+            Test.assert_eq!(r.status, 200, "readonly /api/sql 200")
+            Test.assert_true!(Str.contains(r.body, "echo web_test"), "/api/sql returns command")
+        },
+        Result.Err(e) => Test.fail!("ok /api/sql failed: ${e}"),
+    }
+    // 6. /api/flow/rm guards active flows unless force=1
+    let flow_toml = "[flows.gated]\n[[flows.gated.step]]\nname = \"gate\"\nkind = \"gate\"\nprompt = \"Ship?\"\n"
+    let fcfg = config.parse_config(tmp, flow_toml)
+    let fid = match flow.start_flow!(conn, fcfg.flows[0], fcfg.tasks, []) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            Test.fail!("start_flow in web test failed: ${e}")
+            return
+        },
+    }
+    let rm_guarded = Http.request_new("POST", "${base}/api/flow/rm?id=${fid}") |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(rm_guarded) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 400, "/api/flow/rm refuses active flow without force"),
+        Result.Err(e) => Test.fail!("/api/flow/rm guarded failed: ${e}"),
+    }
+    let rm_forced = Http.request_new("POST", "${base}/api/flow/rm?id=${fid}&force=1")
+        |> Http.req_header("X-SH2-Token", tok)
+    match Http.send!(rm_forced) {
+        Result.Ok(r) => Test.assert_eq!(r.status, 200, "/api/flow/rm with force=1 succeeds"),
+        Result.Err(e) => Test.fail!("/api/flow/rm forced failed: ${e}"),
+    }
+    Test.assert_true!(flow.load_flow_row!(conn, fid) == Option.None, "forced /api/flow/rm deleted flow row")
+    Test.assert_eq!(web.client_count!(srv), 0, "0 SSE clients")
+}
+
+fn test_flow_capture_and_env_passing!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-flow-vars-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let conn = match db.open_db!(tmp + "/sh2.db") {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("open_db failed: ${e}")
+            return
+        },
+    }
+    let out_file = tmp + "/shipped.txt"
+    let flow_toml = Str.join([
+        "[flows.release]",
+        "[[flows.release.step]]",
+        "name = \"calc\"",
+        "cmd = \"echo EXTRA=from_env >> \\\"$SH2_FLOW_ENV\\\" && echo v2.5.0\"",
+        "capture = \"next_tag\"",
+        "[[flows.release.step]]",
+        "name = \"confirm\"",
+        "kind = \"gate\"",
+        "prompt = \"Tag $next_tag ($EXTRA)?\"",
+        "[[flows.release.step]]",
+        "name = \"ship\"",
+        "cmd = \"printf '%s:%s' \\\"$next_tag\\\" \\\"$EXTRA\\\" > ${out_file}\"",
+        "next = \"Done\"",
+    ], "\n")
+    let cfg = config.parse_config(tmp, flow_toml)
+    Test.assert_eq!(len(cfg.flows), 1, "release flow parsed")
+    let fid = match flow.start_flow!(conn, cfg.flows[0], cfg.tasks, []) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            Test.fail!("start_flow failed: ${e}")
+            return
+        },
+    }
+    // Paused at gate with both captured stdout and $SH2_FLOW_ENV expanded in prompt & saved in vars
+    match flow.load_flow_row!(conn, fid) {
+        Option.Some(row) => {
+            Test.assert_eq!(row.state_name, "AwaitApproval", "flow paused at gate")
+            let graph = flow.render_flow_graph(row.snapshot_json, row.state_name)
+            Test.assert_true!(Str.contains(graph, "Tag v2.5.0 (from_env)?"), "gate prompt expands capture & SH2_FLOW_ENV")
+            Test.assert_true!(Str.contains(graph, "capture->next_tag"), "graph displays capture edge")
+            let vars_s = flow.format_flow_vars(row.snapshot_json)
+            Test.assert_true!(Str.contains(vars_s, "next_tag=v2.5.0"), "captured var persisted")
+            Test.assert_true!(Str.contains(vars_s, "EXTRA=from_env"), "SH2_FLOW_ENV var persisted")
+            Test.assert_true!(!Str.contains(vars_s, "SH2_FLOW_ENV="), "SH2_FLOW_ENV temp path not leaked into persisted vars")
+        },
+        Option.None => {
+            Test.fail!("flow row missing")
+            return
+        },
+    }
+    // Approving resumes into ship step with both vars exported
+    match flow.send_flow_event!(conn, fid, "Approve", "") {
+        Result.Ok(_) => {},
+        Result.Err(e) => {
+            Test.fail!("send_flow_event failed: ${e}")
+            return
+        },
+    }
+    match flow.load_flow_row!(conn, fid) {
+        Option.Some(row) => {
+            Test.assert_eq!(row.state_name, "Done", "flow completed")
+            Test.assert_true!(row.is_done, "flow marked done")
+        },
+        Option.None => Test.fail!("completed flow row missing"),
+    }
+    match Fs.read_file!(out_file) {
+        Result.Ok(txt) => Test.assert_eq!(txt, "v2.5.0:from_env", "ship step received captured & env vars"),
+        Result.Err(e) => Test.fail!("shipped.txt missing: ${e}"),
+    }
+}

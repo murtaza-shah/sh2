@@ -1,0 +1,154 @@
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Prop
+import std.Str
+import std.Test
+import cockpit
+import config
+import db
+import hook
+import hook_core
+import locks
+import locks_core
+import sandbox
+
+// ==================== 1. PURE PROPERTY-BASED TESTS ====================
+
+fn test_prop_hook_precedence_and_parsing!() -> void {
+    // Property: file locks ALWAYS beat allow_write; read_only ALWAYS beats allow_write; read-only tools ALWAYS allow
+    let g = Prop.zip2(Prop.str_lower(2, 8), Prop.one_of_vals(["Edit", "Write", "edit", "write_file"]))
+    Prop.for_all!("evaluate_pre_hook enforces locks > read_only > allow_write across Claude & opencode tool payloads", g, |p| {
+        let fname = "${p.0}.mz"
+        let tool = p.1
+        let locked_json = "{\"tool_name\":\"${tool}\",\"tool_input\":{\"file_path\":\"/repo/src/${fname}\"}}"
+        let ev = match hook_core.parse_hook_payload(locked_json) {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        let lk = locks_core.LockRecord {
+            id: 1,
+            root_path: "/repo",
+            rel_path: "src/${fname}",
+            sealed_hash: "h",
+            chmod_ro: true,
+            unlock_until_ms: 0,
+            reason: "locked",
+            locked_at: 0,
+            updated_at: 0,
+        }
+        let prof = config.ProfileDef {
+            ..config.empty_profile("safe"),
+            allow_write: ["src/**"],
+            read_only: ["dew.toml"],
+        }
+        // Locked file inside allow_write MUST still be blocked!
+        let d_locked = hook_core.evaluate_pre_hook(ev, "/repo", "/repo", [lk], Option.Some(prof), config.empty_config(), 1000)
+        // Same file without lock inside allow_write MUST be allowed!
+        let d_free = hook_core.evaluate_pre_hook(ev, "/repo", "/repo", [], Option.Some(prof), config.empty_config(), 1000)
+        // Read tool on locked file MUST be allowed!
+        let read_ev = hook_core.HookEvent { tool_name: "Read", action: hook_core.HookAction.ReadOnly }
+        let d_read = hook_core.evaluate_pre_hook(read_ev, "/repo", "/repo", [lk], Option.Some(prof), config.empty_config(), 1000)
+
+        let blocked_ok = match d_locked {
+            hook_core.HookDecision.Block(m) => Str.contains(m, "BLOCKED by sh2 lock"),
+            _ => false,
+        }
+        blocked_ok && d_free == hook_core.HookDecision.Allow && d_read == hook_core.HookDecision.Allow
+    })
+}
+
+// ==================== 2. REAL E2E: PRE/POST HOOKS, GIT INSTALL & SEMANTIC LANE REVIEW ====================
+
+fn test_hook_pre_post_and_lane_review_e2e!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-hook-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let repo = "${tmp}/repo"
+    let data_dir = "${tmp}/data"
+    let db_path = "${tmp}/sh2.db"
+    let _ = Fs.mkdir_all!("${repo}/src")
+    let _ = Fs.mkdir_all!(data_dir)
+
+    // Init real git repo so worktree lane + `dew review` work end-to-end!
+    let _ = Os.exec!("git", ["-C", repo, "init", "-q"])
+    let _ = Os.exec!("git", ["-C", repo, "config", "user.email", "sh2@test.local"])
+    let _ = Os.exec!("git", ["-C", repo, "config", "user.name", "sh2"])
+    let _ = Fs.write_file!("${repo}/dew.toml", "[[rule]]\nname = \"no-goto\"\nforbid_kind = \"goto_statement\"\n")
+    let _ = Fs.write_file!("${repo}/src/auth.c", "int verify(int x) {\n    return x == 42;\n}\nint call_verify(int x) {\n    return verify(x);\n}\n")
+    let _ = Os.exec!("git", ["-C", repo, "add", "-A"])
+    let _ = Os.exec!("git", ["-C", repo, "commit", "-q", "-m", "base"])
+
+    let conn = match db.open_db!(db_path) {
+        Result.Ok(c) => c,
+        Result.Err(e) => { Test.fail!("open db: ${e}"); return },
+    }
+    let _ = sandbox.ensure_tables!(conn)
+    let _ = cockpit.ensure_tables!(conn)
+    let _ = locks.ensure_tables!(conn)
+
+    // 1. Lock dew.toml -> PreToolUse hook blocks Claude/opencode Edit AND Bash targeting dew.toml!
+    let _ = locks.lock_path!(conn, data_dir, repo, repo, "dew.toml", false, "arch rules")
+    let cfg = config.parse_config(repo, "[profiles.safe]\nallow_write = [\"src/**\"]\nread_only = [\"dew.toml\"]\n[[guard]]\nname = \"no-force-push\"\nmatch_cmd = \"git push.*--force\"\naction = \"deny\"\nmessage = \"no force push\"\n")
+
+    let (c_edit, m_edit) = hook.eval_pre_hook_json!(conn, data_dir, repo, repo, cfg, "safe", "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"${repo}/dew.toml\"}}")
+    Test.assert_eq!(c_edit, 2, "PreToolUse blocks Edit on locked dew.toml with exit 2")
+    Test.assert_contains!(m_edit, "BLOCKED by sh2 lock", "PreToolUse explains lock block")
+
+    let (c_bash, _) = hook.eval_pre_hook_json!(conn, data_dir, repo, repo, cfg, "safe", "{\"tool\":\"bash\",\"input\":{\"command\":\"git push origin main --force\"}}")
+    Test.assert_eq!(c_bash, 2, "PreToolUse blocks guarded git push --force")
+
+    let (c_ok, _) = hook.eval_pre_hook_json!(conn, data_dir, repo, repo, cfg, "safe", "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"${repo}/src/auth.c\"}}")
+    Test.assert_eq!(c_ok, 0, "PreToolUse allows Edit on unlocked src/auth.c inside allow_write")
+
+    // 2. PostToolUse detects tampered lock!
+    let _ = Fs.chmod!("${repo}/dew.toml", 420)
+    let _ = Fs.write_file!("${repo}/dew.toml", "# weakened!\n")
+    let (c_post, m_post) = hook.run_post_hook!(conn, data_dir, repo)
+    Test.assert_eq!(c_post, 2, "PostToolUse detects tampered locked file")
+    Test.assert_contains!(m_post, "TAMPERED", "PostToolUse flags TAMPERED")
+    let _ = locks.restore_locked_file!(conn, data_dir, repo, repo, "dew.toml")
+
+    // 3. `sh2 hook install git` writes executable .git/hooks/pre-commit!
+    match hook.install_hook!(repo, "git") {
+        Result.Ok(msg) => {
+            Test.assert_contains!(msg, "pre-commit", "git hook installed")
+            Test.assert_true!(Fs.is_file!("${repo}/.git/hooks/pre-commit"), "pre-commit file exists")
+        },
+        Result.Err(e) => Test.fail!("install_hook git failed: ${e}"),
+    }
+
+    // 4. Semantic `:lane review` runs cleanly on a worktree lane (even integrating `dew` when DEW_BIN is set!)
+    let dew_path = "/home/exedev/code/dew/dew"
+    if Fs.is_file!(dew_path) {
+        let _ = Os.set_env!("DEW_BIN", dew_path)
+    }
+    let sb_cfg = config.default_sandbox_config()
+    match cockpit.spawn_lane!(conn, db_path, data_dir, repo, repo, "", "sig-change", "printf 'long verify(int x) {\\n    return x == 42;\\n}\\nint call_verify(int x) {\\n    return verify(x);\\n}\\n' > src/auth.c", sb_cfg, false) {
+        Result.Ok(pair) => {
+            let _ = task_join!(pair.1)
+            match hook.review_lane!(conn, data_dir, "sig-change", cfg) {
+                Result.Ok(rep) => {
+                    Test.assert_contains!(rep, "Lane 'sig-change'", "review header rendered")
+                    Test.assert_contains!(rep, "0 violations", "locks audit passed")
+                    if Fs.is_file!(dew_path) {
+                        Test.assert_contains!(rep, "[SIG]", "semantic review detected [SIG] change via dew")
+                        Test.assert_contains!(rep, "verify", "semantic review named verify")
+                    }
+                },
+                Result.Err(e) => Test.fail!("review_lane failed: ${e}"),
+            }
+            let _ = cockpit.drop_lane!(conn, "sig-change")
+        },
+        Result.Err(e) => Test.fail!("spawn sig-change lane failed: ${e}"),
+    }
+}

@@ -14,8 +14,8 @@ on:
 permissions: {}
 
 env:
-  TAZA_REPO: murtaza-shah/taza
-  TAZA_RELEASE: v0.0.24
+  MAZA_REPO: murtaza-shah/maza
+  MAZA_RELEASE: v0.0.24
 
 jobs:
   build:
@@ -28,13 +28,13 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-            taza_sha256: 05c165c59f6291869dcc4510622e69903f1fb113e32350915c6942fd74ecb2ba
+            maza_sha256: 05c165c59f6291869dcc4510622e69903f1fb113e32350915c6942fd74ecb2ba
           - os: ubuntu-latest
             target: linux-amd64
-            taza_sha256: 814dd8f4d12bd12bbba974273aef6fdbe936e0e7ee664cb45e7c73b88f549b23
+            maza_sha256: 814dd8f4d12bd12bbba974273aef6fdbe936e0e7ee664cb45e7c73b88f549b23
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            taza_sha256: b4888a3ec9abfce534463b3fb99cc4ba0f817078a7ea946f38ed3c4c53d08639
+            maza_sha256: b4888a3ec9abfce534463b3fb99cc4ba0f817078a7ea946f38ed3c4c53d08639
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
@@ -50,38 +50,38 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libsqlite3-dev sqlite3
 
-      - name: Download & verify Taza compiler (${{ matrix.target }})
+      - name: Download & verify Maza compiler (${{ matrix.target }})
         env:
-          GH_TOKEN: ${{ secrets.TAZA_GH_TOKEN }}
+          GH_TOKEN: ${{ secrets.MAZA_GH_TOKEN }}
           TARGET: ${{ matrix.target }}
-          EXPECTED_SHA256: ${{ matrix.taza_sha256 }}
+          EXPECTED_SHA256: ${{ matrix.maza_sha256 }}
         run: |
           if [ -z "${GH_TOKEN}" ]; then
-            echo "error: set repository secret TAZA_GH_TOKEN (Contents: Read-only PAT for ${TAZA_REPO})"
+            echo "error: set repository secret MAZA_GH_TOKEN (Contents: Read-only PAT for ${MAZA_REPO})"
             exit 1
           fi
-          archive="taza-${TAZA_RELEASE}-${TARGET}.tar.gz"
-          gh release download "${TAZA_RELEASE}" --repo "${TAZA_REPO}" --pattern "${archive}" --dir /tmp
+          archive="maza-${MAZA_RELEASE}-${TARGET}.tar.gz"
+          gh release download "${MAZA_RELEASE}" --repo "${MAZA_REPO}" --pattern "${archive}" --dir /tmp
           if command -v sha256sum >/dev/null 2>&1; then
             echo "${EXPECTED_SHA256}  /tmp/${archive}" | sha256sum -c -
           else
             echo "${EXPECTED_SHA256}  /tmp/${archive}" | shasum -a 256 -c -
           fi
-          mkdir -p "$HOME/.local/taza"
-          tar -xzf "/tmp/${archive}" -C "$HOME/.local/taza"
-          chmod +x "$HOME/.local/taza/taza"
-          echo "$HOME/.local/taza" >> "$GITHUB_PATH"
-          "$HOME/.local/taza/taza" --version
+          mkdir -p "$HOME/.local/maza"
+          tar -xzf "/tmp/${archive}" -C "$HOME/.local/maza"
+          chmod +x "$HOME/.local/maza/maza"
+          echo "$HOME/.local/maza" >> "$GITHUB_PATH"
+          "$HOME/.local/maza/maza" --version
 
       - name: Check & test sh2
         run: |
-          taza check
-          taza test
+          maza check
+          maza test
 
       - name: Build optimized sh2 binary
         run: |
           mkdir -p dist
-          taza build --release -o dist/sh2
+          maza build --release -o dist/sh2
           ./dist/sh2 --version
           ./dist/sh2 --help
           out=$(./dist/sh2 --db /tmp/sh2_smoke.db -c 'echo hello |> upper')
@@ -132,7 +132,7 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## sh2 ${RELEASE_TAG}
 
-          A Taza-powered pass-through shell with real PTY execution, automatic \`@last\` capture & typed entities (\`:entities\`, \`Ctrl+Y\`), context-aware actions (\`:act\`, \`Ctrl+G\`), format-aware lenses (\`:lens\`, \`Ctrl+O\`), live pure \`|>\` previews, background jobs & differential \`:watch\`, unified git-worktree/copy \`:lane\` cockpit (interactive & background, \`:lane review\`, \`:lane branch\`, \`:approvals\`), **always-on agent & git hooks** (\`sh2 hook pre|post|install <claude|opencode|git>\`), Nix-inspired **hermetic agent closures** (\`[profiles.<name>]\`, \`:profile enter|leave\`, \`:with\`, \`sh2 with\`), **input-addressed task & cache derivations** (\`[tasks.<name>]\`, \`cache --inputs\`, \`:drv\`), **immutable workspace generations** (\`:gens\`, \`:gen save|switch|diff|gc\`), toggleable **agent file locks** (\`:lock\`, \`:unlock --for 15m\`, \`sh2 lock --gate\`), SQLite history & provenance, \`par\`, \`:flow\` workflows, and live \`:web\` companion.
+          A Maza-powered pass-through shell with real PTY execution, automatic \`@last\` capture & typed entities (\`:entities\`, \`Ctrl+Y\`), context-aware actions (\`:act\`, \`Ctrl+G\`), format-aware lenses (\`:lens\`, \`Ctrl+O\`), live pure \`|>\` previews, background jobs & differential \`:watch\`, unified git-worktree/copy \`:lane\` cockpit (interactive & background, \`:lane review\`, \`:lane branch\`, \`:approvals\`), **always-on agent & git hooks** (\`sh2 hook pre|post|install <claude|opencode|git>\`), Nix-inspired **hermetic agent closures** (\`[profiles.<name>]\`, \`:profile enter|leave\`, \`:with\`, \`sh2 with\`), **input-addressed task & cache derivations** (\`[tasks.<name>]\`, \`cache --inputs\`, \`:drv\`), **immutable workspace generations** (\`:gens\`, \`:gen save|switch|diff|gc\`), toggleable **agent file locks** (\`:lock\`, \`:unlock --for 15m\`, \`sh2 lock --gate\`), SQLite history & provenance, \`par\`, \`:flow\` workflows, and live \`:web\` companion.
 
           ### Install \`sh2\` (macOS Apple Silicon)
 

@@ -1,0 +1,598 @@
+import std.Array
+import std.Conv
+import std.Db
+import std.Html
+import std.Http
+import std.Io
+import std.Json
+import std.Map
+import std.Os
+import std.Str
+import std.Sync
+import std.Time
+import ansi
+import cockpit
+import config
+import db
+import flow
+import jobs
+import pipe
+import sandbox
+import sandbox_core
+import tape
+
+extern fn maza_http_reactor_listen!(port: i64) -> i64
+extern fn maza_http_reactor_accept!(server: i64) -> i64
+extern fn maza_http_reactor_take_request!(conn: i64) -> str
+extern fn maza_http_reactor_close!(server: i64) -> void
+
+struct WebCtx {
+    port: i64,
+    token: str,
+    db_path: str,
+    cache_path: str,
+    sse_mu: Sync.Mutex,
+    sse_conns: Cell<[i64]>,
+}
+
+pub struct WebServer {
+    port: i64,
+    server_id: i64,
+    ctx: WebCtx,
+    accept_task: Task<i64>,
+}
+
+fn _is_sql_ident_byte(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn _sql_word_tokens(up: str) -> [str] {
+    var out: [str] = []
+    let n = len(up)
+    var i = 0
+    while i < n {
+        while i < n && !_is_sql_ident_byte(Str.byte_at(up, i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && _is_sql_ident_byte(Str.byte_at(up, i)) {
+            i += 1
+        }
+        if i > start {
+            out = push(out, Str.substr(up, start, i - start))
+        }
+    }
+    return out
+}
+
+// Pure read-only SQL validator for the browser SQL workbench (allows SELECT/WITH/EXPLAIN only).
+pub fn is_readonly_sql(query_raw: str) -> bool {
+    let q = Str.trim(query_raw)
+    if q == "" {
+        return false
+    }
+    var trimmed = q
+    while Str.ends_with(trimmed, ";") {
+        trimmed = Str.trim(Str.substr(trimmed, 0, len(trimmed) - 1))
+    }
+    if trimmed == "" || Str.contains(trimmed, ";") || Str.contains(trimmed, "--") || Str.contains(trimmed, "/*") {
+        return false
+    }
+    let up = Str.upper(trimmed)
+    let words = _sql_word_tokens(up)
+    if len(words) == 0 {
+        return false
+    }
+    let first = words[0]
+    let ok_start = first == "SELECT" || first == "WITH" || first == "EXPLAIN"
+    if !ok_start {
+        return false
+    }
+    let forbidden = ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE", "ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX"]
+    for w in words {
+        for kw in forbidden {
+            if w == kw {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn _is_digits_nonempty(s: str) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    for i in len(s) {
+        let b = Str.byte_at(s, i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    return true
+}
+
+fn _matches_host_or_port(h: str, base: str) -> bool {
+    if h == base {
+        return true
+    }
+    let prefix = base + ":"
+    if Str.starts_with(h, prefix) {
+        let port_s = Str.substr(h, len(prefix), len(h) - len(prefix))
+        return _is_digits_nonempty(port_s)
+    }
+    return false
+}
+
+fn _is_local_host(host_hdr: str) -> bool {
+    let h = Str.lower(Str.trim(host_hdr))
+    if h == "" {
+        return true
+    }
+    return _matches_host_or_port(h, "127.0.0.1") || _matches_host_or_port(h, "localhost") || _matches_host_or_port(h, "[::1]")
+}
+
+fn _cookie_has_token(cookie_hdr: str, expected: str) -> bool {
+    if cookie_hdr == "" || expected == "" {
+        return false
+    }
+    let needle = "sh2_token=" + expected
+    for part in Str.split(cookie_hdr, ";") {
+        if Str.trim(part) == needle {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn is_authorized(req: Http.Request, expected_token: str) -> bool {
+    if expected_token == "" {
+        return false
+    }
+    if !_is_local_host(Http.header(req, "host")) {
+        return false
+    }
+    if Http.query_param(req, "token") == expected_token {
+        return true
+    }
+    if Http.header(req, "x-sh2-token") == expected_token {
+        return true
+    }
+    return _cookie_has_token(Http.header(req, "cookie"), expected_token)
+}
+
+pub fn url(srv: WebServer) -> str {
+    return "http://127.0.0.1:${srv.port}/?token=${srv.ctx.token}"
+}
+
+pub fn client_count!(srv: WebServer) -> i64 {
+    Sync.mutex_lock!(srv.ctx.sse_mu)
+    let list = cell_get!(srv.ctx.sse_conns)
+    var alive: [i64] = []
+    for c in list {
+        if Http.sse_is_open!(c) {
+            alive = push(alive, c)
+        }
+    }
+    cell_set!(srv.ctx.sse_conns, alive)
+    let n = len(alive)
+    Sync.mutex_unlock!(srv.ctx.sse_mu)
+    return n
+}
+
+fn _notify_ctx!(ctx: WebCtx, kind: str) -> void {
+    Sync.mutex_lock!(ctx.sse_mu)
+    let list = cell_get!(ctx.sse_conns)
+    var alive: [i64] = []
+    for c in list {
+        if Http.sse_is_open!(c) {
+            Http.sse_send!(c, "event: ${kind}\ndata: 1")
+            alive = push(alive, c)
+        }
+    }
+    cell_set!(ctx.sse_conns, alive)
+    Sync.mutex_unlock!(ctx.sse_mu)
+}
+
+// Broadcast a lightweight SSE refresh signal to all connected browser dashboards.
+pub fn notify!(srv: WebServer, kind: str) -> void {
+    _notify_ctx!(srv.ctx, kind)
+}
+
+fn _runs_to_json(rows: [db.CommandRun], filter_author: str, filter_status: str, q: str) -> str {
+    let low_q = Str.lower(Str.trim(q))
+    var items: [str] = []
+    var rank = 1
+    for r in rows {
+        let cur_rank = rank
+        rank += 1
+        if filter_author != "" && filter_author != "all" && r.author_kind != filter_author {
+            continue
+        }
+        if filter_status == "ok" && r.exit_code != 0 {
+            continue
+        }
+        if filter_status == "fail" && r.exit_code == 0 {
+            continue
+        }
+        if low_q != "" && !Str.contains(Str.lower(r.cmd), low_q) && !Str.contains(Str.lower(r.plain_out), low_q) {
+            continue
+        }
+        let preview = ansi.cap_bytes(r.plain_out, 8192)
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("rank", Json.encode_i64(cur_rank)), Json.entry("author", Json.encode_str(r.author_kind)), Json.entry("cwd", Json.encode_str(r.cwd)), Json.entry("branch", Json.encode_str(r.git_branch)), Json.entry("cmd", Json.encode_str(r.cmd)), Json.entry("exit_code", Json.encode_i64(r.exit_code)), Json.entry("duration_ms", Json.encode_i64(r.duration_ms)), Json.entry("duration_str", Json.encode_str(ansi.format_duration(r.duration_ms))), Json.entry("mutating", Json.encode_bool(r.mutating)), Json.entry("plain_out", Json.encode_str(preview)), Json.entry("created_at", Json.encode_i64(r.created_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _flows_to_json(rows: [flow.FlowRun]) -> str {
+    var items: [str] = []
+    for r in rows {
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("target", Json.encode_str(r.target)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("is_done", Json.encode_bool(r.is_done)), Json.entry("is_waiting", Json.encode_bool(r.state_name == "AwaitApproval")), Json.entry("graph", Json.encode_str(flow.render_flow_graph(r.snapshot_json, r.state_name))), Json.entry("updated_at", Json.encode_i64(r.updated_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _lanes_to_json(rows: [cockpit.LaneRun]) -> str {
+    var items: [str] = []
+    for r in rows {
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("sandbox_name", Json.encode_str(r.sandbox_name)), Json.entry("root_path", Json.encode_str(r.root_path)), Json.entry("cmd", Json.encode_str(r.cmd)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("exit_code", Json.encode_i64(r.exit_code)), Json.entry("duration_ms", Json.encode_i64(r.duration_ms)), Json.entry("duration_str", Json.encode_str(ansi.format_duration(r.duration_ms))), Json.entry("diff_summary", Json.encode_str(r.diff_summary)), Json.entry("stdout_preview", Json.encode_str(ansi.cap_bytes(r.stdout_preview, 8192))), Json.entry("updated_at", Json.encode_i64(r.updated_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _approvals_to_json(rows: [cockpit.ApprovalRequest]) -> str {
+    var items: [str] = []
+    for r in rows {
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("guard_name", Json.encode_str(r.guard_name)), Json.entry("author", Json.encode_str(r.author_kind)), Json.entry("cwd", Json.encode_str(r.cwd)), Json.entry("cmd", Json.encode_str(r.cmd)), Json.entry("message", Json.encode_str(r.message)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("decision_reason", Json.encode_str(r.decision_reason)), Json.entry("created_at", Json.encode_i64(r.created_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _sandboxes_to_json(rows: [sandbox.SandboxSession]) -> str {
+    var items: [str] = []
+    for r in rows {
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("name", Json.encode_str(r.name)), Json.entry("root_path", Json.encode_str(r.root_path)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("updated_at", Json.encode_i64(r.updated_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _undos_to_json(rows: [sandbox.UndoEntry]) -> str {
+    var items: [str] = []
+    for r in rows {
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("root_path", Json.encode_str(r.root_path)), Json.entry("label", Json.encode_str(r.label)), Json.entry("kind", Json.encode_str(r.kind)), Json.entry("is_undone", Json.encode_bool(r.is_undone)), Json.entry("created_at", Json.encode_i64(r.created_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _jobs_to_json(rows: [jobs.BgJob]) -> str {
+    var items: [str] = []
+    for r in rows {
+        items = push(items, Json.object([Json.entry("id", Json.encode_i64(r.id)), Json.entry("cmd", Json.encode_str(r.cmd)), Json.entry("cwd", Json.encode_str(r.cwd)), Json.entry("state_name", Json.encode_str(r.state_name)), Json.entry("pid", Json.encode_i64(r.pid)), Json.entry("exit_code", Json.encode_i64(r.exit_code)), Json.entry("duration_ms", Json.encode_i64(r.duration_ms)), Json.entry("plain_out", Json.encode_str(ansi.cap_bytes(r.plain_out, 8192))), Json.entry("updated_at", Json.encode_i64(r.updated_at))]))
+    }
+    return Json.array(items)
+}
+
+fn _index_html(port: i64) -> str {
+    let css = Str.join([":root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--red:#f85149;--yellow:#d29922;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}", "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:14px}", "header{display:flex;align-items:center;justify-content:space-between;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--border)}", ".brand{font-family:var(--mono);font-weight:700;color:var(--accent);font-size:15px}.pill{font-family:var(--mono);font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937;color:var(--green);border:1px solid var(--border)}", ".tabs{display:flex;gap:6px}.tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:500}", ".tab.active{color:var(--text);background:#21262d;border-color:var(--border)}", "main{padding:14px 18px;max-width:1400px;margin:0 auto}.hidden{display:none}", ".toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}", "input,select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-family:var(--mono);font-size:13px}", "button{background:#21262d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px}", "button:hover{border-color:var(--accent)}button.primary{background:#1f6feb;border-color:#1f6feb}button.danger{background:#8b1e24;border-color:#f85149}", ".split{display:grid;grid-template-columns:1fr 1.15fr;gap:14px}@media(max-width:900px){.split{grid-template-columns:1fr}}", ".card{background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden}", ".card-hdr{padding:8px 12px;border-bottom:1px solid var(--border);font-family:var(--mono);font-size:12px;color:var(--muted);display:flex;justify-content:space-between;align-items:center}", ".run-list{max-height:72vh;overflow:auto}.run-row{padding:8px 12px;border-bottom:1px solid #21262d;cursor:pointer;display:flex;flex-direction:column;gap:3px}", ".run-row:hover,.run-row.sel{background:#1f2937}.run-cmd{font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}", ".run-meta{font-family:var(--mono);font-size:11px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap}", ".ok{color:var(--green)}.err{color:var(--red)}.warn{color:var(--yellow)}", "pre{margin:0;padding:12px;font-family:var(--mono);font-size:12.5px;overflow:auto;max-height:66vh;white-space:pre-wrap;word-break:break-word;line-height:1.45}", "table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:12.5px}td,th{text-align:left;padding:6px 10px;border-bottom:1px solid var(--border)}", ".flow-card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:12px}", ".diff-add{color:var(--green)}.diff-del{color:var(--red)}"], "")
+    let body_html = Str.join(["<header>", "<div class=\"brand\">sh2 :web <span class=\"pill\" id=\"sse-pill\">live</span></div>", "<div class=\"tabs\">", "<button class=\"tab active\" onclick=\"showTab('timeline',this)\">Timeline &amp; @last</button>", "<button class=\"tab\" onclick=\"showTab('sql',this)\">SQL Workbench</button>", "<button class=\"tab\" onclick=\"showTab('flows',this)\">Flows</button>", "<button class=\"tab\" onclick=\"showTab('cockpit',this)\">Cockpit</button>", "<button class=\"tab\" onclick=\"showTab('cache',this)\">Cache</button>", "</div></header>", "<main>", "<section id=\"tab-timeline\">", "<div class=\"toolbar\">", "<input id=\"q\" placeholder=\"Search commands or output...\" style=\"flex:1;min-width:200px\" oninput=\"loadRuns()\"/>", "<select id=\"author\" onchange=\"loadRuns()\"><option value=\"all\">all authors</option><option value=\"human\">human</option><option value=\"agent\">agent</option><option value=\"script\">script</option></select>", "<select id=\"status\" onchange=\"loadRuns()\"><option value=\"all\">all status</option><option value=\"ok\">exit 0</option><option value=\"fail\">failed</option></select>", "<button onclick=\"loadRuns()\">Refresh</button>", "</div>", "<div class=\"split\">", "<div class=\"card\"><div class=\"card-hdr\"><span>Recent Runs (sh2.db)</span><span id=\"run-count\"></span></div><div class=\"run-list\" id=\"run-list\"></div></div>", "<div class=\"card\"><div class=\"card-hdr\"><span id=\"detail-title\">Select a run</span><div><button onclick=\"compareDiff()\">Diff vs @1</button></div></div><pre id=\"detail-out\">Click any run to inspect its captured output or JSON.</pre></div>", "</div></section>", "<section id=\"tab-sql\" class=\"hidden\">", "<div class=\"toolbar\">", "<button onclick=\"setSql('SELECT id, author_kind, exit_code, duration_ms, cmd FROM CommandRun ORDER BY id DESC LIMIT 20')\">Recent runs</button>", "<button onclick=\"setSql('SELECT cmd, count(*) AS n, round(avg(duration_ms),1) AS avg_ms FROM CommandRun GROUP BY cmd ORDER BY avg_ms DESC LIMIT 10')\">Slowest</button>", "<button onclick=\"setSql('SELECT cmd, count(*) AS fails FROM CommandRun WHERE exit_code != 0 GROUP BY cmd ORDER BY fails DESC LIMIT 10')\">Top failures</button>", "<button onclick=\"setSql('SELECT id, cwd, cmd, exit_code FROM CommandRun WHERE author_kind = \\'agent\\' ORDER BY id DESC LIMIT 20')\">Agent runs</button>", "<button onclick=\"setSql('SELECT path, visits FROM DirVisit ORDER BY visits DESC LIMIT 15')\">Top dirs</button>", "</div>", "<div class=\"toolbar\"><input id=\"sql-input\" style=\"flex:1\" value=\"SELECT id, author_kind, exit_code, duration_ms, cmd FROM CommandRun ORDER BY id DESC LIMIT 20\"/>", "<input id=\"sql-ref\" style=\"width:90px\" placeholder=\"@ref\"/>", "<button class=\"primary\" onclick=\"runSql()\">Run SQL</button></div>", "<div class=\"card\"><div class=\"card-hdr\"><span>Read-only SQL Results</span><span id=\"sql-meta\"></span></div><div id=\"sql-out\" style=\"overflow:auto;max-height:60vh\"></div></div>", "</section>", "<section id=\"tab-flows\" class=\"hidden\">", "<div class=\"toolbar\"><button onclick=\"loadFlows()\">Refresh Flows</button></div>", "<div id=\"flows-list\"></div>", "</section>", "<section id=\"tab-cache\" class=\"hidden\">", "<div class=\"toolbar\"><button onclick=\"loadCache()\">Refresh</button><button onclick=\"cacheAction('prune')\">Prune</button><button class=\"danger\" onclick=\"cacheAction('clear')\">Clear Cache</button></div>", "<div class=\"card\"><div class=\"card-hdr\"><span>std.Replay Cache</span><span id=\"cache-stats\"></span></div><pre id=\"cache-list\"></pre></div>", "</section>", "<section id=\"tab-cockpit\" class=\"hidden\">", "<div class=\"toolbar\"><button onclick=\"loadCockpit()\">Refresh Cockpit</button></div>", "<div class=\"card\" style=\"margin-bottom:12px\"><div class=\"card-hdr\"><span>Pending Guard Approvals</span><span id=\"app-count\"></span></div><div id=\"approvals-list\" style=\"padding:8px 12px\"></div></div>", "<div class=\"split\"><div class=\"card\"><div class=\"card-hdr\"><span>Sandboxed Lanes</span><span id=\"lane-count\"></span></div><div id=\"lanes-list\" style=\"padding:8px 12px\"></div></div>", "<div class=\"card\"><div class=\"card-hdr\"><span id=\"lane-detail-title\">Lane Diff / Output</span></div><pre id=\"lane-detail-out\">Select a lane to inspect its sandbox diff or output.</pre></div></div>", "</section></main>"], "")
+    let js = Str.join(["let runs=[],selRun=null;", "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}", "function showTab(name,btn){document.querySelectorAll('main>section').forEach(s=>s.classList.add('hidden'));document.getElementById('tab-'+name).classList.remove('hidden');document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));btn.classList.add('active');if(name==='flows')loadFlows();if(name==='cockpit')loadCockpit();if(name==='cache')loadCache();if(name==='sql')runSql();}", "async function loadRuns(){const q=encodeURIComponent(document.getElementById('q').value),a=document.getElementById('author').value,s=document.getElementById('status').value;const r=await fetch('/api/runs?q='+q+'&author='+a+'&status='+s);if(!r.ok)return;runs=await r.json();document.getElementById('run-count').textContent=runs.length+' runs';const el=document.getElementById('run-list');el.innerHTML=runs.map((x,i)=>'<div class=\"run-row'+(selRun&&selRun.id===x.id?' sel':'')+'\" onclick=\"pickRun('+i+')\"><div class=\"run-cmd\"><span class=\"'+(x.exit_code===0?'ok':'err')+'\">'+(x.exit_code===0?'✓':'✗')+'</span> '+esc(x.cmd)+'</div><div class=\"run-meta\"><span>@'+x.rank+'</span><span>['+esc(x.author)+(x.mutating?'!':'')+']</span><span>'+esc(x.duration_str)+'</span>'+(x.branch?'<span>('+esc(x.branch)+')</span>':'')+'<span>'+esc(x.cwd)+'</span></div></div>').join('');if(!selRun&&runs.length>0)pickRun(0);}", "function pickRun(i){selRun=runs[i];if(!selRun)return;document.getElementById('detail-title').textContent='@'+selRun.rank+' — '+selRun.cmd;let txt=selRun.plain_out||'(empty output)';try{const parsed=JSON.parse(txt.trim());txt=JSON.stringify(parsed,null,2);}catch(e){}document.getElementById('detail-out').textContent=txt;document.querySelectorAll('.run-row').forEach((n,idx)=>n.classList.toggle('sel',idx===i));}", "async function compareDiff(){if(!selRun)return;const r=await fetch('/api/diff?a='+selRun.rank+'&b=1');const t=await r.text();document.getElementById('detail-title').textContent='Diff @'+selRun.rank+' -> @1';document.getElementById('detail-out').innerHTML=t.split('\\n').map(l=>l.startsWith('+ ')?'<span class=\"diff-add\">'+esc(l)+'</span>':l.startsWith('- ')?'<span class=\"diff-del\">'+esc(l)+'</span>':esc(l)).join('\\n');}", "function setSql(q){document.getElementById('sql-input').value=q;runSql();}", "async function runSql(){const q=document.getElementById('sql-input').value,ref=document.getElementById('sql-ref').value.trim();const r=await fetch('/api/sql?q='+encodeURIComponent(q)+'&ref='+encodeURIComponent(ref));const txt=await r.text();const out=document.getElementById('sql-out');if(!r.ok){document.getElementById('sql-meta').textContent='error';out.innerHTML='<pre class=\"err\">'+esc(txt)+'</pre>';return;}const lines=txt?txt.split('\\n'):[];document.getElementById('sql-meta').textContent=lines.length+' rows';out.innerHTML='<table>'+lines.map(l=>'<tr>'+l.split('\\t').map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join('')+'</table>';}", "async function loadFlows(){const r=await fetch('/api/flows');if(!r.ok)return;const list=await r.json();const el=document.getElementById('flows-list');if(!list.length){el.innerHTML='<div class=\"flow-card\">No persisted flows yet. Define [[flow]] in sh2.toml and run :flow start &lt;name&gt;.</div>';return;}el.innerHTML=list.map(f=>'<div class=\"flow-card\"><div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:8px\"><strong>#'+f.id+' '+esc(f.name)+' '+esc(f.target)+' — ['+esc(f.state_name)+']</strong>'+(f.is_waiting?'<div><button class=\"primary\" onclick=\"flowSend('+f.id+',\\'Approve\\')\">Approve</button> <button class=\"danger\" onclick=\"flowSend('+f.id+',\\'Reject\\')\">Reject</button></div>':(f.is_done?'<div><button class=\"danger\" onclick=\"flowRm('+f.id+')\">Remove</button></div>':''))+'</div><pre>'+esc(f.graph)+'</pre></div>').join('');}", "async function flowSend(id,ev){await fetch('/api/flow/send?id='+id+'&event='+encodeURIComponent(ev),{method:'POST'});loadFlows();}", "async function flowRm(id){await fetch('/api/flow/rm?id='+id,{method:'POST'});loadFlows();}", "async function loadCache(){const r=await fetch('/api/cache');if(!r.ok)return;const d=await r.json();document.getElementById('cache-stats').textContent=d.entries+' entries ('+d.total_bytes+' bytes)';document.getElementById('cache-list').textContent=d.items.length?d.items.join('\\n'):'(cache is empty)';}", "async function cacheAction(act){await fetch('/api/cache/'+act,{method:'POST'});loadCache();}", "async function loadCockpit(){const [lr,ar]=await Promise.all([fetch('/api/lanes'),fetch('/api/approvals')]);if(ar.ok){const apps=await ar.json();const pend=apps.filter(a=>a.state_name==='Pending');document.getElementById('app-count').textContent=pend.length+' pending';document.getElementById('approvals-list').innerHTML=apps.length?apps.map(a=>'<div style=\"padding:6px 0;border-bottom:1px solid var(--border)\"><b>#'+a.id+' ['+esc(a.state_name)+']</b> '+esc(a.guard_name)+'/'+esc(a.author)+': <code>'+esc(a.cmd)+'</code> '+(a.state_name==='Pending'?'<button class=\"primary\" onclick=\"decideApproval('+a.id+',\\'approve\\')\">Approve</button> <button class=\"danger\" onclick=\"decideApproval('+a.id+',\\'deny\\')\">Deny</button>':'')+'</div>').join(''):'(no approval requests)';}if(lr.ok){const ls=await lr.json();document.getElementById('lane-count').textContent=ls.length+' lanes';document.getElementById('lanes-list').innerHTML=ls.length?ls.map(l=>'<div style=\"padding:8px 0;border-bottom:1px solid var(--border)\"><div><b>#'+l.id+' '+esc(l.name)+'</b> ['+esc(l.state_name)+'] '+esc(l.diff_summary)+' ('+esc(l.duration_str)+')</div><div style=\"color:var(--muted);font-size:12px\"><code>'+esc(l.cmd)+'</code></div><div style=\"margin-top:6px;display:flex;gap:6px\"><button onclick=\"showLaneDiff('+l.id+')\">Diff</button>'+(l.state_name==='Ready'||l.state_name==='Failed'?'<button class=\"primary\" onclick=\"laneAction('+l.id+',\\'apply\\')\">Apply</button>':'')+(l.state_name==='Running'||l.state_name==='Ready'||l.state_name==='Failed'?'<button class=\"danger\" onclick=\"laneAction('+l.id+',\\'drop\\')\">Drop</button>':'')+'</div></div>').join(''):'(no lanes yet)';}}", "async function decideApproval(id,dec){await fetch('/api/approvals/decide?id='+id+'&decision='+dec,{method:'POST'});loadCockpit();}", "async function showLaneDiff(id){const r=await fetch('/api/lane/diff?id='+id);document.getElementById('lane-detail-title').textContent='Lane #'+id+' Diff';document.getElementById('lane-detail-out').textContent=await r.text();}", "async function laneAction(id,act){const r=await fetch('/api/lane/'+act+'?id='+id,{method:'POST'});if(!r.ok)alert(await r.text());loadCockpit();}", "const es=new EventSource('/events');es.addEventListener('refresh',()=>{loadRuns();loadFlows();loadCockpit();loadCache();});es.onerror=()=>{document.getElementById('sse-pill').textContent='reconnecting';};es.onopen=()=>{document.getElementById('sse-pill').textContent='live :'+" + Conv.i64_to_str(port) + ";};", "loadRuns();"], "")
+    return Str.join(["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>sh2 :web</title><style>", css, "</style></head><body>", body_html, "<script>", js, "</script></body></html>"], "")
+}
+
+fn _handle_request!(srv: WebCtx, req: Http.Request, conn: i64) -> void {
+    let p = Http.path(req)
+    if p == "/health" {
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+        return
+    }
+    if !is_authorized(req, srv.token) {
+        Http.respond_conn!(conn, 403, "text/plain; charset=utf-8", "403 Forbidden: open sh2 :web using the tokenized localhost URL")
+        return
+    }
+    if p == "/events" {
+        Http.sse_begin!(conn)
+        Sync.mutex_lock!(srv.sse_mu)
+        var list = cell_get!(srv.sse_conns)
+        list = push(list, conn)
+        cell_set!(srv.sse_conns, list)
+        Sync.mutex_unlock!(srv.sse_mu)
+        Http.sse_send!(conn, "event: ready\ndata: 1")
+        return
+    }
+    if p == "/" {
+        let mut_hdrs = Map.set(Map.new(), "Set-Cookie", "sh2_token=${srv.token}; Path=/; HttpOnly; SameSite=Strict")
+        let hdrs = Map.set(mut_hdrs, "Cache-Control", "no-store")
+        Http.respond_headers_conn!(conn, 200, "text/html; charset=utf-8", hdrs, _index_html(srv.port))
+        return
+    }
+    let db_conn = match db.open_db!(srv.db_path) {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Http.respond_conn!(conn, 500, "text/plain; charset=utf-8", "db error: ${e}")
+            return
+        },
+    }
+    if p == "/api/runs" {
+        let q = Http.query_param(req, "q")
+        let author = Http.query_param(req, "author")
+        let status = Http.query_param(req, "status")
+        let rows = db.recent_runs!(db_conn, 100)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _runs_to_json(rows, author, status, q))
+        return
+    }
+    if p == "/api/diff" {
+        let a_n = match Conv.parse_i64(Http.query_param(req, "a")) {
+            Result.Ok(v) => v,
+            Result.Err(_) => 2,
+        }
+        let b_n = match Conv.parse_i64(Http.query_param(req, "b")) {
+            Result.Ok(v) => v,
+            Result.Err(_) => 1,
+        }
+        let ra = db.get_nth_run!(db_conn, a_n)
+        let rb = db.get_nth_run!(db_conn, b_n)
+        match ra {
+            Option.Some(x) => {
+                match rb {
+                    Option.Some(y) => {
+                        Http.respond_conn!(conn, 200, "text/plain; charset=utf-8", pipe.diff_lines(x.plain_out, y.plain_out))
+                        return
+                    },
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
+        }
+        Http.respond_conn!(conn, 404, "text/plain; charset=utf-8", "run not found")
+        return
+    }
+    if p == "/api/sql" {
+        let q = Http.query_param(req, "q")
+        if !is_readonly_sql(q) {
+            Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", "only single read-only SELECT / WITH / EXPLAIN queries are permitted in :web")
+            return
+        }
+        let ref_s = Str.trim(Http.query_param(req, "ref"))
+        let res = if ref_s != "" {
+            match pipe.parse_run_ref(ref_s) {
+                Option.Some(n) => {
+                    match db.get_nth_run!(db_conn, n) {
+                        Option.Some(run) => db.sql_over_text!(run.plain_out, q),
+                        Option.None => Result.Err("no run ${ref_s}"),
+                    }
+                },
+                Option.None => Result.Err("invalid run ref '${ref_s}' (use @last or @1)"),
+            }
+        } else {
+            db.query_tsv!(db_conn, q)
+        }
+        match res {
+            Result.Ok(tsv) => Http.respond_conn!(conn, 200, "text/plain; charset=utf-8", tsv),
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/flows" {
+        let rows = flow.recent_flows!(db_conn, 20)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _flows_to_json(rows))
+        return
+    }
+    if p == "/api/flow/send" && req.method == "POST" {
+        let fid = match Conv.parse_i64(Http.query_param(req, "id")) {
+            Result.Ok(v) => v,
+            Result.Err(_) => {
+                Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", "invalid flow id")
+                return
+            },
+        }
+        let ev = Http.query_param(req, "event")
+        match flow.send_flow_event!(db_conn, fid, ev, "web dashboard") {
+            Result.Ok(_) => {
+                _notify_ctx!(srv, "refresh")
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+            },
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/flow/rm" && req.method == "POST" {
+        let fid = match flow.parse_flow_id(Http.query_param(req, "id")) {
+            Result.Ok(v) => v,
+            Result.Err(e) => {
+                Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e)
+                return
+            },
+        }
+        let force = Http.query_param(req, "force") == "1"
+        match flow.remove_flow!(db_conn, fid, force) {
+            Result.Ok(_) => {
+                _notify_ctx!(srv, "refresh")
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+            },
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/cache" {
+        let stats = match tape.cache_stats!(srv.cache_path) {
+            Result.Ok(s) => s,
+            Result.Err(_) => {
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"entries\":0,\"total_bytes\":0,\"items\":[]}")
+                return
+            },
+        }
+        let items = match tape.cache_list!(srv.cache_path) {
+            Result.Ok(xs) => xs,
+            Result.Err(_) => [],
+        }
+        var enc_items: [str] = []
+        for it in items {
+            enc_items = push(enc_items, Json.encode_str(it))
+        }
+        let body = Json.object([Json.entry("entries", Json.encode_i64(stats.entries)), Json.entry("total_bytes", Json.encode_i64(stats.total_bytes)), Json.entry("items", Json.array(enc_items))])
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", body)
+        return
+    }
+    if p == "/api/cache/prune" && req.method == "POST" {
+        let _ = tape.cache_prune!(srv.cache_path)
+        _notify_ctx!(srv, "refresh")
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+        return
+    }
+    if p == "/api/cache/clear" && req.method == "POST" {
+        let _ = tape.cache_clear!(srv.cache_path)
+        _notify_ctx!(srv, "refresh")
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+        return
+    }
+    if p == "/api/lanes" {
+        let rows = cockpit.list_recent_lanes!(db_conn, 30)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _lanes_to_json(rows))
+        return
+    }
+    if p == "/api/lane/diff" {
+        let id_s = Str.trim(Http.query_param(req, "id"))
+        if id_s == "" {
+            Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", "missing lane id")
+            return
+        }
+        let ddir = sandbox.default_data_dir!()
+        match cockpit.lane_diff!(db_conn, ddir, id_s, config.default_sandbox_config()) {
+            Result.Ok(d) => Http.respond_conn!(conn, 200, "text/plain; charset=utf-8", ansi.strip_ansi(d)),
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/lane/apply" && req.method == "POST" {
+        let id_s = Str.trim(Http.query_param(req, "id"))
+        let force = Http.query_param(req, "force") == "1"
+        let ddir = sandbox.default_data_dir!()
+        match cockpit.apply_lane!(db_conn, ddir, id_s, force, config.default_sandbox_config()) {
+            Result.Ok(pair) => {
+                let (_lrow, outcome) = pair
+                _notify_ctx!(srv, "refresh")
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true,\"undo_id\":${outcome.undo_id}}")
+            },
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/lane/drop" && req.method == "POST" {
+        let id_s = Str.trim(Http.query_param(req, "id"))
+        match cockpit.drop_lane!(db_conn, id_s) {
+            Result.Ok(_) => {
+                _notify_ctx!(srv, "refresh")
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+            },
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/approvals" {
+        let rows = cockpit.list_recent_approvals!(db_conn, 30)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _approvals_to_json(rows))
+        return
+    }
+    if p == "/api/approvals/decide" && req.method == "POST" {
+        let aid = match Conv.parse_i64(Http.query_param(req, "id")) {
+            Result.Ok(v) if v > 0 => v,
+            _ => {
+                Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", "invalid approval id")
+                return
+            },
+        }
+        let dec = Str.lower(Str.trim(Http.query_param(req, "decision")))
+        if dec != "approve" && dec != "deny" {
+            Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", "decision must be 'approve' or 'deny'")
+            return
+        }
+        let reason = Http.query_param(req, "reason")
+        match cockpit.decide_approval!(db_conn, aid, dec == "approve", reason) {
+            Result.Ok(_) => {
+                _notify_ctx!(srv, "refresh")
+                Http.respond_conn!(conn, 200, "application/json; charset=utf-8", "{\"ok\":true}")
+            },
+            Result.Err(e) => Http.respond_conn!(conn, 400, "text/plain; charset=utf-8", e),
+        }
+        return
+    }
+    if p == "/api/sandboxes" {
+        let rows = sandbox.list_live_sandboxes!(db_conn)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _sandboxes_to_json(rows))
+        return
+    }
+    if p == "/api/undos" {
+        let rows = sandbox.list_undos!(db_conn, "", 30)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _undos_to_json(rows))
+        return
+    }
+    if p == "/api/jobs" {
+        let rows = jobs.list_jobs!(db_conn, 30)
+        Http.respond_conn!(conn, 200, "application/json; charset=utf-8", _jobs_to_json(rows))
+        return
+    }
+    Http.respond_conn!(conn, 404, "text/plain; charset=utf-8", "not found")
+}
+
+// Start the :web companion server on a background OS thread using Maza's non-blocking HTTP/SSE reactor.
+// Returns Result.Err if the port cannot be bound. Stop cleanly via web.stop!(srv).
+pub fn start_background!(port: i64, db_path: str, cache_path: str) -> Result<WebServer, str> {
+    let server_id = maza_http_reactor_listen!(port)
+    if server_id < 0 {
+        return Result.Err("could not listen on port ${port} (is it already in use?)")
+    }
+    let tok = "${Conv.i64_to_hex(Os.pid!())}${Conv.i64_to_hex(Time.now_ms!())}"
+    let empty_conns: [i64] = []
+    let wctx = WebCtx {
+        port: port,
+        token: tok,
+        db_path: db_path,
+        cache_path: cache_path,
+        sse_mu: Sync.mutex_new!(),
+        sse_conns: cell_new!(empty_conns),
+    }
+    let bg_ctx = wctx
+    let accept_task = spawn fn() => i64 {
+        while true {
+            let conn = maza_http_reactor_accept!(server_id)
+            if conn < 0 {
+                break
+            }
+            let h_ctx = bg_ctx
+            let _w = spawn fn() => i64 {
+                let raw = maza_http_reactor_take_request!(conn)
+                let req = Http.parse_request(raw)
+                _handle_request!(h_ctx, req, conn)
+                return 0
+            }
+        }
+        return 0
+    }
+    return Result.Ok(WebServer {
+        port: port,
+        server_id: server_id,
+        ctx: wctx,
+        accept_task: accept_task,
+    })
+}
+
+// Gracefully stop the background :web server, close open SSE connections, and release its port immediately.
+pub fn stop!(srv: WebServer) -> void {
+    Sync.mutex_lock!(srv.ctx.sse_mu)
+    let list = cell_get!(srv.ctx.sse_conns)
+    let empty: [i64] = []
+    cell_set!(srv.ctx.sse_conns, empty)
+    Sync.mutex_unlock!(srv.ctx.sse_mu)
+    for c in list {
+        if Http.sse_is_open!(c) {
+            Http.sse_close!(c)
+        }
+    }
+    maza_http_reactor_close!(srv.server_id)
+    let _ = task_join!(srv.accept_task)
+}
+
+expect is_readonly_sql("SELECT * FROM CommandRun LIMIT 10") == true
+expect is_readonly_sql("WITH x AS (SELECT 1) SELECT * FROM x") == true
+expect is_readonly_sql("DELETE FROM CommandRun") == false
+expect is_readonly_sql("SELECT 1; DROP TABLE CommandRun") == false

@@ -1,0 +1,620 @@
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Prop
+import std.Str
+import std.Test
+import config
+import db
+import drv
+import drv_core
+
+// ==================== 1. PURE PROPERTY-BASED TESTS ====================
+
+fn test_prop_drv_hash_determinism_and_sensitivity!() -> void {
+    let g = Prop.zip3(
+        Prop.str_lower(2, 10),
+        Prop.str_lower(2, 10),
+        Prop.str_lower(2, 10),
+    )
+    Prop.for_all!("compute_drv_hash is order-independent and sensitive to input/env/cmd changes", g, |t| {
+        let h_a = t.0
+        let h_b = t.1
+        let env_v = t.2
+        // Order independence
+        let d1 = drv_core.compute_drv_hash("maza test", "p1", [("E1", env_v), ("E2", "x")], [("src/a.mz", h_a), ("src/b.mz", h_b)], ["dist/bin"])
+        let d2 = drv_core.compute_drv_hash("maza test", "p1", [("E2", "x"), ("E1", env_v)], [("src/b.mz", h_b), ("src/a.mz", h_a)], ["dist/bin"])
+        if d1 != d2 {
+            return false
+        }
+        // Sensitivity to input content, env value, command, and output list
+        let d_in = drv_core.compute_drv_hash("maza test", "p1", [("E1", env_v), ("E2", "x")], [("src/a.mz", h_a + "!"), ("src/b.mz", h_b)], ["dist/bin"])
+        let d_env = drv_core.compute_drv_hash("maza test", "p1", [("E1", env_v + "!"), ("E2", "x")], [("src/a.mz", h_a), ("src/b.mz", h_b)], ["dist/bin"])
+        let d_cmd = drv_core.compute_drv_hash("maza check", "p1", [("E1", env_v), ("E2", "x")], [("src/a.mz", h_a), ("src/b.mz", h_b)], ["dist/bin"])
+        let d_out = drv_core.compute_drv_hash("maza test", "p1", [("E1", env_v), ("E2", "x")], [("src/a.mz", h_a), ("src/b.mz", h_b)], ["dist/other"])
+        d1 != d_in && d1 != d_env && d1 != d_cmd && d1 != d_out
+    })
+
+    // Config parser parses [tasks.<name>] cleanly and registers cmd in tasks map too
+    let toml = "[tasks.build]\ncmd = \"cc main.c -o dist/app\"\ninputs = [\"src/**\", \"Makefile\"]\noutputs = [\"dist/app\"]\nenv = [\"CC\"]\nprofile = \"ci\"\n"
+    let cfg = config.parse_config("/repo", toml)
+    Test.assert_eq!(Map.get(cfg.tasks, "build"), Option.Some("cc main.c -o dist/app"), "task shortcut registered")
+    match Map.get(cfg.task_defs, "build") {
+        Option.Some(td) => {
+            Test.assert_eq!(td.inputs, ["src/**", "Makefile"], "inputs parsed")
+            Test.assert_eq!(td.outputs, ["dist/app"], "outputs parsed")
+            Test.assert_eq!(td.env_keys, ["CC"], "env parsed")
+            Test.assert_eq!(td.profile, "ci", "profile parsed")
+        },
+        Option.None => Test.fail!("expected TaskDef for build"),
+    }
+}
+
+// ==================== 2. STATEFUL DERIVATION CACHE MBT ====================
+
+pub enum DrvStep {
+    EditMatched(str),
+    EditUnmatched(str),
+    DeleteOutput,
+    RunBuild(bool), // bool = fresh
+    ClearCache,
+}
+
+fn test_mbt_drv_cache_and_artifact_restore!() -> void {
+    let g_steps = Prop.array_of(
+        Prop.one_of([
+            Prop.map(Prop.one_of_vals(["v1", "v2", "v3"]), |s| DrvStep.EditMatched(s)),
+            Prop.map(Prop.one_of_vals(["doc1", "doc2"]), |s| DrvStep.EditUnmatched(s)),
+            Prop.just(DrvStep.DeleteOutput),
+            Prop.map(Prop.one_of_vals([false, false, false, true]), |f| DrvStep.RunBuild(f)),
+            Prop.just(DrvStep.ClearCache),
+        ]),
+        2,
+        10,
+    )
+    let tmp = match Fs.temp_dir!("sh2-drv-mbt-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let cfg = Prop.Config {
+        cases: 12,
+        seed: 2026,
+        max_shrinks: 20,
+        max_discards: 60,
+        max_steps: 10,
+    }
+    var run_id = 0
+    Prop.for_all_with!("derivation cache MBT: hits on unchanged inputs, restores deleted outputs, misses on matched edits", cfg, g_steps, |steps| {
+        run_id += 1
+        let repo = "${tmp}/r${run_id}"
+        let data_dir = "${tmp}/d${run_id}"
+        let _ = Fs.mkdir_all!("${repo}/src")
+        let _ = Fs.mkdir_all!(data_dir)
+        let _ = Fs.write_file!("${repo}/src/in.txt", "v0")
+        let _ = Fs.write_file!("${repo}/README.md", "doc0")
+
+        let conn = match db.open_db!(":memory:") {
+            Result.Ok(c) => c,
+            Result.Err(e) => return Prop.Verdict.Fail("db: ${e}"),
+        }
+        let _ = drv.ensure_tables!(conn)
+
+        var cur_in = "v0"
+        var cached_inputs: Map<str, str> = Map.new() // input_val -> expected output content
+        let build_cmd = "mkdir -p dist && printf 'built:%s' \"$(cat src/in.txt)\" > dist/out.txt && printf 'OK:%s\n' \"$(cat src/in.txt)\""
+
+        for step in steps {
+            match step {
+                DrvStep.EditMatched(v) => {
+                    let _ = Fs.write_file!("${repo}/src/in.txt", v)
+                    cur_in = v
+                },
+                DrvStep.EditUnmatched(d) => {
+                    let _ = Fs.write_file!("${repo}/README.md", d)
+                },
+                DrvStep.DeleteOutput => {
+                    if Fs.exists!("${repo}/dist/out.txt") {
+                        let _ = Fs.remove!("${repo}/dist/out.txt")
+                    }
+                },
+                DrvStep.ClearCache => {
+                    let _ = drv.clear_derivations!(conn)
+                    cached_inputs = Map.new()
+                },
+                DrvStep.RunBuild(fresh) => {
+                    let should_hit = !fresh && Map.get(cached_inputs, cur_in) != Option.None
+                    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", build_cmd, ["src/**"], ["dist/out.txt"], [], Option.None, fresh, false) {
+                        Result.Ok(out) => {
+                            if out.hit != should_hit {
+                                return Prop.Verdict.Fail("hit mismatch: got ${out.hit}, expected ${should_hit} for input=${cur_in}, fresh=${fresh}")
+                            }
+                            let want_art = "built:${cur_in}"
+                            match Fs.read_file!("${repo}/dist/out.txt") {
+                                Result.Ok(actual) => if actual != want_art {
+                                    return Prop.Verdict.Fail("artifact mismatch: got '${actual}', want '${want_art}'")
+                                },
+                                Result.Err(e) => return Prop.Verdict.Fail("missing dist/out.txt after build: ${e}"),
+                            }
+                            cached_inputs = Map.set(cached_inputs, cur_in, want_art)
+                        },
+                        Result.Err(e) => return Prop.Verdict.Fail("run_derivation failed: ${e}"),
+                    }
+                },
+            }
+        }
+        Prop.Verdict.Pass
+    })
+}
+
+// ==================== 3. REAL E2E: INPUT HASHING, UNRELATED EDITS, ARTIFACT RESTORE & ENV SENSITIVITY ====================
+
+fn test_drv_e2e_outputs_and_env_invalidation!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let repo = "${tmp}/repo"
+    let data_dir = "${tmp}/data"
+    let counter_file = "${tmp}/runs.log"
+    let _ = Fs.mkdir_all!("${repo}/src")
+    let _ = Fs.mkdir_all!(data_dir)
+    let _ = Fs.write_file!("${repo}/src/main.txt", "hello")
+    let _ = Fs.write_file!("${repo}/README.md", "docs v1")
+    let _ = Os.set_env!("SH2_DRV_E2E_FLAG", "opt0")
+
+    let conn = match db.open_db!(":memory:") {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("db failed: ${e}")
+            return
+        },
+    }
+    let _ = drv.ensure_tables!(conn)
+
+    let cmd = "printf 'x\\n' >> '${counter_file}' && mkdir -p dist && printf '%s:%s' \"$(cat src/main.txt)\" \"$SH2_DRV_E2E_FLAG\" > dist/art.txt && printf 'done\\n'"
+
+    // 1. First run -> miss (executes once)
+    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", cmd, ["src/**"], ["dist/art.txt"], ["SH2_DRV_E2E_FLAG"], Option.None, false, false) {
+        Result.Ok(o1) => {
+            Test.assert_true!(!o1.hit, "first run is cache miss")
+            Test.assert_eq!(Fs.read_file!("${repo}/dist/art.txt"), Result.Ok("hello:opt0"), "artifact built")
+        },
+        Result.Err(e) => Test.fail!("run 1 failed: ${e}"),
+    }
+
+    // 2. Edit unrelated README.md AND delete dist/art.txt -> MUST HIT and restore dist/art.txt without re-running!
+    let _ = Fs.write_file!("${repo}/README.md", "docs v2")
+    let _ = Fs.remove!("${repo}/dist/art.txt")
+    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", cmd, ["src/**"], ["dist/art.txt"], ["SH2_DRV_E2E_FLAG"], Option.None, false, false) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit, "unrelated edit + deleted output still hits derivation cache")
+            Test.assert_eq!(o2.restored_outputs, 1, "restored 1 output artifact from blobs/")
+            Test.assert_eq!(Fs.read_file!("${repo}/dist/art.txt"), Result.Ok("hello:opt0"), "restored artifact matches exactly")
+        },
+        Result.Err(e) => Test.fail!("run 2 failed: ${e}"),
+    }
+    let runs_after_2 = match Fs.read_file!(counter_file) {
+        Result.Ok(s) => len(Str.lines(Str.trim(s))),
+        Result.Err(_) => 0,
+    }
+    Test.assert_eq!(runs_after_2, 1, "underlying command ran only once after cache hit")
+
+    // 3. Change declared env var SH2_DRV_E2E_FLAG -> MUST MISS and rebuild!
+    let _ = Os.set_env!("SH2_DRV_E2E_FLAG", "opt2")
+    match drv.run_derivation!(conn, data_dir, repo, repo, "", "build", cmd, ["src/**"], ["dist/art.txt"], ["SH2_DRV_E2E_FLAG"], Option.None, false, false) {
+        Result.Ok(o3) => {
+            Test.assert_true!(!o3.hit, "changing declared env var invalidates derivation cache")
+            Test.assert_eq!(Fs.read_file!("${repo}/dist/art.txt"), Result.Ok("hello:opt2"), "rebuilt artifact reflects new env")
+        },
+        Result.Err(e) => Test.fail!("run 3 failed: ${e}"),
+    }
+}
+
+fn test_drv_remote_binary_cache!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-remote-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Os.unset_env!("SH2_CACHE_DIR")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let remote_dir = "${tmp}/team_cache"
+    let repo1 = "${tmp}/ci_repo"
+    let data1 = "${tmp}/ci_data"
+    let repo2 = "${tmp}/dev_repo"
+    let data2 = "${tmp}/dev_data"
+    let _ = Fs.mkdir_all!("${repo1}/src")
+    let _ = Fs.mkdir_all!(data1)
+    let _ = Fs.mkdir_all!("${repo2}/src")
+    let _ = Fs.mkdir_all!(data2)
+    let _ = Fs.write_file!("${repo1}/src/a.txt", "same-input")
+    let _ = Fs.write_file!("${repo2}/src/a.txt", "same-input")
+    let _ = Os.set_env!("SH2_CACHE_DIR", remote_dir)
+
+    let conn1 = match db.open_db!(":memory:") {
+        Result.Ok(c) => c,
+        Result.Err(e) => { Test.fail!("db1: ${e}"); return },
+    }
+    let conn2 = match db.open_db!(":memory:") {
+        Result.Ok(c) => c,
+        Result.Err(e) => { Test.fail!("db2: ${e}"); return },
+    }
+    let _ = drv.ensure_tables!(conn1)
+    let _ = drv.ensure_tables!(conn2)
+
+    let cmd = "mkdir -p dist && printf 'built:%s' \"$(cat src/a.txt)\" > dist/out.txt"
+    // Machine 1 (CI) builds and publishes to SH2_CACHE_DIR
+    match drv.run_derivation!(conn1, data1, repo1, repo1, "", "build", cmd, ["src/**"], ["dist/out.txt"], [], Option.None, false, false) {
+        Result.Ok(o1) => {
+            Test.assert_true!(!o1.hit, "ci run is initial build")
+            Test.assert_eq!(Fs.read_file!("${repo1}/dist/out.txt"), Result.Ok("built:same-input"), "ci output created")
+        },
+        Result.Err(e) => Test.fail!("ci build failed: ${e}"),
+    }
+
+    // Machine 2 (fresh local DB + empty blobs/) pulls from SH2_CACHE_DIR with SHA-256 verification!
+    match drv.run_derivation!(conn2, data2, repo2, repo2, "", "build", cmd, ["src/**"], ["dist/out.txt"], [], Option.None, false, false) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit && o2.from_remote, "dev machine hit remote binary cache")
+            Test.assert_eq!(o2.restored_outputs, 1, "dev machine restored 1 output from remote cache")
+            Test.assert_eq!(Fs.read_file!("${repo2}/dist/out.txt"), Result.Ok("built:same-input"), "dev output matches ci output")
+        },
+        Result.Err(e) => Test.fail!("dev remote hit failed: ${e}"),
+    }
+}
+
+fn test_drv_dir_tree_hmac_and_version_cmds!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-tree-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer {
+        let _ = Os.unset_env!("SH2_CACHE_DIR")
+        let _ = Os.unset_env!("SH2_CACHE_HMAC_KEY")
+        let _ = Os.unset_env!("SH2_CACHE_PUSH")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let remote_dir = "${tmp}/r2_sim"
+    let repo1 = "${tmp}/ci"
+    let data1 = "${tmp}/ci_data"
+    let repo2 = "${tmp}/bob"
+    let data2 = "${tmp}/bob_data"
+    let repo3 = "${tmp}/carol"
+    let data3 = "${tmp}/carol_data"
+    let _ = Fs.mkdir_all!("${repo1}/web/src")
+    let _ = Fs.mkdir_all!(data1)
+    let _ = Fs.mkdir_all!("${repo2}/web/src")
+    let _ = Fs.mkdir_all!(data2)
+    let _ = Fs.mkdir_all!("${repo3}/web/src")
+    let _ = Fs.mkdir_all!(data3)
+    let _ = Fs.write_file!("${repo1}/web/src/app.ts", "export const x = 42;\n")
+    let _ = Fs.write_file!("${repo2}/web/src/app.ts", "export const x = 42;\n")
+    let _ = Fs.write_file!("${repo3}/web/src/app.ts", "export const x = 42;\n")
+
+    let _ = Os.set_env!("SH2_CACHE_DIR", remote_dir)
+    let _ = Os.set_env!("SH2_CACHE_HMAC_KEY", "acme-signing-key")
+
+    let conn1 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db1: ${e}"); return } }
+    let conn2 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db2: ${e}"); return } }
+    let conn3 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db3: ${e}"); return } }
+    let _ = drv.ensure_tables!(conn1)
+    let _ = drv.ensure_tables!(conn2)
+    let _ = drv.ensure_tables!(conn3)
+
+    // 1. Directory tree output (web/dist/**) with nested file, executable script, and symlink + platform_independent = true
+    let build_cmd = "mkdir -p web/dist/assets && cp web/src/app.ts web/dist/assets/app.js && printf '#!/bin/sh\\necho ok\\n' > web/dist/run.sh && chmod +x web/dist/run.sh && ln -s assets/app.js web/dist/entry.js"
+    var drv_h = ""
+    match drv.run_derivation_with_opts!(conn1, data1, repo1, repo1, "", "web", build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, false, true, ["echo node-v22"]) {
+        Result.Ok(o1) => {
+            Test.assert_true!(!o1.hit, "ci initial directory build")
+            drv_h = o1.drv_hash
+        },
+        Result.Err(e) => Test.fail!("ci dir build failed: ${e}"),
+    }
+
+    // 2. Bob (read-only laptop: SH2_CACHE_PUSH=0) gets remote hit and restores ENTIRE web/dist directory tree!
+    let _ = Os.set_env!("SH2_CACHE_PUSH", "0")
+    match drv.run_derivation_with_opts!(conn2, data2, repo2, repo2, "", "web", build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, false, true, ["echo node-v22"]) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit && o2.from_remote, "bob hit remote signed dir cache")
+            Test.assert_eq!(Fs.read_file!("${repo2}/web/dist/assets/app.js"), Result.Ok("export const x = 42;\n"), "nested file restored")
+            Test.assert_eq!(Fs.read_link!("${repo2}/web/dist/entry.js"), Result.Ok("assets/app.js"), "symlink restored")
+            match Fs.lstat!("${repo2}/web/dist/run.sh") {
+                Result.Ok(st) => Test.assert_true!(st.executable, "exec bit restored on script"),
+                Result.Err(e) => Test.fail!("lstat run.sh: ${e}"),
+            }
+        },
+        Result.Err(e) => Test.fail!("bob dir restore failed: ${e}"),
+    }
+
+    // 3. Different toolchain version_cmd (`node-v20` vs `node-v22`) or native target produces a distinct hash!
+    let h_v22 = match drv.compute_current_drv_with_opts!(repo2, build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, true, ["echo node-v22"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => "",
+    }
+    let h_v20 = match drv.compute_current_drv_with_opts!(repo2, build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, true, ["echo node-v20"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => "",
+    }
+    let h_native = match drv.compute_current_drv_with_opts!(repo2, build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, ["echo node-v22"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => "",
+    }
+    Test.assert_true!(h_v22 != h_v20, "version_cmds change invalidates derivation hash")
+    Test.assert_true!(h_v22 != h_native, "platform_independent=true differs from host-target hash")
+
+    // 4. Forged HMAC signature in remote cache is rejected -> Carol rebuilds safely instead of trusting poisoned pointer!
+    let ptr_file = "${remote_dir}/drv/${drv_h}.json"
+    let raw_ptr = match Fs.read_file!(ptr_file) { Result.Ok(s) => s, Result.Err(_) => "" }
+    let tampered = Str.replace(raw_ptr, "\"sig\":\"", "\"sig\":\"0000")
+    let _ = Fs.write_file!(ptr_file, tampered)
+    match drv.run_derivation_with_opts!(conn3, data3, repo3, repo3, "", "web", build_cmd, ["web/src/**"], ["web/dist/**"], [], Option.None, false, false, true, ["echo node-v22"]) {
+        Result.Ok(o3) => {
+            Test.assert_true!(!o3.hit, "tampered HMAC signature rejected and rebuilt safely")
+        },
+        Result.Err(e) => Test.fail!("carol tamper rebuild failed: ${e}"),
+    }
+}
+
+fn test_drv_semantic_and_symbol_inputs_e2e!() -> void {
+    // Only run live semantic AST cache test when a `dew` binary supporting `dew hash` is available via DEW_BIN or PATH.
+    let dew_bin = if Str.trim(Os.env!("DEW_BIN")) != "" {
+        Str.trim(Os.env!("DEW_BIN"))
+    } else if Fs.is_file!("/home/exedev/code/dew/dew") {
+        "/home/exedev/code/dew/dew"
+    } else {
+        match Os.which!("dew") {
+            Option.Some(p) => p,
+            Option.None => "",
+        }
+    }
+    if dew_bin == "" {
+        return
+    }
+    let help_probe = Os.cmd(dew_bin, ["hash", "--help"]) |> Os.exec_with!
+    let supports_hash = match help_probe {
+        Result.Ok(r) => r.status == 0 && Str.contains(r.stdout, "dew hash"),
+        Result.Err(_) => false,
+    }
+    if !supports_hash {
+        return
+    }
+
+    let tmp = match Fs.temp_dir!("sh2-drv-sem-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let prev_dew = Os.env!("DEW_BIN")
+    let _ = Os.set_env!("DEW_BIN", dew_bin)
+    defer {
+        if prev_dew == "" {
+            let _ = Os.unset_env!("DEW_BIN")
+        } else {
+            let _ = Os.set_env!("DEW_BIN", prev_dew)
+        }
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let repo = "${tmp}/repo"
+    let data_dir = "${tmp}/data"
+    let _ = Fs.mkdir_all!("${repo}/src")
+    let _ = Fs.mkdir_all!(data_dir)
+
+    let conn = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db: ${e}"); return } }
+    let _ = drv.ensure_tables!(conn)
+
+    let v1 = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn unrelated() -> i64 {\n    return 1\n}\n"
+    let v_reformatted = "// doc comment added!\npub fn add(a: i64,    b: i64) -> i64 {\n    // inline comment\n    return a  +  b\n}\npub fn unrelated() -> i64 {\n    return   1\n}\n"
+    let v_unrelated_edit = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn unrelated() -> i64 {\n    return 9999\n}\n"
+    let v_add_edit = "pub fn add(a: i64, b: i64) -> i64 {\n    return a * b\n}\npub fn unrelated() -> i64 {\n    return 9999\n}\n"
+
+    let _ = Fs.write_file!("${repo}/src/calc.mz", v1)
+    let cmd = "echo built-ok"
+
+    // 1. semantic_inputs: initial run -> miss; comment/reformat -> HIT!
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sem", cmd, [], ["src/calc.mz"], [], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o1) => Test.assert_true!(!o1.hit, "semantic initial miss"),
+        Result.Err(e) => Test.fail!("sem 1: ${e}"),
+    }
+    let _ = Fs.write_file!("${repo}/src/calc.mz", v_reformatted)
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sem", cmd, [], ["src/calc.mz"], [], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o2) => Test.assert_true!(o2.hit, "reformatting + comments still HITS semantic derivation cache!"),
+        Result.Err(e) => Test.fail!("sem 2: ${e}"),
+    }
+
+    // 2. symbol_inputs: initial run on `src/calc.mz::add` -> miss; editing unrelated() -> HIT; editing add() -> MISS!
+    let _ = Fs.write_file!("${repo}/src/calc.mz", v1)
+    let sym_cmd = "echo sym-add-ok"
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sym", sym_cmd, [], [], ["src/calc.mz::add"], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o1) => Test.assert_true!(!o1.hit, "symbol initial miss"),
+        Result.Err(e) => Test.fail!("sym 1: ${e}"),
+    }
+    let _ = Fs.write_file!("${repo}/src/calc.mz", v_unrelated_edit)
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sym", sym_cmd, [], [], ["src/calc.mz::add"], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o2) => Test.assert_true!(o2.hit, "editing unrelated() in same file STILL HITS symbol_inputs cache!"),
+        Result.Err(e) => Test.fail!("sym 2: ${e}"),
+    }
+    let _ = Fs.write_file!("${repo}/src/calc.mz", v_add_edit)
+    match drv.run_derivation_full!(conn, data_dir, repo, repo, "", "sym", sym_cmd, [], [], ["src/calc.mz::add"], [], [], Option.None, false, false, true, []) {
+        Result.Ok(o3) => Test.assert_true!(!o3.hit, "editing add() invalidates symbol_inputs cache!"),
+        Result.Err(e) => Test.fail!("sym 3: ${e}"),
+    }
+}
+
+fn test_multiline_toml_arrays_and_drv_ignore!() -> void {
+    let toml = "[drv]\nignore = [\n  \"build\", # Gradle outputs\n  \".gradle\",\n  \"module-a/generated\",\n]\n\n[profiles.ci]\npure_env = true\nallow_write = [\n  \"dist\",\n  \"build/reports\",\n]\n\n[tasks.test-a]\ninputs = [\n  \"settings.gradle*\", # root gradle files\n  \"module-a/src/**\",\n  \"routes/[id].ts\",\n]\nsemantic_inputs = [\n  \"module-a/src/**/*.java\",\n]\nignore = [\n  \"*.generated.java\",\n]\noutputs = [\n  \"module-a/build/libs/**\",\n]\nversion_cmds = [\n  \"java -version\",\n]\ndepends_on = [\n  \"gen\",\n]\ncmd = \"./gradlew :module-a:test\"\n"
+    let cfg = config.parse_config("/repo", toml)
+    Test.assert_eq!(cfg.drv.ignore, ["build", ".gradle", "module-a/generated"], "multiline [drv].ignore parsed with comments")
+    match Map.get(cfg.profiles, "ci") {
+        Option.Some(p) => Test.assert_eq!(p.allow_write, ["dist", "build/reports"], "multiline profile allow_write parsed"),
+        Option.None => Test.fail!("expected profile ci"),
+    }
+    match Map.get(cfg.task_defs, "test-a") {
+        Option.Some(td) => {
+            Test.assert_eq!(td.inputs, ["settings.gradle*", "module-a/src/**", "routes/[id].ts"], "multiline task inputs (including bracket inside string) parsed")
+            Test.assert_eq!(td.semantic_inputs, ["module-a/src/**/*.java"], "multiline semantic_inputs parsed")
+            Test.assert_eq!(td.ignore, ["*.generated.java"], "multiline task ignore parsed")
+            Test.assert_eq!(td.outputs, ["module-a/build/libs/**"], "multiline outputs parsed")
+            Test.assert_eq!(td.version_cmds, ["java -version"], "multiline version_cmds parsed")
+            Test.assert_eq!(td.depends_on, ["gen"], "multiline depends_on parsed")
+            Test.assert_eq!(td.cmd, "./gradlew :module-a:test", "cmd parsed after multiline arrays")
+        },
+        Option.None => Test.fail!("expected task_defs['test-a']"),
+    }
+}
+
+fn test_prefix_walk_literal_stat_and_configurable_skip_list!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-drv-prefix-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let prev_env = Os.env!("SH2_DRV_IGNORE")
+    defer {
+        if prev_env == "" {
+            let _ = Os.unset_env!("SH2_DRV_IGNORE")
+        } else {
+            let _ = Os.set_env!("SH2_DRV_IGNORE", prev_env)
+        }
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let _ = Fs.mkdir_all!("${tmp}/module-a/src/main")
+    let _ = Fs.mkdir_all!("${tmp}/module-a/build/classes")
+    let _ = Fs.mkdir_all!("${tmp}/module-b/build/classes")
+    let _ = Fs.mkdir_all!("${tmp}/huge-unrelated/sub")
+    let _ = Fs.write_file!("${tmp}/settings.gradle", "rootProject.name = 'demo'\n")
+    let _ = Fs.write_file!("${tmp}/module-a/settings.gradle.bak", "nested should not match root shallow glob\n")
+    let _ = Fs.write_file!("${tmp}/module-a/src/main/App.java", "class App {}\n")
+    let _ = Fs.write_file!("${tmp}/module-a/src/main/Gen.generated.java", "class Gen {}\n")
+    let _ = Fs.write_file!("${tmp}/module-a/build/classes/App.class", "bin\n")
+    let _ = Fs.write_file!("${tmp}/module-b/build/classes/B.class", "bin\n")
+    let _ = Fs.write_file!("${tmp}/module-a/build/version.txt", "1.0.0\n")
+    let _ = Fs.write_file!("${tmp}/huge-unrelated/sub/junk.txt", "junk\n")
+
+    // 1. Shallow glob (`settings.gradle*`), static-prefix glob (`module-a/**`), literal stat (`module-a/build/version.txt`),
+    //    and configurable ignore (`build`, `*.generated.java`) work together accurately.
+    let matched = drv.collect_input_files!(
+        tmp,
+        ["settings.gradle*", "module-a/**", "module-a/build/version.txt"],
+        ["build", "*.generated.java"],
+    )
+    Test.assert_eq!(matched, ["module-a/build/version.txt", "module-a/settings.gradle.bak", "module-a/src/main/App.java", "settings.gradle"], "prefix walk + shallow glob + literal stat + configurable ignore")
+
+    // 2. Scoped relative ignore (`module-a/build`) skips module-a/build while keeping module-b/build
+    let scoped = drv.collect_input_files!(tmp, ["module-a/**", "module-b/**"], ["module-a/build", "*.generated.java"])
+    Test.assert_eq!(scoped, ["module-a/settings.gradle.bak", "module-a/src/main/App.java", "module-b/build/classes/B.class"], "scoped ignore skips only module-a/build")
+
+    // 3. SH2_DRV_IGNORE env var extends skip list dynamically
+    let _ = Os.set_env!("SH2_DRV_IGNORE", "build")
+    let via_env = drv.collect_input_files!(tmp, ["module-b/**"], [])
+    Test.assert_eq!(via_env, [], "SH2_DRV_IGNORE skips module-b/build")
+    let _ = Os.unset_env!("SH2_DRV_IGNORE")
+
+    // 4. Derivation hash stability: changing an ignored file under build/ does NOT invalidate the hash!
+    let h1 = match drv.compute_current_drv_full_with_ignore!(tmp, "echo ok", ["module-a/**"], [], [], [], [], Option.None, true, [], ["build"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(e) => { Test.fail!("h1: ${e}"); return },
+    }
+    let _ = Fs.write_file!("${tmp}/module-a/build/classes/App.class", "changed-bytes\n")
+    let h2 = match drv.compute_current_drv_full_with_ignore!(tmp, "echo ok", ["module-a/**"], [], [], [], [], Option.None, true, [], ["build"]) {
+        Result.Ok(p) => p.0,
+        Result.Err(e) => { Test.fail!("h2: ${e}"); return },
+    }
+    Test.assert_eq!(h1, h2, "editing file inside configured ignore dir keeps drv hash identical")
+}
+
+fn test_drv_authenticated_http_artifactory_cache!() -> void {
+    let py_bin = match Os.which!("python3") {
+        Option.Some(p) => p,
+        Option.None => return,
+    }
+    let tmp = match Fs.temp_dir!("sh2-drv-artifactory-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let srv_dir = "${tmp}/artifactory"
+    let port_file = "${tmp}/port"
+    let srv_py = "${tmp}/mock_artifactory.py"
+    let _ = Fs.mkdir_all!(srv_dir)
+    let py_code = "import http.server, os, sys\nROOT, PORT_FILE = sys.argv[1], sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def _auth(self):\n        return self.headers.get('Authorization') == 'Bearer jfrog-tok'\n    def _path(self):\n        return os.path.join(ROOT, self.path.lstrip('/'))\n    def do_HEAD(self):\n        if not self._auth(): self.send_response(401); self.end_headers(); return\n        fp = self._path()\n        if os.path.isfile(fp):\n            self.send_response(200); self.send_header('Content-Length', str(os.path.getsize(fp))); self.end_headers()\n        else:\n            self.send_response(404); self.end_headers()\n    def do_GET(self):\n        if not self._auth(): self.send_response(401); self.end_headers(); return\n        fp = self._path()\n        if os.path.isfile(fp):\n            data = open(fp, 'rb').read()\n            self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)\n        else:\n            self.send_response(404); self.end_headers()\n    def do_PUT(self):\n        if not self._auth(): self.send_response(401); self.end_headers(); return\n        n = int(self.headers.get('Content-Length', '0'))\n        data = self.rfile.read(n)\n        fp = self._path()\n        os.makedirs(os.path.dirname(fp), exist_ok=True)\n        open(fp, 'wb').write(data)\n        self.send_response(201); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'ok')\nsrv = http.server.HTTPServer(('127.0.0.1', 0), H)\nopen(PORT_FILE, 'w').write(str(srv.server_address[1]))\nsrv.serve_forever()\n"
+    let _ = Fs.write_file!(srv_py, py_code)
+    let srv_proc = match Os.spawn_proc_with!(Os.cmd(py_bin, [srv_py, srv_dir, port_file])) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("spawn mock artifactory: ${e}"); return },
+    }
+    defer {
+        Os.proc_kill!(srv_proc)
+        let _ = Os.unset_env!("SH2_CACHE_URL")
+        let _ = Os.unset_env!("SH2_CACHE_PUSH")
+        let _ = Os.unset_env!("SH2_CACHE_HTTP_TOKEN")
+        let _ = Os.unset_env!("SH2_CACHE_HMAC_KEY")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    var port_s = ""
+    var tries = 0
+    while port_s == "" && tries < 60 {
+        match Fs.read_file!(port_file) {
+            Result.Ok(s) if Str.trim(s) != "" => { port_s = Str.trim(s) },
+            _ => { let _ = Os.cmd("sh", ["-c", "sleep 0.05"]) |> Os.exec_with! },
+        }
+        tries += 1
+    }
+    Test.assert_true!(port_s != "", "mock artifactory started")
+    let repo1 = "${tmp}/ci"
+    let repo2 = "${tmp}/laptop"
+    let data1 = "${tmp}/data1"
+    let data2 = "${tmp}/data2"
+    let _ = Fs.mkdir_all!("${repo1}/src")
+    let _ = Fs.mkdir_all!("${repo2}/src")
+    let _ = Fs.mkdir_all!(data1)
+    let _ = Fs.mkdir_all!(data2)
+    let _ = Fs.write_file!("${repo1}/src/App.java", "class App {}\n")
+    let _ = Fs.write_file!("${repo2}/src/App.java", "class App {}\n")
+
+    let conn1 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db1: ${e}"); return } }
+    let conn2 = match db.open_db!(":memory:") { Result.Ok(c) => c, Result.Err(e) => { Test.fail!("db2: ${e}"); return } }
+    let _ = drv.ensure_tables!(conn1)
+    let _ = drv.ensure_tables!(conn2)
+
+    let _ = Os.set_env!("SH2_CACHE_URL", "http://127.0.0.1:${port_s}/artifactory/gradle-generic")
+    let _ = Os.set_env!("SH2_CACHE_HTTP_TOKEN", "jfrog-tok")
+    let _ = Os.set_env!("SH2_CACHE_HMAC_KEY", "ci-signing-key")
+    let _ = Os.set_env!("SH2_CACHE_PUSH", "1")
+
+    let cmd = "mkdir -p build/libs && printf 'JAR-PAYLOAD-V1' > build/libs/app.jar"
+    match drv.run_derivation_with_opts!(conn1, data1, repo1, repo1, "", "jar", cmd, ["src/**"], ["build/libs/**"], [], Option.None, false, false, true, []) {
+        Result.Ok(o1) => Test.assert_true!(!o1.hit, "ci initial jar build missed and pushed to artifactory"),
+        Result.Err(e) => Test.fail!("ci jar build: ${e}"),
+    }
+
+    // Laptop pulls read-only (SH2_CACHE_PUSH=0) with Bearer auth and restores build/libs/app.jar!
+    let _ = Os.set_env!("SH2_CACHE_PUSH", "0")
+    match drv.run_derivation_with_opts!(conn2, data2, repo2, repo2, "", "jar", cmd, ["src/**"], ["build/libs/**"], [], Option.None, false, false, true, []) {
+        Result.Ok(o2) => {
+            Test.assert_true!(o2.hit && o2.from_remote, "laptop hit authenticated Artifactory HTTP cache")
+            Test.assert_eq!(Fs.read_file!("${repo2}/build/libs/app.jar"), Result.Ok("JAR-PAYLOAD-V1"), "restored jar from Artifactory")
+        },
+        Result.Err(e) => Test.fail!("laptop jar restore: ${e}"),
+    }
+}

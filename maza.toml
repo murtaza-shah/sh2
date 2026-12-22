@@ -1,0 +1,82 @@
+name = "sh2"
+version = "0.0.14"
+entry = "src/main.mz"
+target = "host"
+
+[[rule]]
+name = "pure-core-is-pure"
+files = "src/ansi.mz"
+forbid_impure = true
+message = "src/ansi.mz must remain pure"
+
+[[rule]]
+name = "config-parser-is-pure"
+files = "src/config.mz"
+forbid_impure = true
+message = "src/config.mz must remain pure"
+
+[[rule]]
+name = "sandbox-core-is-pure"
+files = "src/sandbox_core.mz"
+forbid_impure = true
+message = "src/sandbox_core.mz must remain pure"
+
+[[rule]]
+name = "entities-extractor-is-pure"
+files = "src/entities.mz"
+forbid_impure = true
+message = "src/entities.mz must remain pure"
+
+[[rule]]
+name = "cockpit-core-is-pure"
+files = "src/cockpit_core.mz"
+forbid_impure = true
+message = "src/cockpit_core.mz must remain pure"
+
+[[rule]]
+name = "actions-core-is-pure"
+files = "src/actions.mz"
+forbid_impure = true
+message = "src/actions.mz must remain pure"
+
+[[rule]]
+name = "lenses-core-is-pure"
+files = "src/lenses.mz"
+forbid_impure = true
+message = "src/lenses.mz must remain pure"
+
+[[rule]]
+name = "jobs-core-is-pure"
+files = "src/jobs_core.mz"
+forbid_impure = true
+message = "src/jobs_core.mz must remain pure"
+
+[[rule]]
+name = "locks-core-is-pure"
+files = "src/locks_core.mz"
+forbid_impure = true
+message = "src/locks_core.mz must remain pure"
+
+[[rule]]
+name = "closure-core-is-pure"
+files = "src/closure_core.mz"
+forbid_impure = true
+message = "src/closure_core.mz must remain pure"
+
+[[rule]]
+name = "drv-core-is-pure"
+files = "src/drv_core.mz"
+forbid_impure = true
+message = "src/drv_core.mz must remain pure"
+
+[[rule]]
+name = "gen-core-is-pure"
+files = "src/gen_core.mz"
+forbid_impure = true
+message = "src/gen_core.mz must remain pure"
+
+[[rule]]
+name = "hook-core-is-pure"
+files = "src/hook_core.mz"
+forbid_impure = true
+message = "src/hook_core.mz must remain pure"

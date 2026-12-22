@@ -1,0 +1,595 @@
+import std.Conv
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Str
+import std.Term
+import std.Time
+import ansi
+import closure
+import closure_core
+import cockpit_core
+import config
+import db
+import runner
+import sandbox
+import sandbox_core
+
+pub table LaneRun {
+    id: i64 primary_key autoincrement,
+    name: str,
+    sandbox_name: str,
+    root_path: str,
+    cmd: str,
+    profile_name: str,
+    gate_summary: str,
+    state_name: str,
+    lifecycle_json: str,
+    exit_code: i64,
+    duration_ms: i64,
+    stdout_preview: str,
+    diff_summary: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+pub table ApprovalRequest {
+    id: i64 primary_key autoincrement,
+    guard_name: str,
+    author_kind: str,
+    cwd: str,
+    cmd: str,
+    message: str,
+    state_name: str,
+    lifecycle_json: str,
+    decision_reason: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+pub fn ensure_tables!(conn: Db.Db) -> Result<i64, str> {
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS LaneRun (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, sandbox_name TEXT NOT NULL, root_path TEXT NOT NULL, cmd TEXT NOT NULL, profile_name TEXT NOT NULL DEFAULT '', gate_summary TEXT NOT NULL DEFAULT '', state_name TEXT NOT NULL, lifecycle_json TEXT NOT NULL, exit_code INTEGER NOT NULL, duration_ms INTEGER NOT NULL, stdout_preview TEXT NOT NULL, diff_summary TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "ALTER TABLE LaneRun ADD COLUMN profile_name TEXT NOT NULL DEFAULT ''")
+    let _ = Db.exec!(conn, "ALTER TABLE LaneRun ADD COLUMN gate_summary TEXT NOT NULL DEFAULT ''")
+    let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_lane_state ON LaneRun(state_name, id DESC)")?
+    let _ = Db.exec!(conn, "CREATE TABLE IF NOT EXISTS ApprovalRequest (id INTEGER PRIMARY KEY AUTOINCREMENT, guard_name TEXT NOT NULL, author_kind TEXT NOT NULL, cwd TEXT NOT NULL, cmd TEXT NOT NULL, message TEXT NOT NULL, state_name TEXT NOT NULL, lifecycle_json TEXT NOT NULL, decision_reason TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+    let _ = Db.exec!(conn, "CREATE INDEX IF NOT EXISTS idx_approval_state ON ApprovalRequest(state_name, id DESC)")?
+    return Result.Ok(0)
+}
+
+// Find a live (Running / Ready / Failed) lane by id or name.
+pub fn find_live_lane!(conn: Db.Db, name_or_id: str) -> Option<LaneRun> {
+    let _ = ensure_tables!(conn)
+    let st_run = "Running"
+    let st_rdy = "Ready"
+    let st_fail = "Failed"
+    match Conv.parse_i64(name_or_id) {
+        Result.Ok(lid) => {
+            let rows = sql(conn) { SELECT * FROM LaneRun WHERE id = $lid AND(state_name = $st_run OR state_name = $st_rdy OR state_name = $st_fail) LIMIT 1 }
+            if len(rows) > 0 {
+                return Option.Some(rows[0])
+            }
+        },
+        Result.Err(_) => {},
+    }
+    let clean = cockpit_core.sanitize_lane_name(name_or_id)
+    let rows = sql(conn) { SELECT * FROM LaneRun WHERE(name = $name_or_id OR name = $clean) AND(state_name = $st_run OR state_name = $st_rdy OR state_name = $st_fail) ORDER BY id DESC LIMIT 1 }
+    if len(rows) > 0 {
+        return Option.Some(rows[0])
+    }
+    return Option.None
+}
+
+pub fn list_live_lanes!(conn: Db.Db) -> [LaneRun] {
+    let _ = ensure_tables!(conn)
+    let st_run = "Running"
+    let st_rdy = "Ready"
+    let st_fail = "Failed"
+    return sql(conn) { SELECT * FROM LaneRun WHERE state_name = $st_run OR state_name = $st_rdy OR state_name = $st_fail ORDER BY id DESC LIMIT 50 }
+}
+
+pub fn list_recent_lanes!(conn: Db.Db, limit: i64) -> [LaneRun] {
+    let _ = ensure_tables!(conn)
+    return sql(conn) { SELECT * FROM LaneRun ORDER BY id DESC LIMIT $limit }
+}
+
+fn _finish_lane_in_db!(db_path: str, data_dir: str, lane_id: i64, lane_name: str, sb_name: str, root_path: str, sb_path: str, cmd: str, sb_cfg: config.SandboxConfig, res: runner.RunResult, gate_sum: str, gates_ok: bool) -> void {
+    match db.open_db!(db_path) {
+        Result.Err(_) => return,
+        Result.Ok(bg_conn) => {
+            let _ = ensure_tables!(bg_conn)
+            let _ = sandbox.ensure_tables!(bg_conn)
+            let diff_sum = match sandbox.sandbox_status!(bg_conn, data_dir, sb_name, false, sb_cfg) {
+                Result.Ok(rep) => sandbox_core.format_diff_summary(rep.diff),
+                Result.Err(_) => "(unavailable)",
+            }
+            let eff_code = if res.exit_code != 0 {
+                res.exit_code
+            } else if !gates_ok {
+                2
+            } else {
+                0
+            }
+            let rows = sql(bg_conn) { SELECT * FROM LaneRun WHERE id = $lane_id LIMIT 1 }
+            if len(rows) > 0 {
+                let row = rows[0]
+                if row.state_name == "Running" {
+                    let next_m = match cockpit_core.LaneLifecycle.load(row.lifecycle_json) {
+                        Result.Ok(m0) => match m0
+                            |> cockpit_core.LaneLifecycle.send(cockpit_core.LaneLifecycleEvent.Finish((eff_code, res.duration_ms))) {
+                            Result.Ok(m1) => Option.Some(m1),
+                            Result.Err(_) => Option.None,
+                        },
+                        Result.Err(_) => Option.None,
+                    }
+                    let sname = match next_m {
+                        Option.Some(m) => cockpit_core.lane_state_label(m.state),
+                        Option.None => if eff_code == 0 {
+                            "Ready"
+                        } else {
+                            "Failed"
+                        },
+                    }
+                    let ljson = match next_m {
+                        Option.Some(m) => cockpit_core.LaneLifecycle.save(m),
+                        Option.None => row.lifecycle_json,
+                    }
+                    let preview = ansi.cap_tail_bytes(res.plain_out, 262144)
+                    let code = eff_code
+                    let dur = res.duration_ms
+                    let now = Time.now_ms!()
+                    let _ = sql(bg_conn) { UPDATE LaneRun SET state_name = $sname, lifecycle_json = $ljson, exit_code = $code, duration_ms = $dur, stdout_preview = $preview, diff_summary = $diff_sum, gate_summary = $gate_sum, updated_at = $now WHERE id = $lane_id }
+                }
+            }
+            // Record the lane run into CommandRun history tagged as author='agent' so it appears in :history / @last / :web!
+            let _ = db.record_run!(bg_conn, "lane-${lane_name}", "agent", sb_path, "", cmd, eff_code, res.duration_ms, ansi.is_mutating_cmd(cmd), res.raw_out, res.plain_out)
+        },
+    }
+}
+
+// Create an isolated sandboxed lane and execute `cmd` asynchronously on Maza's OS thread pool.
+pub fn spawn_lane!(conn: Db.Db, db_path: str, data_dir: str, root_path: str, origin_cwd: str, home: str, raw_name: str, cmd: str, sb_cfg: config.SandboxConfig, wake_term: bool) -> Result<(LaneRun, Task<i64>), str> {
+    return spawn_lane_with_profile!(conn, db_path, data_dir, root_path, origin_cwd, home, raw_name, cmd, sb_cfg, Option.None, wake_term)
+}
+
+// Create an isolated sandboxed lane executing inside an optional hermetic profile closure (+ post-run `require` gates).
+pub fn spawn_lane_with_profile!(conn: Db.Db, db_path: str, data_dir: str, root_path: str, origin_cwd: str, home: str, raw_name: str, cmd: str, sb_cfg: config.SandboxConfig, profile_opt: Option<config.ProfileDef>, wake_term: bool) -> Result<(LaneRun, Task<i64>), str> {
+    let _ = ensure_tables!(conn)?
+    let lane_name = cockpit_core.sanitize_lane_name(raw_name)
+    match find_live_lane!(conn, lane_name) {
+        Option.Some(_) => return Result.Err("lane '${lane_name}' already exists (use ':lane drop ${lane_name}' or choose another name)"),
+        Option.None => {},
+    }
+    let prof_name = match profile_opt {
+        Option.Some(p) => p.name,
+        Option.None => "",
+    }
+    let sb_name = "lane-${lane_name}"
+    let sb = sandbox.create_sandbox!(conn, data_dir, root_path, origin_cwd, home, sb_name, sb_cfg)?
+    // Detach immediately so the main interactive shell remains in the real working tree.
+    let _ = sandbox.leave_sandbox!(conn, sb)
+    let ctx = cockpit_core.LaneLifecycleCtx {
+        name: lane_name,
+        sandbox_name: sb.name,
+        cmd: cmd,
+        duration_ms: 0,
+    }
+    let m0 = cockpit_core.LaneLifecycle.new(ctx)
+    let ljson = cockpit_core.LaneLifecycle.save(m0)
+    let sname = "Running"
+    let empty_prev = ""
+    let empty_gates = ""
+    let run_diff = "(running)"
+    let now = Time.now_ms!()
+    let sb_name_copy = sb.name
+    let _ = sql(conn) { INSERT INTO LaneRun(name, sandbox_name, root_path, cmd, profile_name, gate_summary, state_name, lifecycle_json, exit_code, duration_ms, stdout_preview, diff_summary, created_at, updated_at) VALUES($lane_name, $sb_name_copy, $root_path, $cmd, $prof_name, $empty_gates, $sname, $ljson, 0, 0, $empty_prev, $run_diff, $now, $now) }
+    let rows = sql(conn) { SELECT * FROM LaneRun ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        let _ = sandbox.discard_sandbox!(conn, sb.name)
+        return Result.Err("failed to persist new lane")
+    }
+    let lane_row = rows[0]
+    let lid = lane_row.id
+    let run_cwd = if origin_cwd != root_path && Str.starts_with(origin_cwd, root_path + "/") {
+        let sub_rel = Str.substr(origin_cwd, len(root_path) + 1, len(origin_cwd) - len(root_path) - 1)
+        let cand = sb.sandbox_path + "/" + sub_rel
+        if Fs.is_dir!(cand) {
+            cand
+        } else {
+            sb.sandbox_path
+        }
+    } else {
+        sb.sandbox_path
+    }
+    let sb_path = sb.sandbox_path
+    let bg_db = db_path
+    let bg_data = data_dir
+    let bg_root = root_path
+    let bg_cmd = cmd
+    let bg_name = lane_name
+    let bg_sb_name = sb.name
+    let bg_cfg = sb_cfg
+    let bg_home = home
+    let bg_prof_opt = profile_opt
+    let tk = spawn fn() => i64 {
+        var extra_env: Map<str, str> = Map.new()
+        extra_env = Map.set(extra_env, "SH2_AUTHOR", "agent")
+        extra_env = Map.set(extra_env, "SH2_LANE", bg_name)
+        extra_env = Map.set(extra_env, "SH2_DB", bg_db)
+        extra_env = Map.set(extra_env, "SH2_DATA_DIR", bg_data)
+        let started = Time.now_ms!()
+        var gate_sum = ""
+        var gates_ok = true
+        let res = match bg_prof_opt {
+            Option.Some(prof) => {
+                match closure.materialize_closure!(bg_data, prof, bg_home) {
+                    Result.Ok(mc) => {
+                        defer closure.cleanup_closure!(mc)
+                        let r0 = match closure.run_in_closure!(bg_cmd, run_cwd, mc, extra_env) {
+                            Result.Ok(r) => r,
+                            Result.Err(err) => runner.RunResult {
+                                exit_code: 127,
+                                duration_ms: Time.now_ms!() - started,
+                                raw_out: err,
+                                plain_out: err,
+                                from_cache: false,
+                            },
+                        }
+                        if len(prof.require) > 0 {
+                            let gres = closure.run_require_gates!(mc, sb_path)
+                            gate_sum = closure.format_gate_summary(gres)
+                            gates_ok = closure.all_gates_passed(gres)
+                        }
+                        r0
+                    },
+                    Result.Err(err) => {
+                        gates_ok = false
+                        gate_sum = "closure error: ${err}"
+                        runner.RunResult {
+                            exit_code: 127,
+                            duration_ms: Time.now_ms!() - started,
+                            raw_out: err,
+                            plain_out: err,
+                            from_cache: false,
+                        }
+                    },
+                }
+            },
+            Option.None => match runner.run_pty_with_opts!(bg_cmd, run_cwd, extra_env, []) {
+                Result.Ok(r) => r,
+                Result.Err(err) => runner.RunResult {
+                    exit_code: 127,
+                    duration_ms: Time.now_ms!() - started,
+                    raw_out: err,
+                    plain_out: err,
+                    from_cache: false,
+                },
+            },
+        }
+        _finish_lane_in_db!(bg_db, bg_data, lid, bg_name, bg_sb_name, bg_root, sb_path, bg_cmd, bg_cfg, res, gate_sum, gates_ok)
+        if wake_term {
+            Term.wake!()
+        }
+        return 0
+    }
+    return Result.Ok((lane_row, tk))
+}
+
+// Create an interactive worktree/copy lane (no background command) so the user can enter and work directly inside it.
+pub fn create_interactive_lane!(conn: Db.Db, data_dir: str, root_path: str, origin_cwd: str, home: str, raw_name: str, sb_cfg: config.SandboxConfig, profile_name: str) -> Result<(LaneRun, sandbox.ActiveSandbox), str> {
+    let _ = ensure_tables!(conn)?
+    let lane_name = cockpit_core.sanitize_lane_name(raw_name)
+    match find_live_lane!(conn, lane_name) {
+        Option.Some(_) => return Result.Err("lane '${lane_name}' already exists (use ':lane enter ${lane_name}' or ':lane drop ${lane_name}')"),
+        Option.None => {},
+    }
+    let sb_name = "lane-${lane_name}"
+    let sb = sandbox.create_sandbox!(conn, data_dir, root_path, origin_cwd, home, sb_name, sb_cfg)?
+    let ctx = cockpit_core.LaneLifecycleCtx {
+        name: lane_name,
+        sandbox_name: sb.name,
+        cmd: "(interactive)",
+        duration_ms: 0,
+    }
+    let m0 = cockpit_core.LaneLifecycle.new(ctx)
+    let m1 = match m0 |> cockpit_core.LaneLifecycle.send(cockpit_core.LaneLifecycleEvent.Finish((0, 0))) {
+        Result.Ok(m) => m,
+        Result.Err(_) => m0,
+    }
+    let ljson = cockpit_core.LaneLifecycle.save(m1)
+    let sname = "Ready"
+    let cmd_lbl = "(interactive)"
+    let empty_prev = ""
+    let empty_gates = ""
+    let diff_init = "(interactive)"
+    let now = Time.now_ms!()
+    let sb_name_copy = sb.name
+    let _ = sql(conn) { INSERT INTO LaneRun(name, sandbox_name, root_path, cmd, profile_name, gate_summary, state_name, lifecycle_json, exit_code, duration_ms, stdout_preview, diff_summary, created_at, updated_at) VALUES($lane_name, $sb_name_copy, $root_path, $cmd_lbl, $profile_name, $empty_gates, $sname, $ljson, 0, 0, $empty_prev, $diff_init, $now, $now) }
+    let rows = sql(conn) { SELECT * FROM LaneRun ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        let _ = sandbox.discard_sandbox!(conn, sb.name)
+        return Result.Err("failed to persist interactive lane")
+    }
+    return Result.Ok((rows[0], sb))
+}
+
+// Reset a lane's worktree/sandbox back to its baseline manifest.
+pub fn reset_lane!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.SandboxConfig) -> Result<(LaneRun, sandbox_core.TreeDiff), str> {
+    let row = match find_live_lane!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("lane '${name_or_id}' not found"),
+    }
+    if row.state_name == "Running" {
+        return Result.Err("lane '${row.name}' is still running")
+    }
+    let diff = sandbox.reset_sandbox!(conn, data_dir, row.sandbox_name, sb_cfg)?
+    return Result.Ok((row, diff))
+}
+
+// Compute live colored diff for a lane's sandbox (optionally filtered to a relative path prefix).
+pub fn lane_diff_path!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.SandboxConfig, filter_path: str) -> Result<str, str> {
+    let row = match find_live_lane!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("lane '${name_or_id}' not found"),
+    }
+    let rep = sandbox.sandbox_status!(conn, data_dir, row.sandbox_name, false, sb_cfg)?
+    return Result.Ok(sandbox.render_sandbox_diff!(data_dir, rep.session.sandbox_path, rep.diff, filter_path))
+}
+
+// Compute live colored diff for a lane's sandbox.
+pub fn lane_diff!(conn: Db.Db, data_dir: str, name_or_id: str, sb_cfg: config.SandboxConfig) -> Result<str, str> {
+    return lane_diff_path!(conn, data_dir, name_or_id, sb_cfg, "")
+}
+
+fn _check_lane_profile_policy!(conn: Db.Db, data_dir: str, row: LaneRun, force: bool, sb_cfg: config.SandboxConfig, profiles: Map<str, config.ProfileDef>) -> Result<bool, str> {
+    if force || row.profile_name == "" {
+        return Result.Ok(true)
+    }
+    if Str.contains(row.gate_summary, "✗") || Str.starts_with(row.gate_summary, "closure error") {
+        return Result.Err("lane '${row.name}' failed profile '${row.profile_name}' verification (${row.gate_summary}) — fix or pass --force")
+    }
+    match closure_core.resolve_profile(profiles, row.profile_name) {
+        Result.Ok(prof) => {
+            let rep = sandbox.sandbox_status!(conn, data_dir, row.sandbox_name, false, sb_cfg)?
+            let violations = closure_core.check_write_scope(prof, rep.diff)
+            if len(violations) > 0 {
+                var msgs: [str] = []
+                for v in violations {
+                    msgs = push(msgs, "${v.0} (${v.1})")
+                }
+                return Result.Err("profile '${prof.name}' blocked lane '${row.name}': ${Str.join(msgs, ", ")} — pass --force to override")
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return Result.Ok(true)
+}
+
+// Apply a finished lane's sandbox changes to the real working tree (with 3-way conflict check and automatic :undo snapshot).
+pub fn apply_lane!(conn: Db.Db, data_dir: str, name_or_id: str, force: bool, sb_cfg: config.SandboxConfig) -> Result<(LaneRun, sandbox.CommitOutcome), str> {
+    return apply_lane_with_profiles!(conn, data_dir, name_or_id, force, sb_cfg, Map.new())
+}
+
+pub fn apply_lane_with_profiles!(conn: Db.Db, data_dir: str, name_or_id: str, force: bool, sb_cfg: config.SandboxConfig, profiles: Map<str, config.ProfileDef>) -> Result<(LaneRun, sandbox.CommitOutcome), str> {
+    let row = match find_live_lane!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("lane '${name_or_id}' not found"),
+    }
+    if row.state_name == "Running" {
+        return Result.Err("lane '${row.name}' is still running — wait for it to finish before applying")
+    }
+    let _ = _check_lane_profile_policy!(conn, data_dir, row, force, sb_cfg, profiles)?
+    let outcome = sandbox.commit_sandbox!(conn, data_dir, row.sandbox_name, force, false, sb_cfg)?
+    let m0 = cockpit_core.LaneLifecycle.load(row.lifecycle_json)?
+    let next_m = m0 |> cockpit_core.LaneLifecycle.send(cockpit_core.LaneLifecycleEvent.Apply(outcome.undo_id))
+    let sname = "Applied"
+    let ljson = match next_m {
+        Result.Ok(m1) => cockpit_core.LaneLifecycle.save(m1),
+        Result.Err(_) => row.lifecycle_json,
+    }
+    let lid = row.id
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE LaneRun SET state_name = $sname, lifecycle_json = $ljson, updated_at = $now WHERE id = $lid }
+    return Result.Ok((row, outcome))
+}
+
+// Promote a finished worktree-backed lane directly into a git branch (ready for PR).
+pub fn branch_lane!(conn: Db.Db, data_dir: str, name_or_id: str, branch_name: str, sb_cfg: config.SandboxConfig) -> Result<(LaneRun, str), str> {
+    return branch_lane_with_profiles!(conn, data_dir, name_or_id, branch_name, false, sb_cfg, Map.new())
+}
+
+pub fn branch_lane_with_profiles!(conn: Db.Db, data_dir: str, name_or_id: str, branch_name: str, force: bool, sb_cfg: config.SandboxConfig, profiles: Map<str, config.ProfileDef>) -> Result<(LaneRun, str), str> {
+    let row = match find_live_lane!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("lane '${name_or_id}' not found"),
+    }
+    if row.state_name == "Running" {
+        return Result.Err("lane '${row.name}' is still running — wait for it to finish before branching")
+    }
+    let _ = _check_lane_profile_policy!(conn, data_dir, row, force, sb_cfg, profiles)?
+    let created_branch = sandbox.promote_sandbox_branch!(conn, data_dir, row.sandbox_name, branch_name, sb_cfg)?
+    let m0 = cockpit_core.LaneLifecycle.load(row.lifecycle_json)?
+    let next_m = m0 |> cockpit_core.LaneLifecycle.send(cockpit_core.LaneLifecycleEvent.Apply(0))
+    let sname = "Applied"
+    let ljson = match next_m {
+        Result.Ok(m1) => cockpit_core.LaneLifecycle.save(m1),
+        Result.Err(_) => row.lifecycle_json,
+    }
+    let lid = row.id
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE LaneRun SET state_name = $sname, lifecycle_json = $ljson, updated_at = $now WHERE id = $lid }
+    return Result.Ok((row, created_branch))
+}
+
+// Drop a lane and delete its isolated sandbox without touching the real working tree.
+pub fn drop_lane!(conn: Db.Db, name_or_id: str) -> Result<LaneRun, str> {
+    let row = match find_live_lane!(conn, name_or_id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("lane '${name_or_id}' not found"),
+    }
+    let _ = sandbox.discard_sandbox!(conn, row.sandbox_name)
+    let m0 = cockpit_core.LaneLifecycle.load(row.lifecycle_json)?
+    let next_m = m0 |> cockpit_core.LaneLifecycle.send(cockpit_core.LaneLifecycleEvent.Drop)
+    let sname = "Dropped"
+    let ljson = match next_m {
+        Result.Ok(m1) => cockpit_core.LaneLifecycle.save(m1),
+        Result.Err(_) => row.lifecycle_json,
+    }
+    let lid = row.id
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE LaneRun SET state_name = $sname, lifecycle_json = $ljson, updated_at = $now WHERE id = $lid }
+    return Result.Ok(row)
+}
+
+// ============================================================================
+// Human-in-the-loop Guard Approval Queue (`action = "queue"`)
+// ============================================================================
+pub fn enqueue_approval!(conn: Db.Db, guard_name: str, author_kind: str, cwd: str, cmd: str, message: str) -> Result<i64, str> {
+    let _ = ensure_tables!(conn)?
+    let ctx = cockpit_core.ApprovalLifecycleCtx {
+        guard_name: guard_name,
+        author: author_kind,
+        cwd: cwd,
+        cmd: cmd,
+        message: message,
+    }
+    let m0 = cockpit_core.ApprovalLifecycle.new(ctx)
+    let ljson = cockpit_core.ApprovalLifecycle.save(m0)
+    let sname = "Pending"
+    let empty_reason = ""
+    let now = Time.now_ms!()
+    let _ = sql(conn) { INSERT INTO ApprovalRequest(guard_name, author_kind, cwd, cmd, message, state_name, lifecycle_json, decision_reason, created_at, updated_at) VALUES($guard_name, $author_kind, $cwd, $cmd, $message, $sname, $ljson, $empty_reason, $now, $now) }
+    let rows = sql(conn) { SELECT * FROM ApprovalRequest ORDER BY id DESC LIMIT 1 }
+    if len(rows) == 0 {
+        return Result.Err("failed to enqueue approval request")
+    }
+    return Result.Ok(rows[0].id)
+}
+
+pub fn load_approval!(conn: Db.Db, id: i64) -> Option<ApprovalRequest> {
+    let _ = ensure_tables!(conn)
+    let rows = sql(conn) { SELECT * FROM ApprovalRequest WHERE id = $id LIMIT 1 }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return Option.Some(rows[0])
+}
+
+pub fn list_pending_approvals!(conn: Db.Db) -> [ApprovalRequest] {
+    let _ = ensure_tables!(conn)
+    let st_p = "Pending"
+    return sql(conn) { SELECT * FROM ApprovalRequest WHERE state_name = $st_p ORDER BY id ASC LIMIT 50 }
+}
+
+pub fn list_recent_approvals!(conn: Db.Db, limit: i64) -> [ApprovalRequest] {
+    let _ = ensure_tables!(conn)
+    return sql(conn) { SELECT * FROM ApprovalRequest ORDER BY id DESC LIMIT $limit }
+}
+
+// Approve or deny a pending approval request (called by `:approve`, `:deny`, or `:web`).
+pub fn decide_approval!(conn: Db.Db, id: i64, approve: bool, reason: str) -> Result<ApprovalRequest, str> {
+    let row = match load_approval!(conn, id) {
+        Option.Some(r) => r,
+        Option.None => return Result.Err("approval #${id} not found"),
+    }
+    if row.state_name != "Pending" {
+        return Result.Err("approval #${id} is already '${row.state_name}'")
+    }
+    let m0 = cockpit_core.ApprovalLifecycle.load(row.lifecycle_json)?
+    let ev = if approve {
+        cockpit_core.ApprovalLifecycleEvent.Approve
+    } else {
+        cockpit_core.ApprovalLifecycleEvent.Deny(if reason != "" {
+            reason
+        } else {
+            "denied by human"
+        })
+    }
+    let m1 = match m0 |> cockpit_core.ApprovalLifecycle.send(ev) {
+        Result.Ok(m) => m,
+        Result.Err(_) => return Result.Err("invalid approval transition"),
+    }
+    let sname = cockpit_core.approval_state_label(m1.state)
+    let ljson = cockpit_core.ApprovalLifecycle.save(m1)
+    let final_reason = if approve {
+        ""
+    } else if reason != "" {
+        reason
+    } else {
+        "denied by human"
+    }
+    let now = Time.now_ms!()
+    let _ = sql(conn) { UPDATE ApprovalRequest SET state_name = $sname, lifecycle_json = $ljson, decision_reason = $final_reason, updated_at = $now WHERE id = $id }
+    return match load_approval!(conn, id) {
+        Option.Some(updated) => Result.Ok(updated),
+        Option.None => Result.Err("approval #${id} vanished after update"),
+    }
+}
+
+// Block polling sh2.db until a pending approval is approved, denied, or times out.
+pub fn wait_for_approval!(conn: Db.Db, id: i64, timeout_ms: i64) -> Result<ApprovalRequest, str> {
+    let deadline = Time.now_ms!() + (if timeout_ms > 0 {
+        timeout_ms
+    } else {
+        120000
+    })
+    while true {
+        match load_approval!(conn, id) {
+            Option.None => return Result.Err("approval #${id} not found"),
+            Option.Some(r) => {
+                if r.state_name != "Pending" {
+                    return Result.Ok(r)
+                }
+            },
+        }
+        if Time.now_ms!() >= deadline {
+            match load_approval!(conn, id) {
+                Option.Some(r) => {
+                    match cockpit_core.ApprovalLifecycle.load(r.lifecycle_json) {
+                        Result.Ok(m0) => {
+                            match m0
+                                |> cockpit_core.ApprovalLifecycle.send(cockpit_core.ApprovalLifecycleEvent.Timeout) {
+                                Result.Ok(m1) => {
+                                    let sname = cockpit_core.approval_state_label(m1.state)
+                                    let ljson = cockpit_core.ApprovalLifecycle.save(m1)
+                                    let to_reason = "timed out"
+                                    let now = Time.now_ms!()
+                                    let _ = sql(conn) { UPDATE ApprovalRequest SET state_name = $sname, lifecycle_json = $ljson, decision_reason = $to_reason, updated_at = $now WHERE id = $id }
+                                },
+                                Result.Err(_) => {},
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                    return match load_approval!(conn, id) {
+                        Option.Some(u) => Result.Ok(u),
+                        Option.None => Result.Err("approval #${id} timed out"),
+                    }
+                },
+                Option.None => return Result.Err("approval #${id} timed out"),
+            }
+        }
+        Time.sleep_ms!(50)
+    }
+    return Result.Err("approval wait exited unexpectedly")
+}
+
+// Return (running_lanes, pending_approvals, ready_lanes, failed_lanes) for ambient prompt badge.
+pub fn ambient_counts!(conn: Db.Db) -> (i64, i64, i64, i64) {
+    let lanes = list_live_lanes!(conn)
+    var running = 0
+    var ready = 0
+    var failed = 0
+    for l in lanes {
+        if l.state_name == "Running" {
+            running += 1
+        } else if l.state_name == "Ready" {
+            ready += 1
+        } else if l.state_name == "Failed" {
+            failed += 1
+        }
+    }
+    let pending = len(list_pending_approvals!(conn))
+    return (running, pending, ready, failed)
+}

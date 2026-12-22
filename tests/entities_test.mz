@@ -1,0 +1,274 @@
+import std.Conv
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Prop
+import std.Set
+import std.Str
+import std.Test
+import complete
+import config
+import db
+import entities
+import par
+import pipe
+
+fn _must_open_db!(path: str) -> Db.Db {
+    match db.open_db!(path) {
+        Result.Ok(c) => return c,
+        Result.Err(e) => {
+            Prop.panic("open_db failed: ${e}")
+            return _must_open_db!(path)
+        },
+    }
+}
+
+fn _has_dups(xs: [str]) -> bool {
+    var seen: Set<str> = Set.new()
+    for x in xs {
+        if Set.has(seen, x) {
+            return true
+        }
+        seen = Set.add(seen, x)
+    }
+    return false
+}
+
+// ============================================================================
+// 1. Pure Property Tests for entities.mz
+// ============================================================================
+fn test_prop_entities_shell_quote_safety!() -> void {
+    // Adversarial strings with spaces, quotes, subshells, semicolons, pipes, newlines
+    let ch = Prop.frequency([(4, Prop.char_lower()), (3, Prop.one_of_vals([" ", "'", "\"", ";", "|", "&", "\$", "`", "(", ")", "\n", "\\", "*", "?"]))])
+    let g = Prop.str_of(ch, 0, 24)
+    // Verify with REAL /bin/sh that `printf '%s' <shell_quote(s)>` reproduces `s` byte-for-byte with ZERO command injection!
+    let cfg = Prop.Config {
+        ..Prop.config_from_env!(),
+        cases: 40,
+    }
+    Prop.for_all_with!("shell_quote round-trips safely through /bin/sh with zero injection", cfg, g, |s| => {
+        let q = entities.shell_quote(s)
+        return match Os.exec!("/bin/sh", ["-c", "printf '%s' " + q]) {
+            Result.Ok(o) => if o.status == 0 && o.stdout == s {
+                Prop.Verdict.Pass
+            } else {
+                Prop.Verdict.Fail("shell_quote roundtrip mismatch for ${inspect(s)}: got ${inspect(o.stdout)}")
+            },
+            Result.Err(e) => Prop.Verdict.Fail("sh exec failed: ${e}"),
+        }
+    })
+}
+
+fn test_prop_entities_extraction_and_indexing!() -> void {
+    let fname_g = Prop.str_lower(2, 8) |> Prop.map(|s| "src/" + s + ".mz")
+    let line_g = Prop.int_range(1, 999)
+    let col_g = Prop.int_range(1, 120)
+    let sha_g = Prop.zip2(Prop.str_of(Prop.one_of_vals(["a", "b", "c", "d", "e", "f"]), 4, 6), Prop.str_of(Prop.one_of_vals(["0", "1", "2", "3", "9"]), 4, 6))
+        |> Prop.map(|p| p.0 + p.1)
+    // 1. Diagnostics, files, URLs, SHAs, ports, PIDs are extracted accurately and deduplicated
+    Prop.for_all!("extract_entities captures diags/files/urls/shas/ports/pids without duplicates", Prop.zip3(Prop.zip3(fname_g, line_g, col_g), sha_g, Prop.int_range(1000, 60000)), |t| {
+        let (diag_t, sha, port_n) = t
+        let (fpath, ln, col) = diag_t
+        let url = "http://127.0.0.1:${port_n}/api/test"
+        let out = "${fpath}:${ln}:${col}: error: boom\n${fpath}:${ln}:${col}: duplicate\n${sha} commit msg\nvisit (${url}).\npid=12345\n"
+        let es = entities.extract_entities(out)
+        if _has_dups(es.files) || _has_dups(es.urls) || _has_dups(es.shas) || _has_dups(es.ports) || _has_dups(es.pids) {
+            return false
+        }
+        let err_ok = len(es.errors) == 1 && es.errors[0].file == fpath && es.errors[0].line == ln && es.errors[0].col == col
+        let file_ok = len(es.files) >= 1 && es.files[0] == fpath
+        let url_ok = es.urls == [url]
+        let sha_ok = es.shas == [sha]
+        let port_ok = es.ports == ["127.0.0.1:${port_n}"]
+        let pid_ok = es.pids == ["12345"]
+        return err_ok && file_ok && url_ok && sha_ok && port_ok && pid_ok
+    })
+    // 2. parse_entity_ref round-trip and negative indexing
+    let bucket_g = Prop.one_of_vals(["errors", "files", "urls", "shas", "ports", "pids", "lines"])
+    let run_g = Prop.one_of_vals(["@last", "@err", "@1", "@2", "@15"])
+    Prop.for_all!("parse_entity_ref parses valid bucket and index selectors", Prop.zip3(run_g, bucket_g, Prop.int_range(-5, 10)), |t| {
+        let (rp, b, idx) = t
+        let whole = "${rp}.${b}"
+        let indexed = "${rp}.${b}[${idx}]"
+        let ok1 = match entities.parse_entity_ref(whole) {
+            Option.Some(r) => r.bucket == b && r.index == Option.None,
+            Option.None => false,
+        }
+        let ok2 = match entities.parse_entity_ref(indexed) {
+            Option.Some(r) => r.bucket == b && r.index == Option.Some(idx),
+            Option.None => false,
+        }
+        return ok1 && ok2
+    })
+    // 3. Negative indexing [-1] resolves to last element and out-of-bounds returns Err
+    Prop.for_all!("resolve_entity_ref negative indexing matches last item and rejects OOB", Prop.array_of(fname_g, 1, 6), |fpaths| {
+        let text = Str.join(fpaths, "\n") + "\n"
+        let es = entities.extract_entities(text)
+        let last_ref = match entities.parse_entity_ref("@last.files[-1]") {
+            Option.Some(r) => r,
+            Option.None => return false,
+        }
+        let oob_ref = match entities.parse_entity_ref("@last.files[999]") {
+            Option.Some(r) => r,
+            Option.None => return false,
+        }
+        let ok_last = entities.resolve_entity_ref(last_ref, es, text) == Result.Ok([es.files[len(es.files) - 1]])
+        let ok_oob = match entities.resolve_entity_ref(oob_ref, es, text) {
+            Result.Err(_) => true,
+            Result.Ok(_) => false,
+        }
+        return ok_last && ok_oob
+    })
+    // 4. Single-quoted refs and email addresses are never expanded
+    Prop.for_all!("find_refs_in_line ignores single-quoted literals and email addresses", Prop.str_lower(2, 8), |user| {
+        let line = "echo '${user} @last.files[0]' ${user}@example.com @last.urls[0]"
+        let spans = entities.find_refs_in_line(line)
+        return len(spans) == 1 && spans[0].2.bucket == "urls"
+    })
+}
+
+// ============================================================================
+// 2. Integration Tests: Hybrid cwd Verification, @err, Inline Expansion, & Tab Completion
+// ============================================================================
+fn test_entities_db_verification_and_completion!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-ent-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = Fs.write_file!(tmp + "/sh2bin", "bin")
+    let _ = Fs.mkdir_all!(tmp + "/src")
+    let _ = Fs.write_file!(tmp + "/src/app.mz", "fn main() {}\n")
+    let conn = _must_open_db!(":memory:")
+    // Run 1: failed build (becomes @err!)
+    let err_out = "src/app.mz:12:5: error: type mismatch\nFile \"scripts/check.py\", line 44\n"
+    let _ = db.record_run!(conn, "s1", "human", tmp, "main", "maza check", 1, 10, false, err_out, err_out)
+    // Run 2: successful ls output with bare filenames (becomes @last!)
+    let ls_out = "sh2bin\nsrc\nnot_a_real_file_word\n"
+    let _ = db.record_run!(conn, "s1", "human", tmp, "main", "ls", 0, 2, false, ls_out, ls_out)
+    // 1. Hybrid verification promotes real bare files (`sh2bin`, `src`) while excluding prose (`not_a_real_file_word`)!
+    let es_ls = db.extract_verified_entities!(ls_out, tmp)
+    Test.assert_eq!(es_ls.files, ["sh2bin", "src"], "bare files verified via Fs.exists! and prose excluded")
+    // 2. @err resolves to the failed run even after a later successful run!
+    match db.expand_line_entities!(conn, tmp, "nvim @err.errors[0].file +@err.errors[0].line") {
+        Result.Ok(ex) => Test.assert_eq!(ex, "nvim src/app.mz +12", "@err inline expansion"),
+        Result.Err(e) => Test.fail!("@err expansion failed: ${e}"),
+    }
+    // 3. Python traceback extraction in @err.errors[1]
+    match db.expand_line_entities!(conn, tmp, "echo @err.errors[1].file:@err.errors[1].line") {
+        Result.Ok(ex) => Test.assert_eq!(ex, "echo scripts/check.py:44", "python diag extraction"),
+        Result.Err(e) => Test.fail!("python diag expansion failed: ${e}"),
+    }
+    // 4. Tab completion on `@last.` offers only non-empty buckets (`files`, `lines`)
+    let cfg = config.empty_config()
+    let aliases: Map<str, str> = Map.new()
+    let r_b = complete.complete_input!(conn, "cat @last.", 10, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_b.candidates, ["@last.files", "@last.lines"], "@last. Tab completion shows only non-empty buckets")
+    // 5. Tab completion on `@last.files[` offers indexed entries
+    let r_i = complete.complete_input!(conn, "cat @last.files[", 16, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_i.candidates, ["@last.files[0]", "@last.files[1]"], "@last.files[ Tab completion shows indices")
+    // 6. Direct `@last.json.` completion and expansion
+    let json_out = "{\"service\":{\"host\":\"127.0.0.1\",\"port\":7420}}"
+    let _ = db.record_run!(conn, "s1", "human", tmp, "main", "curl status", 0, 4, false, json_out, json_out)
+    let r_j = complete.complete_input!(conn, "echo @last.json.service.", 24, "/tmp", cfg, aliases)
+    Test.assert_eq!(r_j.candidates, ["@last.json.service.host", "@last.json.service.port"], "@last.json. Tab completion")
+    match db.expand_line_entities!(conn, tmp, "echo @last.json.service.host:@last.json.service.port") {
+        Result.Ok(ex) => Test.assert_eq!(ex, "echo 127.0.0.1:7420", "@last.json inline expansion"),
+        Result.Err(e) => Test.fail!("@last.json expansion failed: ${e}"),
+    }
+}
+
+// ============================================================================
+// 3. Phase 2.5: `par [@last.files] { ... }` & `par @last.files { ... }`
+// ============================================================================
+fn test_par_with_typed_entities!() -> void {
+    // 1. Property test: bracket-depth parsing handles nested [@last.files[0], @last.files[1]] & shorthand par @last.files
+    let b_g = Prop.one_of_vals(["files", "errors", "urls", "shas", "pids", "lines"])
+    let run_g = Prop.one_of_vals(["@last", "@err", "@1", "@2"])
+    Prop.for_all!("parse_par handles [ @ref ], [@ref[0], @ref[1]], and shorthand par @ref", Prop.zip2(run_g, b_g), |p| {
+        let (rp, b) = p
+        let s1 = par.parse_par("par [ ${rp}.${b} ] { echo {} }")
+        let s2 = par.parse_par("par [${rp}.${b}[0], ${rp}.${b}[-1]] { echo {} }")
+        let s3 = par.parse_par("par ${rp}.${b} { echo {} }")
+        let ok1 = match s1 {
+            Option.Some(sp) => sp.targets == ["${rp}.${b}"] && sp.cmd_template == "echo {}",
+            Option.None => false,
+        }
+        let ok2 = match s2 {
+            Option.Some(sp) => sp.targets == ["${rp}.${b}[0]", "${rp}.${b}[-1]"] && sp.cmd_template == "echo {}",
+            Option.None => false,
+        }
+        let ok3 = match s3 {
+            Option.Some(sp) => sp.targets == ["${rp}.${b}"] && sp.cmd_template == "echo {}",
+            Option.None => false,
+        }
+        return ok1 && ok2 && ok3
+    })
+    // 2. Quoted targets containing commas and spaces stay intact
+    match par.parse_par("par [\"a,b\", \"my file.txt\"] { echo {} }") {
+        Option.Some(sp) => {
+            Test.assert_eq!(sp.targets, ["a,b", "my file.txt"], "quoted commas and spaces preserved in par targets")
+            Test.assert_eq!(par.expand_target_cmd("wc -l {}", "my file.txt"), "wc -l 'my file.txt'", "expand_target_cmd quotes spaces safely")
+        },
+        Option.None => Test.fail!("parse_par failed on quoted comma/space targets"),
+    }
+    // 3. End-to-end target resolution & concurrent execution over `@last.files` + mixed literal + `@err` + Tab completion inside `[`
+    let tmp = match Fs.temp_dir!("sh2-par-ent-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let f1 = tmp + "/alpha.txt"
+    let f2 = tmp + "/beta.txt"
+    let _ = Fs.write_file!(f1, "one\ntwo\n")
+    let _ = Fs.write_file!(f2, "three\n")
+    let conn = _must_open_db!(":memory:")
+    let out = "${f1}\n${f2}\n"
+    let _ = db.record_run!(conn, "s1", "human", tmp, "main", "find .", 0, 3, false, out, out)
+    // Tab completion works right inside `par [@last.`!
+    let r_tab = complete.complete_input!(conn, "par [@last.", 11, "/tmp", config.empty_config(), Map.new())
+    Test.assert_eq!(r_tab.candidates, ["@last.files", "@last.lines"], "Tab completion works inside par [@last.")
+    // Resolve & execute `par [ @last.files ] { wc -l {} }`
+    let raw_spec = match par.parse_par("par [ @last.files ] { wc -l {} }") {
+        Option.Some(sp) => sp,
+        Option.None => {
+            Test.fail!("parse_par unexpectedly None")
+            return
+        },
+    }
+    match par.resolve_par_targets!(conn, tmp, raw_spec) {
+        Result.Ok(spec) => {
+            Test.assert_eq!(spec.targets, [f1, f2], "resolve_par_targets expanded @last.files")
+            let pr = par.run_par!(spec, false)
+            Test.assert_eq!(pr.exit_code, 0, "par over @last.files exit 0")
+            let ls = pipe.to_lines(pr.plain_out)
+            Test.assert_eq!(len(ls), 2, "par produced 2 rows")
+            Test.assert_true!(Str.contains(ls[0], "alpha.txt") && Str.contains(ls[0], "2"), "row 0 has 2 lines")
+            Test.assert_true!(Str.contains(ls[1], "beta.txt") && Str.contains(ls[1], "1"), "row 1 has 1 line")
+        },
+        Result.Err(e) => Test.fail!("resolve_par_targets failed: ${e}"),
+    }
+    // Resolve mixed literal + indexed ref: `par [@last.files[0], extra] { echo hi_{} }`
+    let mixed_raw = match par.parse_par("par [@last.files[0], extra] { echo hi_{} }") {
+        Option.Some(sp) => sp,
+        Option.None => {
+            Test.fail!("parse_par mixed failed")
+            return
+        },
+    }
+    match par.resolve_par_targets!(conn, tmp, mixed_raw) {
+        Result.Ok(spec) => Test.assert_eq!(spec.targets, [f1, "extra"], "mixed indexed entity + literal target"),
+        Result.Err(e) => Test.fail!("resolve mixed failed: ${e}"),
+    }
+}

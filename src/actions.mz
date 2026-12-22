@@ -1,0 +1,169 @@
+import std.Conv
+import std.Set
+import std.Str
+import entities
+
+pub struct ActionItem {
+    category: str,
+    label: str,
+    cmd: str,
+}
+
+fn _extract_port_num(hp: str) -> str {
+    var i = len(hp) - 1
+    while i >= 0 {
+        if Str.byte_at(hp, i) == 58 {
+            return Str.substr(hp, i + 1, len(hp) - i - 1)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+fn _add_unique(out: [ActionItem], seen: Set<str>, cat: str, label: str, cmd: str) -> ([ActionItem], Set<str>) {
+    if cmd == "" || Set.has(seen, cmd) {
+        return (out, seen)
+    }
+    return (push(out, ActionItem {
+        category: cat,
+        label: label,
+        cmd: cmd,
+    }), Set.add(seen, cmd))
+}
+
+// Purely synthesize ranked, safe, ready-to-run shell actions from the last run's metadata and extracted entities.
+pub fn suggest_actions(last_cmd: str, exit_code: i64, es: entities.EntitySet, editor_bin: str, last_green_rank: i64) -> [ActionItem] {
+    let ed = if Str.trim(editor_bin) != "" {
+        Str.trim(editor_bin)
+    } else {
+        "vi"
+    }
+    var out: [ActionItem] = []
+    var seen: Set<str> = Set.new()
+    // 1. Compiler / test diagnostics -> jump to error, view context, git blame
+    if len(es.errors) > 0 {
+        let e0 = es.errors[0]
+        let qf = entities.shell_quote(e0.file)
+        let (o1, s1) = _add_unique(out, seen, "edit", "Open ${e0.raw} in ${ed}", "${ed} +${e0.line} ${qf}")
+        out = o1
+        seen = s1
+        let start_l = if e0.line > 5 {
+            e0.line - 5
+        } else {
+            1
+        }
+        let end_l = e0.line + 5
+        let (o2, s2) = _add_unique(out, seen, "view", "Show context around ${e0.file}:${e0.line}", "sed -n '${start_l},${end_l}p' ${qf}")
+        out = o2
+        seen = s2
+        let (o3, s3) = _add_unique(out, seen, "git", "Git blame lines ${start_l}-${end_l} of ${e0.file}", "git blame -L ${start_l},${end_l} ${qf}")
+        out = o3
+        seen = s3
+        if len(es.errors) > 1 {
+            let e1 = es.errors[1]
+            let qf1 = entities.shell_quote(e1.file)
+            let (o4, s4) = _add_unique(out, seen, "edit", "Open error #2 (${e1.raw})", "${ed} +${e1.line} ${qf1}")
+            out = o4
+            seen = s4
+        }
+    }
+    // 2. Non-zero exit -> retry & diff against last green run of same command
+    if exit_code != 0 && Str.trim(last_cmd) != "" {
+        let (o1, s1) = _add_unique(out, seen, "retry", "Retry failed command (exit ${exit_code})", last_cmd)
+        out = o1
+        seen = s1
+        if last_green_rank > 1 {
+            let (o2, s2) = _add_unique(out, seen, "diff", "Diff vs last green run (@${last_green_rank})", "diff @${last_green_rank} @1")
+            out = o2
+            seen = s2
+        }
+    }
+    // 3. Ports -> inspect listener
+    if len(es.ports) > 0 {
+        let pnum = _extract_port_num(es.ports[0])
+        if pnum != "" {
+            let (o1, s1) = _add_unique(out, seen, "net", "Inspect listener on port :${pnum}", "ss -ltnp 'sport = :${pnum}' 2>/dev/null || lsof -i :${pnum}")
+            out = o1
+            seen = s1
+        }
+    }
+    // 4. PIDs -> inspect & kill
+    if len(es.pids) > 0 {
+        let pid = es.pids[0]
+        let (o1, s1) = _add_unique(out, seen, "proc", "Inspect PID ${pid}", "ps -fp ${pid}")
+        out = o1
+        seen = s1
+        let (o2, s2) = _add_unique(out, seen, "proc", "Send SIGTERM to PID ${pid}", "kill ${pid}")
+        out = o2
+        seen = s2
+    }
+    // 5. Git SHAs -> show & diff
+    if len(es.shas) > 0 {
+        let sha = es.shas[0]
+        let (o1, s1) = _add_unique(out, seen, "git", "Show commit ${sha}", "git show --stat ${sha}")
+        out = o1
+        seen = s1
+        let (o2, s2) = _add_unique(out, seen, "git", "Diff ${sha}..HEAD", "git diff ${sha}..HEAD --stat")
+        out = o2
+        seen = s2
+    }
+    // 6. URLs -> inspect HTTP headers / fetch
+    if len(es.urls) > 0 {
+        let qu = entities.shell_quote(es.urls[0])
+        let (o1, s1) = _add_unique(out, seen, "net", "Inspect HTTP headers for ${es.urls[0]}", "curl -fsSI ${qu}")
+        out = o1
+        seen = s1
+    }
+    // 7. JSON output -> inspect via lens / json stage
+    if es.is_json {
+        let (o1, s1) = _add_unique(out, seen, "data", "Open interactive JSON lens", ":lens @last")
+        out = o1
+        seen = s1
+    }
+    // 8. Files -> open / inspect / par fan-out
+    if len(es.files) > 0 {
+        let qf = entities.shell_quote(es.files[0])
+        let (o1, s1) = _add_unique(out, seen, "edit", "Open ${es.files[0]} in ${ed}", "${ed} ${qf}")
+        out = o1
+        seen = s1
+        let (o2, s2) = _add_unique(out, seen, "view", "Preview ${es.files[0]}", "head -n 40 ${qf}")
+        out = o2
+        seen = s2
+        if len(es.files) > 1 {
+            let (o3, s3) = _add_unique(out, seen, "par", "Count lines across ${len(es.files)} files in parallel", "par [@last.files] { wc -l {} }")
+            out = o3
+            seen = s3
+        }
+    }
+    // 9. Fallback: open lens on output if non-empty
+    if len(out) == 0 && len(es.lines) > 0 {
+        let (o1, s1) = _add_unique(out, seen, "view", "Explore @last output in lens", ":lens @last")
+        out = o1
+        seen = s1
+    }
+    return out
+}
+
+pub fn format_actions_list(items: [ActionItem]) -> str {
+    if len(items) == 0 {
+        return "(no suggested actions for this run)"
+    }
+    var lines: [str] = []
+    for i in len(items) {
+        let it = items[i]
+        lines = push(lines, "  [${i + 1}] (${it.category}) ${it.label}\n      -> ${it.cmd}")
+    }
+    return Str.join(lines, "\n")
+}
+
+expect {
+    let es = entities.extract_entities("src/web.mz:48:12: error: oops\nhttp://127.0.0.1:7420/api\n868cafc commit\n")
+    let acts = suggest_actions("maza check", 1, es, "nvim", 3)
+    len(acts) >= 5 && acts[0].cmd == "nvim +48 src/web.mz"
+}
+
+expect {
+    let es = entities.extract_entities("{\"a\":1}")
+    let acts = suggest_actions("curl api", 0, es, "vi", 0)
+    len(acts) >= 1 && acts[0].cmd == ":lens @last"
+}

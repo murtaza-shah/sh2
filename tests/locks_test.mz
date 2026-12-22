@@ -1,0 +1,329 @@
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Prop
+import std.Str
+import std.Test
+import std.Time
+import cockpit
+import config
+import db
+import locks
+import locks_core
+import sandbox
+import sandbox_core
+
+// ==================== 1. PURE PROPERTY-BASED TESTS ====================
+
+fn test_prop_locks_duration_and_boundary_invariants!() -> void {
+    let g_dur = Prop.zip2(Prop.int_range(1, 120), Prop.one_of_vals(["s", "m", "h", "d"]))
+    Prop.for_all!("parse_duration_ms produces positive ms and formats cleanly", g_dur, |p| {
+        let s = "${p.0}${p.1}"
+        match locks_core.parse_duration_ms(s) {
+            Result.Ok(ms) => ms > 0 && locks_core.format_duration_short(ms) != "",
+            Result.Err(_) => false,
+        }
+    })
+
+    let g_time = Prop.zip2(Prop.int_range(0, 5000), Prop.int_range(0, 5000))
+    Prop.for_all!("is_enforcing is monotonic around unlock_until_ms boundary", g_time, |p| {
+        let until = p.0
+        let now = p.1
+        let lk = locks_core.LockRecord {
+            id: 1,
+            root_path: "/repo",
+            rel_path: "dew.toml",
+            sealed_hash: "h1",
+            chmod_ro: true,
+            unlock_until_ms: until,
+            reason: "rules",
+            locked_at: 0,
+            updated_at: 0,
+        }
+        let enf = locks_core.is_enforcing(lk, now)
+        if until <= 0 {
+            enf
+        } else if now < until {
+            !enf
+        } else {
+            enf
+        }
+    })
+
+    let g_path = Prop.zip2(Prop.str_lower(2, 8), Prop.str_lower(2, 8))
+    Prop.for_all!("path_matches_lock matches exact & subpaths but never sibling prefixes", g_path, |p| {
+        let dir = p.0
+        let child = "${dir}/${p.1}.mz"
+        let sibling = "${dir}_extra/${p.1}.mz"
+        locks_core.path_matches_lock(dir, child) && !locks_core.path_matches_lock(dir, sibling) && locks_core.path_matches_lock(child, "./${child}")
+    })
+}
+
+// ==================== 2. STATEFUL LOCK LIFECYCLE MBT ====================
+
+pub enum LockStep {
+    Lock,
+    UnlockFor(i64),
+    Advance(i64),
+    Tamper(str),
+    Restore,
+    UnlockPerm,
+}
+
+fn test_mbt_lock_lifecycle_and_tamper_recovery!() -> void {
+    let g_steps = Prop.array_of(
+        Prop.one_of([
+            Prop.just(LockStep.Lock),
+            Prop.map(Prop.int_range(500, 3000), |d| LockStep.UnlockFor(d)),
+            Prop.map(Prop.int_range(200, 2500), |dt| LockStep.Advance(dt)),
+            Prop.map(Prop.one_of_vals(["# tampered-1\n", "# tampered-2\n"]), |s| LockStep.Tamper(s)),
+            Prop.just(LockStep.Restore),
+            Prop.just(LockStep.UnlockPerm),
+        ]),
+        2,
+        12,
+    )
+    let tmp = match Fs.temp_dir!("sh2-lock-mbt-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let cfg = Prop.Config {
+        cases: 25,
+        seed: 777,
+        max_shrinks: 30,
+        max_discards: 100,
+        max_steps: 12,
+    }
+    var run_idx = 0
+    Prop.for_all_with!("file lock lifecycle MBT: lock, --for expiry, tamper verify, restore, gate", cfg, g_steps, |steps| {
+        run_idx += 1
+        let repo = "${tmp}/r${run_idx}"
+        let data_dir = "${tmp}/d${run_idx}"
+        let _ = Fs.mkdir_all!(repo)
+        let _ = Fs.mkdir_all!(data_dir)
+        let fpath = "${repo}/dew.toml"
+        let orig = "[[rule]]\nname = \"pure\"\n"
+        let _ = Fs.write_file!(fpath, orig)
+
+        let conn = match db.open_db!(":memory:") {
+            Result.Ok(c) => c,
+            Result.Err(e) => return Prop.Verdict.Fail("open db: ${e}"),
+        }
+        let _ = locks.ensure_tables!(conn)
+
+        var is_locked = false
+        var unlock_until = 0
+        var sealed_content = orig
+        var cur_content = orig
+        var now_ms = Time.now_ms!()
+
+        for step in steps {
+            match step {
+                LockStep.Lock => {
+                    match locks.lock_path!(conn, data_dir, repo, repo, "dew.toml", false, "keep rules") {
+                        Result.Ok(_) => {
+                            is_locked = true
+                            unlock_until = 0
+                            sealed_content = cur_content
+                        },
+                        Result.Err(e) => return Prop.Verdict.Fail("lock_path: ${e}"),
+                    }
+                },
+                LockStep.UnlockFor(dur) => {
+                    if is_locked {
+                        match locks.unlock_path!(conn, repo, repo, "dew.toml", dur) {
+                            Result.Ok(pair) => {
+                                unlock_until = pair.0.unlock_until_ms
+                                now_ms = pair.0.updated_at
+                            },
+                            Result.Err(e) => return Prop.Verdict.Fail("unlock_path --for: ${e}"),
+                        }
+                    }
+                },
+                LockStep.Advance(dt) => {
+                    now_ms += dt
+                },
+                LockStep.Tamper(bad) => {
+                    let _ = Fs.chmod!(fpath, 420)
+                    let _ = Fs.write_file!(fpath, bad)
+                    cur_content = bad
+                },
+                LockStep.Restore => {
+                    if is_locked {
+                        match locks.restore_locked_file!(conn, data_dir, repo, repo, "dew.toml") {
+                            Result.Ok(_) => {
+                                cur_content = sealed_content
+                                match Fs.read_file!(fpath) {
+                                    Result.Ok(actual) => if actual != sealed_content { return Prop.Verdict.Fail("restore bytes mismatch") },
+                                    Result.Err(e) => return Prop.Verdict.Fail("read after restore: ${e}"),
+                                }
+                            },
+                            Result.Err(e) => return Prop.Verdict.Fail("restore: ${e}"),
+                        }
+                    }
+                },
+                LockStep.UnlockPerm => {
+                    if is_locked {
+                        match locks.unlock_path!(conn, repo, repo, "dew.toml", 0) {
+                            Result.Ok(_) => {
+                                is_locked = false
+                                unlock_until = 0
+                            },
+                            Result.Err(e) => return Prop.Verdict.Fail("unlock_perm: ${e}"),
+                        }
+                    }
+                },
+            }
+
+            // Check gate_path! and verify_locks! invariants against model!
+            let was_expired = is_locked && unlock_until > 0 && now_ms >= unlock_until
+            if was_expired {
+                unlock_until = 0
+                sealed_content = cur_content
+            }
+            let enforcing = is_locked && (unlock_until == 0 || now_ms >= unlock_until)
+            let gate = locks.gate_path!(conn, data_dir, repo, repo, "dew.toml", now_ms)
+            let gate_ok = match gate {
+                Result.Ok(_) => true,
+                Result.Err(_) => false,
+            }
+            if enforcing && gate_ok {
+                return Prop.Verdict.Fail("gate allowed edit while lock enforcing")
+            }
+            if !enforcing && !gate_ok {
+                return Prop.Verdict.Fail("gate blocked edit while unlocked")
+            }
+            let reps = locks.verify_locks!(conn, data_dir, repo, now_ms)
+            if !is_locked {
+                if len(reps) != 0 {
+                    return Prop.Verdict.Fail("expected 0 verify reports when unlocked")
+                }
+            } else if len(reps) != 1 {
+                return Prop.Verdict.Fail("expected 1 verify report when locked")
+            } else if enforcing && cur_content != sealed_content {
+                match reps[0].state {
+                    locks_core.VerifyState.Tampered => {},
+                    _ => return Prop.Verdict.Fail("expected Tampered state when content diverged from seal"),
+                }
+            }
+        }
+        Prop.Verdict.Pass
+    })
+}
+
+// ==================== 3. E2E: REAL GIT WORKTREE + NON-GIT COPY + LOCK GATE ====================
+
+fn test_worktree_sandbox_branch_and_lock_gate_e2e!() -> void {
+    let tmp = match Fs.temp_dir!("sh2-wt-lock-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    let git_repo = "${tmp}/git_repo"
+    let plain_dir = "${tmp}/plain_dir"
+    let data_dir = "${tmp}/data"
+    let _ = Fs.mkdir_all!(git_repo)
+    let _ = Fs.mkdir_all!(plain_dir)
+    let _ = Fs.mkdir_all!(data_dir)
+
+    // Set up a real git repository with an initial commit
+    let _ = Os.exec!("git", ["-C", git_repo, "init", "-q"])
+    let _ = Os.exec!("git", ["-C", git_repo, "config", "user.email", "sh2@test.local"])
+    let _ = Os.exec!("git", ["-C", git_repo, "config", "user.name", "sh2"])
+    let _ = Fs.write_file!("${git_repo}/dew.toml", "[[rule]]\nname = \"pure\"\n")
+    let _ = Fs.write_file!("${git_repo}/app.c", "int main(void) { return 0; }\n")
+    let _ = Os.exec!("git", ["-C", git_repo, "add", "-A"])
+    let _ = Os.exec!("git", ["-C", git_repo, "commit", "-q", "-m", "initial"])
+
+    // Also add an uncommitted dirty file to verify worktree overlays dirty files!
+    let _ = Fs.write_file!("${git_repo}/dirty.txt", "uncommitted-work\n")
+
+    let conn = match db.open_db!(":memory:") {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("open db failed: ${e}")
+            return
+        },
+    }
+    let _ = sandbox.ensure_tables!(conn)
+    let _ = cockpit.ensure_tables!(conn)
+    let _ = locks.ensure_tables!(conn)
+    let sb_cfg = config.default_sandbox_config()
+
+    // 1. Inside real git repo -> create_sandbox! picks `worktree` backend & overlays dirty.txt
+    let wt_sb = match sandbox.create_sandbox!(conn, data_dir, git_repo, git_repo, "/nohome", "wt-feat", sb_cfg) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("worktree create_sandbox failed: ${e}")
+            return
+        },
+    }
+    Test.assert_eq!(wt_sb.backend, "worktree", "real git repo should use git worktree backend")
+    Test.assert_eq!(Fs.read_file!("${wt_sb.sandbox_path}/dirty.txt"), Result.Ok("uncommitted-work\n"), "worktree overlays uncommitted dirty files")
+
+    // 2. Lock dew.toml in real tree -> agent editing dew.toml inside worktree MUST be blocked at commit!
+    match locks.lock_path!(conn, data_dir, git_repo, git_repo, "dew.toml", false, "architecture rules") {
+        Result.Ok(lk) => Test.assert_true!(lk.chmod_ro, "file lock enables chmod 0444 by default"),
+        Result.Err(e) => Test.fail!("lock_path failed: ${e}"),
+    }
+    // Simulate agent modifying dew.toml inside the worktree
+    let _ = Fs.chmod!("${wt_sb.sandbox_path}/dew.toml", 420)
+    let _ = Fs.write_file!("${wt_sb.sandbox_path}/dew.toml", "# weakened!\n")
+    match sandbox.commit_sandbox!(conn, data_dir, wt_sb.name, false, false, sb_cfg) {
+        Result.Ok(_) => Test.fail!("commit_sandbox MUST refuse when locked dew.toml was modified"),
+        Result.Err(e) => Test.assert_contains!(e, "locked file(s) modified", "lock gate error message"),
+    }
+    Test.assert_eq!(Fs.read_file!("${git_repo}/dew.toml"), Result.Ok("[[rule]]\nname = \"pure\"\n"), "real dew.toml remains untouched")
+    let _ = sandbox.discard_sandbox!(conn, wt_sb.name)
+
+    // 3. Promote a clean worktree sandbox directly into a real git branch!
+    let wt_br = match sandbox.create_sandbox!(conn, data_dir, git_repo, git_repo, "/nohome", "br-feat", sb_cfg) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("create_sandbox for branch failed: ${e}")
+            return
+        },
+    }
+    let _ = Fs.write_file!("${wt_br.sandbox_path}/app.c", "int main(void) { return 42; }\n")
+    match sandbox.promote_sandbox_branch!(conn, data_dir, wt_br.name, "feat/from-lane", sb_cfg) {
+        Result.Ok(br) => {
+            Test.assert_eq!(br, "feat/from-lane", "promoted branch name")
+            match Os.exec!("git", ["-C", git_repo, "rev-parse", "--verify", "feat/from-lane"]) {
+                Result.Ok(r) => Test.assert_eq!(r.status, 0, "git branch feat/from-lane exists"),
+                Result.Err(e) => Test.fail!("git rev-parse branch failed: ${e}"),
+            }
+            Test.assert_true!(!Fs.exists!(wt_br.sandbox_path), "worktree dir cleaned up after branch promotion")
+        },
+        Result.Err(e) => Test.fail!("promote_sandbox_branch failed: ${e}"),
+    }
+
+    // 4. Non-git directory transparently falls back to `copy` backend!
+    let _ = Fs.write_file!("${plain_dir}/notes.txt", "v1\n")
+    let cp_sb = match sandbox.create_sandbox!(conn, data_dir, plain_dir, plain_dir, "/nohome", "non-git", sb_cfg) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("non-git create_sandbox failed: ${e}")
+            return
+        },
+    }
+    Test.assert_eq!(cp_sb.backend, "copy", "non-git dir uses copy backend fallback")
+    let _ = Fs.write_file!("${cp_sb.sandbox_path}/notes.txt", "v2\n")
+    match sandbox.commit_sandbox!(conn, data_dir, cp_sb.name, false, false, sb_cfg) {
+        Result.Ok(_) => Test.assert_eq!(Fs.read_file!("${plain_dir}/notes.txt"), Result.Ok("v2\n"), "non-git copy sandbox committed"),
+        Result.Err(e) => Test.fail!("non-git commit_sandbox failed: ${e}"),
+    }
+}

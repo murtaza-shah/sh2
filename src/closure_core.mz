@@ -1,0 +1,371 @@
+import std.Array
+import std.Fs
+import std.Map
+import std.Set
+import std.Str
+import config
+import locks_core
+import pipe
+import sandbox_core
+
+pub enum BinPolicy {
+    Whitelist([str]),
+    Blacklist([str]),
+    Unrestricted,
+}
+
+// Pure glob matcher delegating to std.Fs.glob_match (*, **, ?, [...], {a,b}).
+pub fn glob_match(pat: str, text: str) -> bool {
+    return Fs.glob_match(pat, text)
+}
+
+fn _dedupe_concat(a: [str], b: [str]) -> [str] {
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    for x in a {
+        if x != "" && !Set.has(seen, x) {
+            seen = Set.add(seen, x)
+            out = push(out, x)
+        }
+    }
+    for x in b {
+        if x != "" && !Set.has(seen, x) {
+            seen = Set.add(seen, x)
+            out = push(out, x)
+        }
+    }
+    return out
+}
+
+// Resolve a profile by name, flattening any `extends` inheritance chain with cycle detection.
+pub fn resolve_profile(profiles: Map<str, config.ProfileDef>, name: str) -> Result<config.ProfileDef, str> {
+    var chain: [config.ProfileDef] = []
+    var visited: Set<str> = Set.new()
+    var cur_name = Str.trim(name)
+    if cur_name == "" {
+        return Result.Err("profile name is empty")
+    }
+    var hops = 0
+    while cur_name != "" && hops < 16 {
+        if Set.has(visited, cur_name) {
+            return Result.Err("profile inheritance cycle detected involving '${cur_name}'")
+        }
+        visited = Set.add(visited, cur_name)
+        match Map.get(profiles, cur_name) {
+            Option.Some(p) => {
+                chain = push(chain, p)
+                cur_name = Str.trim(p.extends)
+            },
+            Option.None => {
+                if len(chain) == 0 {
+                    return Result.Err("unknown profile '${cur_name}' (define [profiles.${cur_name}] in sh2.toml)")
+                }
+                return Result.Err("profile '${name}' extends unknown parent '${cur_name}'")
+            },
+        }
+        hops += 1
+    }
+    if hops >= 16 {
+        return Result.Err("profile inheritance chain too deep for '${name}'")
+    }
+
+    // Merge from root ancestor (end of chain) down to child (index 0)
+    var acc = config.empty_profile(name)
+    var idx = len(chain) - 1
+    while idx >= 0 {
+        let cur = chain[idx]
+        var merged_env = acc.set_env
+        for kv in Map.entries(cur.set_env) {
+            merged_env = Map.set(merged_env, kv.0, kv.1)
+        }
+        acc = config.ProfileDef {
+            name: name,
+            extends: "",
+            pure_env: acc.pure_env || cur.pure_env,
+            allow_env: _dedupe_concat(acc.allow_env, cur.allow_env),
+            deny_env: _dedupe_concat(acc.deny_env, cur.deny_env),
+            set_env: merged_env,
+            allow_bins: _dedupe_concat(acc.allow_bins, cur.allow_bins),
+            deny_bins: _dedupe_concat(acc.deny_bins, cur.deny_bins),
+            packages: _dedupe_concat(acc.packages, cur.packages),
+            isolate_home: acc.isolate_home || cur.isolate_home,
+            home_links: _dedupe_concat(acc.home_links, cur.home_links),
+            allow_write: _dedupe_concat(acc.allow_write, cur.allow_write),
+            read_only: _dedupe_concat(acc.read_only, cur.read_only),
+            require: _dedupe_concat(acc.require, cur.require),
+            max_duration: if cur.max_duration != "" { cur.max_duration } else { acc.max_duration },
+            no_net: acc.no_net || cur.no_net,
+            sandbox_fs: acc.sandbox_fs || cur.sandbox_fs,
+        }
+        idx -= 1
+    }
+    return Result.Ok(acc)
+}
+
+fn _matches_any(pats: [str], val: str) -> bool {
+    for p in pats {
+        if glob_match(p, val) {
+            return true
+        }
+    }
+    return false
+}
+
+// Compute the exact sanitized environment for a profile given host_env.
+// Precedence:
+//   - pure_env = true  -> start empty, pass through allow_env (minus deny_env), then apply set_env.
+//   - pure_env = false -> start with host_env, strip deny_env, then apply set_env.
+//   - deny_env ALWAYS beats allow_env on overlap.
+pub fn filter_env(p: config.ProfileDef, host_env: Map<str, str>) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    if p.pure_env {
+        for kv in Map.entries(host_env) {
+            if _matches_any(p.allow_env, kv.0) && !_matches_any(p.deny_env, kv.0) {
+                out = Map.set(out, kv.0, kv.1)
+            }
+        }
+    } else {
+        for kv in Map.entries(host_env) {
+            if !_matches_any(p.deny_env, kv.0) {
+                out = Map.set(out, kv.0, kv.1)
+            }
+        }
+    }
+    for kv in Map.entries(p.set_env) {
+        out = Map.set(out, kv.0, kv.1)
+    }
+    return out
+}
+
+// Validate a binary name is a plain executable basename (never a path traversal).
+pub fn is_safe_bin_name(name: str) -> bool {
+    if name == "" || name == "." || name == ".." {
+        return false
+    }
+    for i in len(name) {
+        let b = Str.byte_at(name, i)
+        if b == 47 || b == 92 || b == 0 || b == 32 || b == 9 {
+            return false
+        }
+    }
+    return true
+}
+
+// Determine effective binary closure policy (`deny_bins` ALWAYS beats `allow_bins`!).
+pub fn resolve_bin_policy(p: config.ProfileDef) -> BinPolicy {
+    var denied: Set<str> = Set.new()
+    var denied_list: [str] = []
+    for d in p.deny_bins {
+        if is_safe_bin_name(d) && !Set.has(denied, d) {
+            denied = Set.add(denied, d)
+            denied_list = push(denied_list, d)
+        }
+    }
+    if len(p.allow_bins) > 0 {
+        var allowed: Set<str> = Set.new()
+        var out: [str] = []
+        for a in p.allow_bins {
+            if is_safe_bin_name(a) && !Set.has(denied, a) && !Set.has(allowed, a) {
+                allowed = Set.add(allowed, a)
+                out = push(out, a)
+            }
+        }
+        return BinPolicy.Whitelist(Array.sort_str(out))
+    }
+    if len(denied_list) > 0 {
+        return BinPolicy.Blacklist(Array.sort_str(denied_list))
+    }
+    return BinPolicy.Unrestricted
+}
+
+fn _matches_path_rule(pat_raw: str, rel_raw: str) -> bool {
+    let pat = locks_core.normalize_lock_rel(pat_raw)
+    let rel = locks_core.normalize_lock_rel(rel_raw)
+    if pat == "" || rel == "" {
+        return false
+    }
+    if glob_match(pat, rel) {
+        return true
+    }
+    return locks_core.path_matches_lock(pat, rel)
+}
+
+// Check a sandbox/lane TreeDiff against a profile's `read_only` (blacklist, always wins) and `allow_write` (whitelist).
+// Returns [(rel_path, reason)] for every violating file change.
+pub fn check_write_scope(p: config.ProfileDef, diff: sandbox_core.TreeDiff) -> [(str, str)] {
+    var violations: [(str, str)] = []
+    for ch in diff.changes {
+        let rel = ch.rel_path
+        var blocked_by_ro = false
+        for ro in p.read_only {
+            if _matches_path_rule(ro, rel) {
+                violations = push(violations, (rel, "read_only '${ro}'"))
+                blocked_by_ro = true
+                break
+            }
+        }
+        if blocked_by_ro {
+            continue
+        }
+        if len(p.allow_write) > 0 {
+            var ok = false
+            for aw in p.allow_write {
+                if _matches_path_rule(aw, rel) {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                violations = push(violations, (rel, "outside allow_write"))
+            }
+        }
+    }
+    return violations
+}
+
+// Deterministic content hash identifying a profile's binary closure layout.
+pub fn closure_key(p: config.ProfileDef) -> str {
+    let pol_str = match resolve_bin_policy(p) {
+        BinPolicy.Whitelist(bs) => "wl:" + Str.join(bs, ","),
+        BinPolicy.Blacklist(bs) => "bl:" + Str.join(bs, ","),
+        BinPolicy.Unrestricted => "unrestricted",
+    }
+    return sandbox_core.content_hash("${p.name}|${pol_str}")
+}
+
+// Parse `:with <profile> [--] <cmd...>` preserving pipes, redirects, and quotes in `<cmd>`.
+pub fn parse_with_args(raw: str) -> Result<(str, str), str> {
+    let s = Str.trim(raw)
+    let toks = pipe.tokenize(s)
+    if len(toks) < 3 {
+        return Result.Err("usage: :with <profile> -- <cmd>")
+    }
+    let pname = toks[1]
+    if pname == "" || Str.starts_with(pname, "-") {
+        return Result.Err("usage: :with <profile> -- <cmd>")
+    }
+    // Find `pname` after `:with` (or `with`) in raw string, skip optional `--`
+    let after_verb_pos = Str.find(s, pname)
+    if after_verb_pos < 0 {
+        return Result.Err("usage: :with <profile> -- <cmd>")
+    }
+    var rest = Str.trim(Str.substr(s, after_verb_pos + len(pname), len(s) - after_verb_pos - len(pname)))
+    if Str.starts_with(rest, "-- ") {
+        rest = Str.trim(Str.substr(rest, 3, len(rest) - 3))
+    } else if rest == "--" {
+        return Result.Err("missing command after '--'")
+    }
+    if rest == "" {
+        return Result.Err("usage: :with <profile> -- <cmd>")
+    }
+    return Result.Ok((pname, rest))
+}
+
+// Parse `:lane new <name> [--profile <p>] [cmd...]` into (lane_name, profile_name, cmd).
+// When `cmd` is empty, creates an interactive worktree/copy lane and enters it directly!
+pub fn parse_lane_new_with_profile(head_raw: str) -> Result<(str, str, str), str> {
+    let toks = pipe.tokenize(head_raw)
+    if len(toks) < 3 {
+        return Result.Err("usage: :lane new <name> [--profile <p>] [\"<cmd>\"]")
+    }
+    let raw_name = toks[2]
+    let name = sandbox_core.sanitize_sandbox_name(raw_name)
+    var profile = ""
+    var cmd_start_tok = 3
+    if len(toks) >= 5 && (toks[3] == "--profile" || toks[3] == "-p") {
+        profile = toks[4]
+        cmd_start_tok = 5
+    } else if len(toks) >= 4 && Str.starts_with(toks[3], "--profile=") {
+        profile = Str.substr(toks[3], 10, len(toks[3]) - 10)
+        cmd_start_tok = 4
+    }
+    // Interactive lane (no command provided)
+    if cmd_start_tok >= len(toks) {
+        return Result.Ok((name, profile, ""))
+    }
+    // Single quoted command token
+    if len(toks) == cmd_start_tok + 1 {
+        let cmd = Str.trim(toks[cmd_start_tok])
+        return Result.Ok((name, profile, cmd))
+    }
+    // Raw unstripped trailing command (preserves pipes/quotes)
+    let anchor = if profile != "" {
+        if Str.starts_with(toks[3], "--profile=") { toks[3] } else { profile }
+    } else {
+        raw_name
+    }
+    let new_pos = Str.find(head_raw, "new")
+    if new_pos >= 0 {
+        let after_new = Str.substr(head_raw, new_pos + 3, len(head_raw) - new_pos - 3)
+        let a_pos = Str.find(after_new, anchor)
+        if a_pos >= 0 {
+            let cmd = Str.trim(Str.substr(after_new, a_pos + len(anchor), len(after_new) - a_pos - len(anchor)))
+            if cmd != "" {
+                return Result.Ok((name, profile, cmd))
+            }
+        }
+    }
+    return Result.Err("usage: :lane new <name> [--profile <p>] [\"<cmd>\"]")
+}
+
+// Parse `env` command output (`KEY=VALUE\n...`) into a Map<str, str>.
+pub fn parse_env_output(raw: str) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    for ln in Str.split(raw, "\n") {
+        let eq = Str.find(ln, "=")
+        if eq > 0 {
+            let k = Str.substr(ln, 0, eq)
+            let v = Str.substr(ln, eq + 1, len(ln) - eq - 1)
+            out = Map.set(out, k, v)
+        }
+    }
+    return out
+}
+
+// Single-quote a string safely for POSIX sh (`'...'` with internal `'` escaped as `'\''`).
+pub fn sh_quote(s: str) -> str {
+    return "'" + Str.replace(s, "'", "'\\''") + "'"
+}
+
+expect glob_match("AWS_*", "AWS_SECRET_ACCESS_KEY") == true
+expect glob_match("AWS_*", "GITHUB_TOKEN") == false
+expect glob_match("src/**", "src/core/buffer.mz") == true
+expect glob_match("src/*.mz", "src/main.mz") == true
+expect glob_match("src/*.mz", "src/core/main.mz") == false
+
+expect {
+    let p = config.ProfileDef {
+        ..config.empty_profile("safe"),
+        pure_env: true,
+        allow_env: ["TERM", "MAZA_*"],
+        deny_env: ["MAZA_GH_TOKEN"],
+        set_env: Map.set(Map.new(), "CI", "1"),
+    }
+    var host: Map<str, str> = Map.new()
+    host = Map.set(host, "TERM", "xterm")
+    host = Map.set(host, "MAZA_CC", "clang")
+    host = Map.set(host, "MAZA_GH_TOKEN", "secret")
+    host = Map.set(host, "AWS_SECRET", "boom")
+    let f = filter_env(p, host)
+    Map.get(f, "TERM") == Option.Some("xterm") && Map.get(f, "MAZA_CC") == Option.Some("clang") && Map.get(f, "CI") == Option.Some("1") && Map.get(f, "MAZA_GH_TOKEN") == Option.None && Map.get(f, "AWS_SECRET") == Option.None
+}
+
+expect {
+    let p = config.ProfileDef {
+        ..config.empty_profile("safe"),
+        allow_bins: ["git", "maza", "curl"],
+        deny_bins: ["curl"],
+    }
+    match resolve_bin_policy(p) {
+        BinPolicy.Whitelist(bs) => bs == ["git", "maza"],
+        _ => false,
+    }
+}
+
+expect {
+    parse_with_args(":with agent-safe -- maza test && echo ok") == Result.Ok(("agent-safe", "maza test && echo ok"))
+}
+
+expect {
+    parse_lane_new_with_profile(":lane new auth --profile agent-safe \"maza test\"") == Result.Ok(("auth", "agent-safe", "maza test"))
+}
