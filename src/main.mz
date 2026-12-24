@@ -41,7 +41,7 @@ import sandbox_core
 import tape
 import web
 
-const SH2_VERSION = "0.0.14"
+const SH2_VERSION = "0.0.15"
 
 struct ShellState {
     conn: Db.Db,
